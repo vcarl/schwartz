@@ -14,8 +14,9 @@ The trust model is **deter and detect**. On consumer hardware no software-only m
 
 - **Payments, staking, slashing, or any token.** Penalties are reputational and identity-bound.
 - **GPU TEEs** (NVIDIA confidential computing and similar). Datacenter-only; the fleet is consumer hardware.
-- **Linux TPM attestation** (TPM quotes, measured boot). Linux workers join unattested (§4.3).
+- **Linux TPM attestation** (TPM quotes, measured boot). Linux workers are admitted at the unattested tier with the 10% recheck floor (§4.3, §4.9).
 - **Agentic workloads.** The workload abstraction has a hook for them (§5.7); no agentic workload, worker-side sandbox or trajectory format ships in v1.
+- **Incentive models.** Operators receive public standing and attribution only; no perks, priority access or rewards are promised.
 - **Arbitrary requesters.** In v1 only the network owner creates jobs.
 - **Third-party model specs.** Only the owner adds model specs.
 - **Bitwise reproducibility.** No result is ever judged by byte equality with another.
@@ -30,7 +31,7 @@ One definition each. Every other noun in this document is either ordinary Englis
 | **Operator** | A person with a passkey account and a completed identity proof who administers one or more workers and is accountable for every result their workers sign. |
 | **Worker** | One enrolled machine: a hardware-bound machine key, a hardware profile, an attestation tier, and the worker daemon running a signed build. |
 | **Enrollment** | The ceremony, initiated from the operator's signed-in session, that binds a new machine key to the operator and records the worker. |
-| **Attestation** | Hardware-rooted evidence about a worker's key and software. In v1 the only kind is Apple App Attest; a worker without it is unattested. |
+| **Attestation** | Hardware-rooted evidence about a worker's key and software. In v1 the only kind is Apple App Attest; a worker without it is unattested. Linux workers are admitted at the unattested tier with the 10% recheck floor. |
 | **Advertisement** | A worker's signed, current claim of what it offers: hardware class, runtime builds, model specs held on disk, coarse region, availability. |
 | **Model spec** | The content-addressed definition of what runs: weights digests, runtime family and allowed runtime builds, chat template digest, sampling, system prompt text, context size, token limits. |
 | **Workload** | A kind of job with its own input schema, result schema and verifier: `eval` and `recheck` in v1. |
@@ -55,7 +56,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 3.1 Every operator is one verified person
 
-- **Mechanism.** A passkey account plus an identity proof through a third-party provider (document and selfie). The coordinator stores a keyed hash of the verified identity and refuses a second account with the same hash.
+- **Mechanism.** A passkey account plus an identity proof through a third-party provider (document and selfie). The verified legal identity is bound to the account and held privately; publicly only the operator's chosen handle is shown. The coordinator stores a keyed hash of the verified identity and refuses a second account with the same hash. Revocation acts on the verified identity.
 - **Proves.** The account belongs to a real person who passed the provider's check, and a revoked operator cannot return under a new account without defeating the provider.
 - **Doesn't prove.** That the person is honest, or that they personally operate the machine. It proves accountability, not correctness. The provider's check can itself be defeated by a forged document; schwartz inherits that risk.
 
@@ -109,7 +110,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 3.10 Operators' privacy
 
-- **Mechanism.** Results carry no hostname, user name, file path or email; intake refuses any that do. The public record names an operator by handle and a worker by a short id; legal identity stays with the identity provider and the coordinator's keyed hash.
+- **Mechanism.** Results carry no hostname, user name, file path or email; intake refuses any that do. The public record names an operator by handle and a worker by a short id; legal identity is never published and stays with the identity provider and the coordinator's private record and keyed hash.
 - **Proves.** Published data never contains the fields above.
 - **Doesn't prove.** That an operator cannot be identified from their handle, region and hardware together.
 
@@ -135,14 +136,14 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 - Signup requires an invite code from the owner and a passkey.
 - Before a first enrollment the operator completes one identity check with the proofing provider (Stripe Identity). The coordinator stores the provider's verification id, the outcome, the time, and `identityHash = HMAC(networkSecret, normalized legal name ‖ date of birth ‖ document country)`. It stores no document image, number or address.
 - An account whose `identityHash` matches another live or revoked operator is refused and logged.
-- The operator chooses a public handle (no `@`, unique). Only the handle is published.
+- The operator chooses a public handle (no `@`, unique). Only the handle is published; the verified legal identity stays private and is what revocation acts on. Operators are pseudonymous to the public.
 
 ### 4.3 Passkeys and hardware-bound machine keys
 
 - **Passkeys** sign the operator in, with user verification, and approve exactly three things: enrollment, revocation of their own keys, and changes to account identity. They never approve individual jobs.
 - **Machine keys** are P-256 and never leave the hardware:
   - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4).
-  - **Linux:** a TPM 2.0 resident key where a TPM exists, else a key file readable only by the daemon's user. The network cannot tell these apart in v1, so every Linux worker is **unattested**.
+  - **Linux:** a TPM 2.0 resident key where a TPM exists, else a key file readable only by the daemon's user. The network cannot tell these apart in v1, so every Linux worker is **unattested**: admitted at that tier with the 10% recheck floor (§4.9).
 - **Attestation tier** is a recorded, published property of each worker: `apple` or `none`. It is a trust label: it sets the recheck floor (4.10) and can be required by a model spec or job.
 - **Enrollment (headless-safe pairing).** Pairing always starts in the operator's signed-in session; the machine never presents a code for someone else to approve.
   1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line.
@@ -229,6 +230,7 @@ Every step is a transparency-log entry with the rule, the worker, the operator's
 | **Quarantine** | A confirmed recheck failure; a third warning in 30 days; an attestation failure on an enrolled worker; probed hardware differing from enrollment | No new tickets. Every unrechecked result of the worker since its last passed recheck is held out of snapshots and rechecked; failed ones are withdrawn and their jobs re-dispatched | Owner review: lift (results restored), or revoke |
 | **Revoke** | Two confirmed failures in 90 days; a forged or replayed signature; a fabricated canary; owner decision after quarantine | The machine key is revoked. For fraud the operator and all their keys are revoked and their identity hash barred. Every result since the last passed recheck is withdrawn and re-dispatched; affected snapshots are rebuilt under a new eval version and the change is logged | Permanent |
 
+- **Appeal.** An operator may file one appeal per enforcement step (warn, quarantine or revoke). An appeal is a logged record carrying the operator, the step referenced and a free-text statement. The owner resolves it as `upheld` or `reversed`, with a reason. Filing and resolution are both transparency-log entries (`appeal-filed`, `appeal-resolved`). It is a record, not a process: no SLA and no workflow engine. A step stays in effect while its appeal is open.
 - Quarantine is automatic. Revocation is proposed automatically and takes effect on the owner's confirmation in the owner console; until then the worker stays quarantined.
 - Until the tolerance spike reports, enforcement acts only on signals that do not depend on it: signatures, attestation, canary misses, plausibility, abandonment.
 - Every threshold in this section is an initial value. A change to one is a logged `policy-version` entry, never a silent edit.
@@ -368,12 +370,15 @@ All signed objects are canonical JSON (sorted keys, no whitespace, undefined dro
 | `release` | Release id and item-set digest (eval only) |
 | `workerId`, `machineKeyId`, `operatorId` | Who may redeem it |
 | `requiresAttestation` | `apple` or `none` |
+| `requester` | Who asked for the job. In v1 the only permitted requester is the owner; the coordinator refuses any other. |
 | `nonce` | 256 random bits, base64url |
 | `issuedAt` | Coordinator time |
 | `acceptBy` | Latest time the worker must accept |
 | `expiresAt` | Hard deadline for submission |
 | `coordinatorKeyId` | Which logged coordinator key signed it |
 | `signature` | Over all other fields |
+
+`requester` is fixed now so that admitting outside requesters later does not change the signed format.
 
 The **ticket digest** is the digest of the signed ticket including `signature`. Leases (heartbeat state) are coordinator-side rows, not signed objects; a heartbeat is a machine-key-signed request naming the ticket digest and the progress count.
 
@@ -408,6 +413,7 @@ A recheck execution replaces `output`/`tokens` with `claimedLogprobs` and `claim
 | `resultDigest`, `ticketDigest` | What it rules on |
 | `verdict` | `accepted` or `rejected` |
 | `checks` | Ordered list of intake check ids passed; for a rejection, the failed check and a reason string |
+| `requester` | Restated from the ticket |
 | `receivedAt` | Coordinator time |
 | `logIndex` | The transparency log entry recording it |
 | `coordinatorKeyId`, `signature` | |
@@ -441,7 +447,7 @@ The App Attest attestation object and the passkey assertion are stored privately
 
 ### 6.6 Transparency log entry
 
-`index`, `prevHash`, `type` (`operator-admitted`, `worker-enrolled`, `worker-reenrolled`, `key-revoked`, `runtime-build-added`, `runtime-build-withdrawn`, `model-spec-added`, `release-published`, `erratum-published`, `receipt`, `warn`, `quarantine`, `quarantine-lifted`, `revoke`, `result-withdrawn`, `tolerance-version`, `policy-version`, `snapshot-published`, `coordinator-key`), `payload` (type-specific, public fields and digests only), `at`, `hash = SHA-256(prevHash ‖ canonical(entry without hash))`. Every hour, and on every snapshot, the coordinator signs a **checkpoint** `{ index, hash, at }`, writes it to R2 and the site. Any reader can verify the chain from any checkpoint they hold.
+`index`, `prevHash`, `type` (`operator-admitted`, `worker-enrolled`, `worker-reenrolled`, `key-revoked`, `runtime-build-added`, `runtime-build-withdrawn`, `model-spec-added`, `release-published`, `erratum-published`, `receipt`, `warn`, `quarantine`, `quarantine-lifted`, `revoke`, `appeal-filed`, `appeal-resolved`, `result-withdrawn`, `tolerance-version`, `policy-version`, `snapshot-published`, `coordinator-key`), `payload` (type-specific, public fields and digests only), `at`, `hash = SHA-256(prevHash ‖ canonical(entry without hash))`. Every hour, and on every snapshot, the coordinator signs a **checkpoint** `{ index, hash, at }`, writes it to R2 and the site. Any reader can verify the chain from any checkpoint they hold.
 
 ## 7. The eval workload
 
@@ -514,7 +520,7 @@ The console's **Standing** page shows, per worker and for the operator overall, 
 - current recheck rate and what lowers it;
 - accepted, rejected and abandoned tickets (30 days and lifetime) with each rejection's failed check;
 - recheck outcomes, canary miss rate against its bound, plausibility flags with the band and the measured value;
-- every ladder step affecting them, linked to its log entry.
+- every ladder step affecting them, linked to its log entry, with a form to file one appeal per step and the status and reason of any appeal (`open`, `upheld`, `reversed`).
 
 The same numbers, minus rejection reasons, are on the operator's public page.
 
@@ -574,10 +580,6 @@ These components are copied from the predecessor project (`testbench/llms`) and 
 
 Nothing else is imported: no data, formats, digests or URLs.
 
-## 10. Open questions for the owner
+## 10. Open questions
 
-1. **Linux in v1.** The spec admits Linux workers at the unattested tier with a 10% recheck floor. Should v1 instead be Mac-only until a Linux attestation path exists?
-2. **Public operator identity.** The spec publishes only a chosen handle. Should operators instead be publicly named by their verified name, trading privacy for stronger public accountability?
-3. **Revocation and appeal.** The spec makes quarantine automatic and revocation owner-confirmed, with no formal appeal. Should operators get a defined appeal, and should revocation ever be fully automatic?
-4. **Why operators join.** With no payments, the spec offers public standing and attribution only. Is that the intended incentive for v1, or should something else (for example, priority access to the mesh for their own jobs later) be promised now?
-5. **Requesters beyond the owner.** v1 accepts jobs only from the owner. When agentic workloads arrive, will outside parties submit work, and should the v1 contracts already name a requester on the ticket?
+1. **Logprob tolerance.** The tolerance in §4.9 is pending a spike; until it reports, enforcement acts only on signals that do not depend on it (§4.13).
