@@ -1,0 +1,24 @@
+{
+  "name": "schwartz",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "engines": {
+    "node": ">=26.15.0"
+  },
+  "scripts": {
+    "check": "pnpm run lint && pnpm run boundaries && nx run-many -t typecheck test",
+    "lint": "biome check --error-on-warnings .",
+    "fix": "biome check --write .",
+    "boundaries": "node tools/boundaries/src/main.ts",
+    "typecheck": "nx run-many -t typecheck",
+    "test": "nx run-many -t test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "catalog:",
+    "nx": "^24.1.1",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

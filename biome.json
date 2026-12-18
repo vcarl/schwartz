@@ -1,0 +1,51 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    "includes": ["**", "!pnpm-lock.yaml", "!**/*.md"]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "javascript": {
+    "formatter": { "semicolons": "asNeeded", "quoteStyle": "double", "trailingCommas": "all" }
+  },
+  "assist": { "actions": { "source": { "organizeImports": "on" } } },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noConsole": "error"
+      },
+      "style": {
+        "noNonNullAssertion": "error",
+        "useImportType": "error",
+        "useExportType": "error",
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "paths": {
+              "@effect/schema": "Effect 3 package. Use effect/Schema (SPEC §9.4).",
+              "@effect/platform": "Effect 3 package. Use the effect package's platform modules (SPEC §9.4).",
+              "@effect/sql": "Effect 3 package. Use effect's sql modules (SPEC §9.4).",
+              "@effect/rpc": "Effect 3 package. Use effect's rpc modules (SPEC §9.4).",
+              "@effect/cli": "Effect 3 package. Use effect's cli modules (SPEC §9.4).",
+              "@effect/experimental": "Effect 3 package (SPEC §9.4)."
+            }
+          }
+        }
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["tools/**"],
+      "linter": { "rules": { "suspicious": { "noConsole": "off" } } }
+    }
+  ]
+}

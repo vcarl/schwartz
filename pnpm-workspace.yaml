@@ -1,0 +1,36 @@
+packages:
+  - apps/*
+  - services/*
+  - packages/*
+  - content/generators
+  - tools/*
+
+# One version of each shared dependency for the whole repo.
+# Every effect / @effect/* dependency must come from here (checked by tools/boundaries).
+catalog:
+  effect: ^4.2.1
+  "@effect/vitest": ^4.2.1
+  "@types/node": ^26.6.12
+  typescript: ^7.1.2
+  vitest: ^5.1.2
+  yaml: ^2.9.1
+
+catalogMode: strict
+strictPeerDependencies: true
+engineStrict: true
+saveExact: false
+
+overrides:
+  # nx core only runs package.json scripts here; no Nx TypeScript plugin is used.
+  "nx>typescript:peer": "^7.1.2"
+
+# Dependency install scripts run only when listed here.
+allowBuilds:
+  nx: false
+
+# Supply chain: refuse versions published less than a day ago.
+minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  # TypeScript 7.1.2 (first stable 7.1) was published 2026-12-17T21:07Z. Drop after 2026-12-19.
+  - typescript@7.1.2
+  - "@typescript/*@7.1.2"
