@@ -1,0 +1,19 @@
+{
+  "name": "@schwartz/tool-boundaries",
+  "private": true,
+  "description": "Checks workspace dependency rules derived from the spec.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "check": "node src/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "dependencies": {
+    "yaml": "catalog:"
+  }
+}
