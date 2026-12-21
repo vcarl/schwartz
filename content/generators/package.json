@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/generators",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Item generators (SPEC \u00a78.5).",
   "type": "module",
   "exports": {

@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/coordinator",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "HttpApi, queue, leases, intake, standing, log (SPEC \u00a75.1).",
   "type": "module",
   "exports": {

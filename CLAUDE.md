@@ -6,4 +6,5 @@
 - Shared dependency versions live in the `catalog:` in `pnpm-workspace.yaml` (`catalogMode: strict`).
 - Only `packages/*` may be depended on. Dependency rules that come from the spec (e.g. worker code never reaches `@schwartz/scorers`) live in `tools/boundaries/src/rules.ts`; add a rule there with a spec citation and a test when the spec implies one.
 - Workspace packages export TypeScript source directly (`"exports": "./src/index.ts"`); there is no build step for libraries.
+- License: AGPL-3.0-only (`LICENSE`, `NOTICE`). The predecessor is AGPL-3.0-only too, so its code ports as is; third-party material it vendors (see its NOTICE) needs its own NOTICE entry here before it is copied.
 - Commit messages: conventional style (`feat(coordinator): ...`, `docs(spec): ...`).

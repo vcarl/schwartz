@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/scorers",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Scorers, scoring rules version, golden corpus (SPEC \u00a77.1).",
   "type": "module",
   "exports": {

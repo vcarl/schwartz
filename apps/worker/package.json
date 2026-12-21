@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/worker",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Worker daemon entrypoint and Linux image (SPEC \u00a79.3).",
   "type": "module",
   "exports": {

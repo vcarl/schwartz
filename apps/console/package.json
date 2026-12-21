@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/console",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Operator and owner console (SPEC \u00a75.1).",
   "type": "module",
   "exports": {

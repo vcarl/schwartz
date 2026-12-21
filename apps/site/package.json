@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/site",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Public read-only site (SPEC \u00a75.1).",
   "type": "module",
   "exports": {

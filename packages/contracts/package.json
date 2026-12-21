@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/contracts",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Schemas for every wire object and the HttpApi definition (SPEC \u00a76).",
   "type": "module",
   "exports": {

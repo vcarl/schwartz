@@ -1,0 +1,9 @@
+schwartz
+Copyright (C) 2026 Carl Vitullo
+
+Licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only);
+see LICENSE.
+
+Portions are ported from the llms benchmark harness
+(https://github.com/vcarl/benchmark-local-llms), Copyright (C) 2026 Carl Vitullo,
+also AGPL-3.0-only (SPEC §9.4).

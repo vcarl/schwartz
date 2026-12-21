@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/db-schema",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Tables, migrations, row codecs (SPEC \u00a79.1).",
   "type": "module",
   "exports": {

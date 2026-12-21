@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/worker-core",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Runtime supervisor, inference client, executors, result writer (SPEC \u00a75.6).",
   "type": "module",
   "exports": {

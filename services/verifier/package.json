@@ -1,6 +1,7 @@
 {
   "name": "@schwartz/verifier",
   "private": true,
+  "license": "AGPL-3.0-only",
   "description": "Grading, rechecks, canaries, plausibility, snapshots (SPEC \u00a75.1).",
   "type": "module",
   "exports": {
