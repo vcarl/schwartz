@@ -509,7 +509,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 | `heartbeat` | `ticketDigest`, `progress` (executions done) | The new lease deadline |
 | `release` | `ticketDigest`, `reason` | Nothing |
 | `upload` | `ticketDigest`, `resultDigest`, `size` | A presigned PUT URL for one object of that size under `incoming/` |
-| `models` | | The model specs this worker could serve on its runtime builds, each with its sources and total size |
+| `models` | `runtimeBuilds` (digests it holds) | The model specs this worker could serve on its runtime builds, each with its sources and total size |
 | `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
 ## 7. The eval workload

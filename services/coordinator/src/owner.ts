@@ -6,16 +6,14 @@ import {
   Digest,
   decodeStrict,
   digestOf,
-  type EnrollmentRecord,
   EnrollmentRequest,
-  fingerprintWordsOf,
   Handle,
   LIMITS,
   ModelSpec,
-  signObject,
   verifyObject,
   workerIdOf,
 } from "@schwartz/contracts"
+import type { Role } from "@schwartz/contracts/console"
 import { JobFile } from "@schwartz/contracts/job-file"
 import {
   GradeRow,
@@ -27,9 +25,11 @@ import {
 } from "@schwartz/db-schema"
 import { Effect, FileSystem, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { admitWorker, machineOf } from "./enrollment.ts"
 import { appendLog, requireLoggedKey } from "./log.ts"
 import { CoordinatorKey, iso, now, OwnerError } from "./node.ts"
 import { nonEmpty, rowsOf } from "./sql.ts"
+import { newToken, shaOf } from "./token.ts"
 
 const readJson = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, path: string) =>
   Effect.gen(function* () {
@@ -47,59 +47,50 @@ export const enroll = Effect.fnUntraced(function* (path: string, handleInput: st
   const sql = yield* SqlClient.SqlClient
   const key = yield* CoordinatorKey
   yield* requireLoggedKey
-  const operatorHandle = yield* decodeStrict(Handle)(handleInput)
+  const handle = yield* decodeStrict(Handle)(handleInput)
   const request = yield* readJson(EnrollmentRequest, path)
   if (!verifyObject(request.machinePublicKey, request))
     return yield* new OwnerError({ message: "the request's signature does not verify" })
   if (request.node !== key.keyId)
     return yield* new OwnerError({ message: "the request is for another node" })
-
-  const {
-    kind: _kind,
-    node: _node,
-    signedAt: _signedAt,
-    signature: _signature,
-    token: _token,
-    ...machine
-  } = request
-  const enrolledAt = iso(yield* now)
-  const record: EnrollmentRecord = signObject(key, {
-    kind: "enrollment",
-    workerId: workerIdOf(request.machineKeyId),
-    operatorHandle,
-    ...machine,
-    attestation: { tier: "none" },
-    fingerprintWords: fingerprintWordsOf(request.machineKeyId),
-    calibration: null,
-    operatorApproval: null,
-    enrolledAt,
-    coordinatorKeyId: key.keyId,
-  })
-  yield* sql.withTransaction(
+  return yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`INSERT INTO operators ${sql.insert({
         id: randomUUID(),
-        handle: operatorHandle,
-        admittedAt: enrolledAt,
+        handle,
+        admittedAt: iso(yield* now),
       })} ON CONFLICT (handle) DO NOTHING`
       const [operator] = yield* rowsOf(OperatorRow)(
-        sql`SELECT * FROM operators WHERE handle = ${operatorHandle}`,
+        sql`SELECT * FROM operators WHERE handle = ${handle}`,
       )
       if (operator === undefined) return yield* Effect.die("operator was not stored")
-      const added = yield* sql`INSERT INTO workers ${sql.insert({
-        id: record.workerId,
-        operatorId: operator.id,
-        machineKeyId: record.machineKeyId,
-        supplierAccount: operatorHandle,
-        enrollment: JSON.stringify(record),
-      })} ON CONFLICT DO NOTHING RETURNING id`
-      if (added.length === 0)
-        return yield* new OwnerError({ message: `worker ${record.workerId} is already enrolled` })
-      yield* appendLog({ type: "worker-enrolled", payload: record })
+      const record = yield* admitWorker(machineOf(request), operator, null)
+      return (
+        record ??
+        (yield* new OwnerError({
+          message: `worker ${workerIdOf(request.machineKeyId)} is already enrolled`,
+        }))
+      )
     }),
   )
-  return record
 })
+
+/** An invite is shown once, here; only its digest is kept (SPEC §4.2). */
+export const createInvite = Effect.fnUntraced(function* (role: Role, createdBy: string | null) {
+  const sql = yield* SqlClient.SqlClient
+  const invite = newToken()
+  const at = yield* now
+  const expiresAt = iso(at + INVITE_MS)
+  yield* sql`INSERT INTO invites ${sql.insert({
+    tokenSha: shaOf(invite),
+    role,
+    createdBy,
+    createdAt: iso(at),
+    expiresAt,
+  })}`
+  return { invite, expiresAt }
+})
+const INVITE_MS = 7 * 24 * 3600 * 1_000
 
 /** The key is refused from now on. A ticket it holds runs out by itself. */
 export const revoke = Effect.fnUntraced(function* (workerId: string) {

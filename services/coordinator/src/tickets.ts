@@ -366,7 +366,10 @@ export const ticketFor = Effect.fnUntraced(function* (workerId: string, ad: Adve
         if (!(yield* lapsed(held, at))) return held.ticket
         yield* expire(held, at)
       }
-      return ad.availability.status === "online" ? yield* claim(worker, ad) : null
+      // A drained worker finishes what it holds and gets nothing new (SPEC §8.1).
+      return ad.availability.status === "online" && worker.drainedAt === null
+        ? yield* claim(worker, ad)
+        : null
     }),
   )
 })
