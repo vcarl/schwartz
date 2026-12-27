@@ -33,6 +33,8 @@ export interface Machine {
   readonly privateNames: ReadonlyArray<string>
 }
 
+export const hasMachineKey = (home: string): boolean => existsSync(join(home, KEY_FILE))
+
 /** Empty in a container whose user has no name. */
 const userName = (): string => {
   try {

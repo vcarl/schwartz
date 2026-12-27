@@ -48,6 +48,8 @@ export interface Options {
   readonly modelSpec?: ModelSpec
   /** One input, one sample. */
   readonly single?: boolean
+  /** How far the node's clock is ahead of ours. */
+  readonly clockAheadMs?: number
   readonly models?: AvailableModels["models"]
   readonly onEnroll?: (
     request: EnrollmentRequest,
@@ -217,7 +219,10 @@ export const makeStub = (options: Options = {}) => {
     const kind = pathname.split("/").at(-1) ?? ""
     if (take(hangs, kind)) return new Promise<Response>(() => {})
     if (take(failures, kind)) throw new TypeError("fetch failed")
-    return handler(request)
+    const response = await handler(request)
+    const headers = new Headers(response.headers)
+    headers.set("date", new Date(Date.now() + (options.clockAheadMs ?? 0)).toUTCString())
+    return new Response(response.body, { status: response.status, headers })
   }
 
   return {

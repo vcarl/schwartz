@@ -14,6 +14,7 @@
  *   STAND_IN_FAIL_ON=text    answers HTTP 500 to a prompt that holds `text`
  *   STAND_IN_FAIL_ONCE=path  the two above happen once: the file at `path` records that it did
  *   STAND_IN_TEMPLATE=text   reports this chat template instead of its own
+ *   STAND_IN_DEVICES=lines   what --list-devices reports
  *   STAND_IN_IGNORE_SIGTERM  set: only SIGKILL stops it
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
@@ -29,7 +30,7 @@ if (args.includes("--version")) {
   process.exit(0)
 }
 if (args.includes("--list-devices")) {
-  process.stdout.write("Available devices:\n  (none)\n")
+  process.stdout.write(`Available devices:\n${env.STAND_IN_DEVICES || "  (none)"}\n`)
   process.exit(0)
 }
 if (args.includes("-m") && readFileSync(flag("-m")).subarray(0, 4).toString() !== "GGUF") {

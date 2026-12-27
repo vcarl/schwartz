@@ -6,9 +6,11 @@ import {
   addModelSpec,
   addWeights,
   buildDigest,
+  doctor,
   enroll,
   enrollmentRequest,
   fakeRuntimeLayer,
+  formatReport,
   HardwareChanged,
   hashFile,
   llamacppRuntimeLayer,
@@ -36,6 +38,7 @@ const number = (name: string, fallback: number): number => Number(process.env[na
 
 const USAGE = `usage: schwartz-worker <command>
   enroll --coordinator=... --coordinator-key=... --token=...   the command the console shows
+  doctor                                                       check everything a job needs
   run [--once]                                                 work until stopped
   init                                                         print a request the owner enrolls by hand
   weights add <file> | model add <modelspec.json>              use files already on this machine
@@ -50,18 +53,24 @@ const command = args[0] === "enroll" ? "enroll" : args.join(" ")
 const say = (text: string) => void process.stderr.write(`${text}\n`)
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
 
-/** `RUNTIME=fake` (the default) or `llamacpp`. */
+/** `RUNTIME=fake` (the default), which is null here, or `llamacpp`. */
+const runtimeFiles = () => {
+  const name = process.env["RUNTIME"] || "fake"
+  if (name === "fake") return null
+  if (name === "llamacpp")
+    return { dir: path("RUNTIME_DIR"), server: process.env["LLAMA_SERVER"] || "llama-server" }
+  throw new Error("RUNTIME must be fake or llamacpp")
+}
 const runtime = Layer.unwrap(
   Effect.sync(() => {
-    const name = process.env["RUNTIME"] || "fake"
-    if (name === "fake") return fakeRuntimeLayer({ delayMs: number("FAKE_RUNTIME_DELAY_MS", 0) })
-    if (name === "llamacpp")
-      return llamacppRuntimeLayer({
-        home: path("WORKER_HOME"),
-        runtimeDir: path("RUNTIME_DIR"),
-        server: process.env["LLAMA_SERVER"] || "llama-server",
-      })
-    throw new Error("RUNTIME must be fake or llamacpp")
+    const files = runtimeFiles()
+    return files === null
+      ? fakeRuntimeLayer({ delayMs: number("FAKE_RUNTIME_DELAY_MS", 0) })
+      : llamacppRuntimeLayer({
+          home: path("WORKER_HOME"),
+          runtimeDir: files.dir,
+          server: files.server,
+        })
   }),
 )
 
@@ -80,7 +89,7 @@ const onFiles = async (): Promise<unknown> => {
 }
 
 const savedNode = (): NodeAddress => {
-  const node = readNode(env("WORKER_HOME"))
+  const node = readNode(path("WORKER_HOME"))
   if (node === null)
     throw new Error(
       "this machine has not joined a node; press Add machine in the console and run the command it shows",
@@ -88,11 +97,35 @@ const savedNode = (): NodeAddress => {
   return node
 }
 
+/** Prints the report. False if anything would keep this machine from working. */
+const examine = (node: NodeAddress | null, joining: boolean) =>
+  doctor({ home: path("WORKER_HOME"), runtime: runtimeFiles(), node, joining }).pipe(
+    Effect.map((checks) => {
+      say(formatReport(checks))
+      return { checks, passed: checks.every((c) => c.status !== "failure") }
+    }),
+  )
+
+const doctorHere = Effect.gen(function* () {
+  const { checks, passed } = yield* examine(readNode(path("WORKER_HOME")), false)
+  if (!passed) process.exitCode = 1
+  return out({ passed, checks })
+})
+
+/** Doctor runs first (SPEC §5.6), so that a machine that cannot work does not use up its token. */
 const enrollHere = Effect.gen(function* () {
   const pairing = parsePairing(args.slice(1))
   if (pairing === null)
     throw new Error("the command is incomplete; copy all of it from the console's Add machine page")
-  const home = env("WORKER_HOME")
+  if (!(yield* examine(pairing, true)).passed)
+    throw new Error(
+      "\nThis machine cannot join yet. Fix the failures above, then run the same command again: the token has not been used, and is good for 10 minutes from when the console showed it.",
+    )
+  yield* joinNode(pairing).pipe(Effect.provide(runtime))
+})
+
+const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly token: string }) {
+  const home = path("WORKER_HOME")
   const { ref, workerBuild } = yield* Runtime
   const load = () => loadMachine(home, pairing.coordinatorPublicKey, true, ref.backend)
   const attempt = (machine: ReturnType<typeof load>) =>
@@ -125,10 +158,9 @@ const enrollHere = Effect.gen(function* () {
 })
 
 const withRuntime = Effect.gen(function* () {
-  if (command === "enroll") return yield* enrollHere
   const node = savedNode()
   const rt = yield* Runtime
-  const home = env("WORKER_HOME")
+  const home = path("WORKER_HOME")
   const machine = loadMachine(home, node.coordinatorPublicKey, command === "init", rt.ref.backend)
   if (command === "init") return out(enrollmentRequest(machine, rt.workerBuild))
   const config = {
@@ -140,13 +172,16 @@ const withRuntime = Effect.gen(function* () {
   }
   if (command === "run --once") return out((yield* runOnce(config)) ?? { outcome: "none" })
   return yield* runForever(config)
-}).pipe(Effect.provide(runtime), Effect.provide(FetchHttpClient.layer), maxBodySize)
+}).pipe(Effect.provide(runtime))
 
-const program = (
-  ["enroll", "init", "run", "run --once"].includes(command)
-    ? withRuntime
-    : Effect.promise(onFiles).pipe(Effect.map(out))
-).pipe(
+const program = Effect.suspend(() => {
+  if (command === "enroll") return enrollHere
+  if (command === "doctor") return doctorHere
+  if (["init", "run", "run --once"].includes(command)) return withRuntime
+  return Effect.promise(onFiles).pipe(Effect.map(out))
+}).pipe(
+  Effect.provide(FetchHttpClient.layer),
+  maxBodySize,
   // What we throw on purpose is a sentence for the operator; anything else keeps its stack.
   Effect.catchDefect((e) => {
     if (!(e instanceof Error) || e.constructor !== Error) return Effect.die(e)

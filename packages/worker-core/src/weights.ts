@@ -66,6 +66,8 @@ export const fileStamp = (path: string): string => {
 
 export const modelSpecPath = (home: string, digest: string) =>
   join(home, "models", `${digest}.json`)
+/** Where the node keeps inputs and results, as last seen: the origin only, for `doctor`. */
+export const storageHostPath = (home: string) => join(home, "storage-host")
 export const weightsPath = (home: string, digest: string) => join(home, "weights", digest)
 
 /** Links a file into the cache under its digest. Nothing is copied. */
@@ -102,27 +104,33 @@ export const addModelSpec = async (home: string, file: string): Promise<string> 
 
 const decodeSpec = decodeCanonical(ModelSpec, LIMITS.blobBytes)
 
+/** Every model spec this worker was told about, by digest. A damaged file is left out. */
+export const knownModelSpecs = (home: string): ReadonlyMap<string, ModelSpec> => {
+  const dir = join(home, "models")
+  const specs = new Map<string, ModelSpec>()
+  if (!existsSync(dir)) return specs
+  for (const name of readdirSync(dir)) {
+    if (!/^[0-9a-f]{64}\.json$/.test(name)) continue
+    const spec = Effect.runSync(Effect.option(decodeSpec(readFileSync(join(dir, name)))))
+    if (spec._tag === "Some" && `${digestOf(spec.value)}.json` === name)
+      specs.set(name.slice(0, 64), spec.value)
+  }
+  return specs
+}
+
 /** Digests of the known specs that name this runtime build and whose weights are in the cache. */
 export const heldModelSpecs = (
   home: string,
   runtimeFamily: string,
   runtimeBuild: string,
-): ReadonlyArray<string> => {
-  const dir = join(home, "models")
-  if (!existsSync(dir)) return []
-  return readdirSync(dir)
-    .filter((name) => /^[0-9a-f]{64}\.json$/.test(name))
-    .filter((name) => {
-      const spec = Effect.runSync(Effect.option(decodeSpec(readFileSync(join(dir, name)))))
-      return (
-        spec._tag === "Some" &&
-        `${digestOf(spec.value)}.json` === name &&
-        spec.value.runtimeFamily === runtimeFamily &&
-        spec.value.runtimeBuilds.includes(runtimeBuild) &&
+): ReadonlyArray<string> =>
+  [...knownModelSpecs(home)]
+    .filter(
+      ([, spec]) =>
+        spec.runtimeFamily === runtimeFamily &&
+        spec.runtimeBuilds.includes(runtimeBuild) &&
         // ponytail: one GGUF file per model; split weights need their original names to load.
-        spec.value.weightsDigests.length === 1 &&
-        spec.value.weightsDigests.every((digest) => existsSync(weightsPath(home, digest)))
-      )
-    })
-    .map((name) => name.slice(0, 64))
-}
+        spec.weightsDigests.length === 1 &&
+        spec.weightsDigests.every((digest) => existsSync(weightsPath(home, digest))),
+    )
+    .map(([digest]) => digest)

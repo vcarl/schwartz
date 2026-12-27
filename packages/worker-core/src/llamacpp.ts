@@ -79,16 +79,16 @@ const BACKENDS: Readonly<Record<string, string>> = {
   SYCL: "sycl",
 }
 
-/** The first GPU device's backend, else `cpu`. Mesa's llvmpipe is a CPU rasterizer. */
-export const listedBackend = (list: string): string => {
-  for (const line of list.split("\n")) {
+/** The GPUs in `--list-devices`. Mesa's llvmpipe is a CPU rasterizer. */
+export const listedDevices = (
+  list: string,
+): ReadonlyArray<{ readonly backend: string; readonly name: string }> =>
+  list.split("\n").flatMap((line) => {
     const [, device = "", name = ""] =
       /^\s+([A-Za-z]+?)\d*: (.*) \(\d+ MiB, \d+ MiB free\)/.exec(line) ?? []
     const backend = BACKENDS[device]
-    if (backend !== undefined && !/llvmpipe|lavapipe/i.test(name)) return backend
-  }
-  return "cpu"
-}
+    return backend === undefined || /llvmpipe|lavapipe/i.test(name) ? [] : [{ backend, name }]
+  })
 
 /** One request to the local server. No client timeout: a long prompt answers after minutes. */
 const send = (
@@ -210,7 +210,8 @@ const workerSourceDigest = () =>
     "packages/worker-core/src",
   ])
 
-const describe = async (runtimeDir: string, server: string) => {
+/** Hashes a build and starts it twice, without a model, to learn its version and its devices. */
+export const describeRuntime = async (runtimeDir: string, server: string) => {
   const root = realpathSync(runtimeDir)
   const command = join(root, server)
   if (!realpathSync(command).startsWith(root + sep))
@@ -219,16 +220,17 @@ const describe = async (runtimeDir: string, server: string) => {
   // As the server will run: some builds find their backends from the working directory.
   const as = { cwd: root, env: cleanEnv() }
   const version = await run(command, ["--version"], as)
-  const devices = await run(command, ["--list-devices"], as)
+  const { stdout } = await run(command, ["--list-devices"], as)
+  const devices = listedDevices(stdout)
   const ref: RuntimeRef = {
     family: FAMILY,
     version: (/^version: (.+)$/m.exec(version.stdout + version.stderr)?.[1] ?? "unknown")
       .trim()
       .slice(0, 64),
-    backend: listedBackend(devices.stdout),
+    backend: devices[0]?.backend ?? "cpu",
     artifactDigest,
   }
-  return { root, command, ref, workerBuild: await workerSourceDigest() }
+  return { root, command, ref, devices: devices.map((d) => d.name) }
 }
 
 /** Resident memory in bytes, or null. The runtime holds its weights and cache for its whole life. */
@@ -255,9 +257,10 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
   Layer.effect(Runtime)(
     Effect.gen(function* () {
       const layerScope = yield* Scope.Scope
-      const { root, command, ref, workerBuild } = yield* Effect.promise(() =>
-        describe(options.runtimeDir, options.server),
+      const { root, command, ref } = yield* Effect.promise(() =>
+        describeRuntime(options.runtimeDir, options.server),
       )
+      const workerBuild = yield* Effect.promise(workerSourceDigest)
       /** The spec of the last `load`, for a restart. */
       let wanted: ModelSpec | undefined
       let current:

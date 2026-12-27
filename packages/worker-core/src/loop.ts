@@ -1,5 +1,5 @@
 /** The ticket loop (SPEC §4.6, §5.6): poll, check, run, seal, upload, finalize. */
-import { existsSync } from "node:fs"
+import { existsSync, writeFileSync } from "node:fs"
 import {
   type Assignment,
   digestOf,
@@ -23,6 +23,7 @@ import {
   Untrusted,
   verifyAssignment,
 } from "./ticket.ts"
+import { storageHostPath } from "./weights.ts"
 
 export interface WorkerConfig {
   readonly machine: Machine
@@ -134,6 +135,9 @@ export const handleAssignment = (
     const path = openPath(config.home, ticketDigest)
     yield* Effect.sync(() => discardOthers(config.home, ticketDigest))
     const resuming = existsSync(path)
+    const origin = URL.parse(assignment.inputs[0]?.url ?? "")?.origin
+    if (origin !== undefined)
+      yield* onDisk(() => writeFileSync(storageHostPath(config.home), origin)).pipe(Effect.ignore)
     const sealedEarlier = yield* readSealed(path, ticketDigest, boundsOf(assignment))
 
     const progress = yield* Ref.make(0)

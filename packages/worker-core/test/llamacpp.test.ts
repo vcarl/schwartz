@@ -34,7 +34,7 @@ import {
   readGgufHeader,
   runOnce,
 } from "../src/index.ts"
-import { listedBackend, withdrawalMs } from "../src/llamacpp.ts"
+import { listedDevices, withdrawalMs } from "../src/llamacpp.ts"
 import { lockHome } from "../src/lock.ts"
 import { startServer } from "../src/supervisor.ts"
 import { installStandIn, STAND_IN_TEMPLATE, standInGguf } from "../src/testing/index.ts"
@@ -426,10 +426,19 @@ it("reads a GGUF header without a runtime, and refuses a cut one", () => {
   expect(() => readGgufHeader(path)).toThrow(/cut short/)
 })
 
-it("reads the backend from llama-server's device list", () => {
-  const list = (line: string) => listedBackend(`Available devices:\n${line}\n`)
-  expect(list("  MTL0: Apple M4 Max (49152 MiB, 49151 MiB free)")).toBe("metal")
-  expect(list("  CUDA0: NVIDIA GB10 (122502 MiB, 119000 MiB free)")).toBe("cuda")
-  expect(list("  Vulkan0: llvmpipe (LLVM 20) (1024 MiB, 1024 MiB free)")).toBe("cpu")
-  expect(list("  (none)")).toBe("cpu")
+it("reads the GPUs from llama-server's device list", () => {
+  const list = (line: string) => listedDevices(`Available devices:\n${line}\n`)
+  expect(list("  MTL0: Example Chip (49152 MiB, 49151 MiB free)")).toEqual([
+    { backend: "metal", name: "Example Chip" },
+  ])
+  expect(
+    list(
+      "  CUDA0: NVIDIA A (24000 MiB, 23000 MiB free)\n  CUDA1: NVIDIA A (24000 MiB, 1 MiB free)",
+    ),
+  ).toEqual([
+    { backend: "cuda", name: "NVIDIA A" },
+    { backend: "cuda", name: "NVIDIA A" },
+  ])
+  expect(list("  Vulkan0: llvmpipe (LLVM 20) (1024 MiB, 1024 MiB free)")).toEqual([])
+  expect(list("  (none)")).toEqual([])
 })

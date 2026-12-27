@@ -1,4 +1,5 @@
 export { maxBodySize } from "./coordinator.ts"
+export { type Check, doctor, formatReport } from "./doctor.ts"
 export { type EnrollOutcome, enroll } from "./enroll.ts"
 export { fakeRuntimeLayer } from "./fake-runtime.ts"
 export { readGgufHeader } from "./gguf.ts"
