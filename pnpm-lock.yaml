@@ -524,6 +524,12 @@ importers:
       '@schwartz/db-schema':
         specifier: workspace:*
         version: link:../../packages/db-schema
+      '@schwartz/worker-core':
+        specifier: workspace:*
+        version: link:../../packages/worker-core
+      aws4fetch:
+        specifier: 'catalog:'
+        version: 1.0.20
       effect:
         specifier: 'catalog:'
         version: 4.2.2
