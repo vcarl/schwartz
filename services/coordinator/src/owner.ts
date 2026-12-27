@@ -76,6 +76,8 @@ export const enroll = Effect.fnUntraced(function* (path: string, handleInput: st
 })
 
 const INVITE_MS = 7 * 24 * 3600 * 1_000
+/** An invite to an existing account is full access to it, so it is short-lived (SPEC §4.3). */
+const RECOVERY_MS = 3600 * 1_000
 
 /** An invite is shown once, here; only its digest is kept (SPEC §4.2). */
 export const createInvite = Effect.fnUntraced(function* (
@@ -85,7 +87,7 @@ export const createInvite = Effect.fnUntraced(function* (
   const sql = yield* SqlClient.SqlClient
   const invite = newToken()
   const at = yield* now
-  const expiresAt = iso(at + INVITE_MS)
+  const expiresAt = iso(at + (from.forOperator === undefined ? INVITE_MS : RECOVERY_MS))
   yield* sql`INSERT INTO invites ${sql.insert({
     tokenSha: shaOf(invite),
     role,
@@ -146,7 +148,8 @@ export const inviteWithLink = Effect.fnUntraced(function* (
 
 /**
  * Shuts everyone out of an account, for a lost or stolen passkey (SPEC §4.3): its passkeys and
- * sessions, and whatever they could have left open. Its machines stay enrolled.
+ * sessions, and whatever they could have left open. Its machines and the accounts it invited stay,
+ * and are listed: a thief may have added some, which only the owner can tell.
  */
 export const resetAccount = Effect.fnUntraced(function* (handle: string) {
   const sql = yield* SqlClient.SqlClient
@@ -158,12 +161,31 @@ export const resetAccount = Effect.fnUntraced(function* (handle: string) {
       const sessions = yield* sql`DELETE FROM sessions WHERE operator_id = ${id} RETURNING 1`
       const tokens = yield* sql`DELETE FROM enrollment_tokens
         WHERE operator_id = ${id} AND used_at IS NULL RETURNING 1`
-      const pending = yield* sql`UPDATE enrollments SET state = 'discarded'
+      const pending =
+        yield* sql`UPDATE enrollments SET state = 'discarded', ended_at = ${iso(yield* now)}
         WHERE operator_id = ${id} AND state = 'pending' RETURNING 1`
       const invites = yield* sql`DELETE FROM invites
         WHERE (created_by = ${id} OR for_operator = ${id}) AND used_by IS NULL RETURNING 1`
+      const machines = yield* rowsOf(WorkerRow)(
+        sql`SELECT * FROM workers WHERE operator_id = ${id} AND revoked_at IS NULL
+          ORDER BY enrollment->>'enrolledAt'`,
+      )
+      const invited = yield* rowsOf(OperatorRow)(
+        sql`SELECT o.* FROM invites i JOIN operators o ON o.id = i.used_by
+          WHERE i.created_by = ${id} ORDER BY o.admitted_at`,
+      )
       return {
         handle,
+        machines: machines.map((w) => ({
+          workerId: w.id,
+          hardwareClass: w.enrollment.hardwareClass,
+          enrolledAt: w.enrollment.enrolledAt,
+          lastSeenAt: w.lastSeenAt?.toISOString() ?? null,
+        })),
+        invited: invited.map((o) => ({
+          handle: o.handle,
+          joinedAt: o.admittedAt.toISOString(),
+        })),
         removed: {
           passkeys: passkeys.length,
           sessions: sessions.length,
