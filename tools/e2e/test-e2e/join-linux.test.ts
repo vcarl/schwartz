@@ -1,0 +1,234 @@
+/**
+ * M2: docs/JOIN.md for "Linux on CPU", followed literally in a Linux container (the machine) that
+ * drives this host's Docker engine through its socket and shares no files with it. The commands come
+ * from the file itself, so a wrong step fails here. The runtime is the stand-in, laid over the image
+ * the install built; the weights come from a local HTTPS server. The systemd unit cannot run here.
+ */
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { digestBytes, digestOf } from "@schwartz/contracts"
+import { fakeJobFile } from "@schwartz/contracts/fixtures"
+import { installStandIn, standInGguf } from "@schwartz/worker-core/testing"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import {
+  addMachine,
+  launch,
+  newPerson,
+  operatorInvite,
+  owner,
+  signUp,
+  visible,
+  wordsPrinted,
+  wordsShown,
+} from "../src/browser.ts"
+import { type Proc, type Scenario, spawnCommand, startScenario, waitFor } from "../src/harness.ts"
+import { docker, guideBlock, guideSpans, serveOverHttps, writeContext } from "../src/join-guide.ts"
+import { jobState, tickets, workerRows } from "../src/queries.ts"
+
+const MACHINE = "schwartz-e2e-machine"
+const NETWORK = "schwartz-e2e-net"
+const PATH_IN_MACHINE =
+  "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/** Runs a shell command in the machine and returns what it printed. */
+const inMachine = (command: string): Proc =>
+  spawnCommand(
+    "docker",
+    ["exec", "-w", "/root", "-e", `PATH=${PATH_IN_MACHINE}`, MACHINE, "sh", "-c", command],
+    process.env,
+  )
+
+const ok = async (proc: Proc) => {
+  const code = await proc.exited
+  if (code !== 0) throw new Error(`exited ${code}\n${proc.stdout()}\n${proc.stderr()}`)
+  return proc
+}
+
+const exists = async (...args: Array<string>) => (await docker(...args)).trim() !== ""
+
+let scratch: string
+let https: Awaited<ReturnType<typeof serveOverHttps>> | undefined
+let scenario: Scenario | undefined
+let closeScenario: (() => Promise<void>) | undefined
+let browser: Awaited<ReturnType<typeof launch>>
+
+beforeAll(async () => {
+  // Never overwrite a real worker: the install uses these names.
+  expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
+  expect(await exists("ps", "-aq", "--filter", "name=schwartz-worker")).toBe(false)
+  expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
+  scratch = await mkdtemp(join(tmpdir(), "schwartz-linux-"))
+  browser = await launch()
+})
+
+afterAll(async () => {
+  await browser?.close()
+  await closeScenario?.()
+  https?.server.close()
+  // Only what this test made: the checks above showed that none of it existed before.
+  const quiet = (...args: Array<string>) => docker(...args).catch(() => "")
+  await quiet("rm", "-f", MACHINE)
+  for (const id of (await quiet("ps", "-aq", "--filter", "ancestor=schwartz-worker")).split("\n"))
+    if (id !== "") await quiet("rm", "-f", id)
+  await quiet("network", "rm", NETWORK)
+  await quiet("volume", "rm", "schwartz-worker")
+  await quiet("image", "rm", "schwartz-worker")
+  await rm(scratch, { recursive: true, force: true })
+})
+
+describe("Linux on CPU", () => {
+  it("installs, checks, joins, chooses a model, runs unattended, survives a restart, drains and leaves", async () => {
+    // The machine: its own network, the repository copied in (the guide says `git clone`).
+    await docker("network", "create", NETWORK)
+    await docker(
+      "run",
+      "-d",
+      "--name",
+      MACHINE,
+      "--network",
+      NETWORK,
+      "-v",
+      "/var/run/docker.sock:/var/run/docker.sock",
+      "--entrypoint",
+      "sleep",
+      "docker:cli",
+      "infinity",
+    )
+    await ok(
+      spawnCommand(
+        "sh",
+        ["-c", `git archive --prefix=schwartz/ HEAD | docker cp - ${MACHINE}:/root`],
+        process.env,
+      ),
+    )
+
+    const install = (await guideBlock("Install")).filter((l) => !l.startsWith("git clone"))
+    const installed = await ok(inMachine(install.join("\n")))
+    expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
+    // The script says the directory is not on the PATH, as the guide says it may: it is added above.
+    expect(installed.stderr()).toContain("Add /root/.local/bin to your PATH")
+
+    const [check] = await guideBlock("Check")
+    const doctor = await ok(inMachine(check ?? ""))
+    expect(doctor.stdout()).toContain('"passed":true')
+
+    // The stand-in replaces llama.cpp in the image the install built; its CA lets the worker trust the weights server.
+    const standIn = await installStandIn(scratch)
+    https = await serveOverHttps(join(scratch, "tls"), { "/stand-in.gguf": standInGguf() })
+    const context = join(scratch, "layer")
+    await writeContext(context, {
+      Dockerfile:
+        "FROM schwartz-worker\nCOPY --chmod=755 llama-server.mjs /opt/runtime/\nCOPY cert.pem /ca.pem\nENV LLAMA_SERVER=llama-server.mjs NODE_EXTRA_CA_CERTS=/ca.pem\n",
+      "llama-server.mjs": await (await import("node:fs/promises")).readFile(
+        join(standIn.env.RUNTIME_DIR, "llama-server.mjs"),
+      ),
+      "cert.pem": await readFile(https.certFile),
+    })
+    await docker("build", "--tag", "schwartz-worker", context)
+    const { runtimeBuild } = JSON.parse(
+      (await ok(inMachine("schwartz-worker inspect /opt/runtime"))).stdout(),
+    ) as { runtimeBuild: string }
+
+    const started = await startScenario({ console: true, reachableFromContainers: true })
+    scenario = started.scenario
+    closeScenario = started.close
+    const s = scenario
+    const spec = {
+      ...standIn.modelSpec,
+      runtimeBuilds: [runtimeBuild],
+      weightsSources: [
+        {
+          digest: digestBytes(standInGguf()),
+          size: standInGguf().length,
+          url: `https://host.docker.internal:${https.port}/stand-in.gguf`,
+        },
+      ],
+    }
+    await s.cli("runtime", "add", runtimeBuild)
+    await s.cli("model", "add", await s.file("spec.json", spec))
+
+    // The console: the owner invites alice, who adds a machine.
+    const boss = await owner(s, browser)
+    const alice = await newPerson(browser)
+    await signUp(alice, s, await operatorInvite(boss), "alice")
+    const proc = inMachine(await addMachine(alice))
+    const printed = await wordsPrinted(proc)
+    await visible(alice.page.getByRole("list", { name: "Fingerprint words" }))
+    expect(await wordsShown(alice)).toEqual(printed)
+    await alice.page.getByRole("button", { name: /^Confirm machine / }).click()
+    await ok(proc)
+    const workerId = (
+      JSON.parse(proc.stdout().trim().split("\n").at(-1) ?? "{}") as { workerId: string }
+    ).workerId
+
+    const models = await guideBlock("Choose models")
+    const chosen = await ok(
+      inMachine(models.map((l) => l.replace("<name>", "stand-in")).join("\n")),
+    )
+    expect(chosen.stdout() + chosen.stderr()).toContain("stand-in")
+
+    // Run unattended: what the service manager does, and starts again after a kill.
+    s.startVerifier()
+    const serve = () => inMachine("schwartz-worker run")
+    let worker = serve()
+    const addJob = async (n: number) =>
+      (
+        (await s.cli(
+          "job",
+          "add",
+          await s.file(`job-${n}.json`, {
+            ...fakeJobFile,
+            modelSpecDigest: digestOf(spec),
+            requesterReference: `join-${n}`,
+          }),
+        )) as { jobId: string }
+      ).jobId
+    const first = await addJob(1)
+    await waitFor("the first job", async () => (await jobState(s, first)).state === "accepted", 180)
+
+    // The container dies; the worker comes back with the data it kept, and is the same worker.
+    for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))
+      if (id !== "") await docker("kill", id)
+    await worker.exited
+    worker = serve()
+    const second = await addJob(2)
+    await waitFor(
+      "the second job",
+      async () => (await jobState(s, second)).state === "accepted",
+      180,
+    )
+    expect((await workerRows(s)).map((w) => w.id)).toEqual([workerId])
+    expect((await tickets(s)).map((t) => t.workerId)).toEqual([workerId, workerId])
+
+    // Pause, from the console.
+    await alice.page.getByRole("link", { name: "Machines" }).click()
+    await alice.page.getByRole("button", { name: `Drain worker ${workerId}` }).click()
+    await visible(
+      alice.page
+        .getByRole("row", { name: new RegExp(workerId) })
+        .getByRole("cell", { name: "drained" }),
+    )
+    const third = await addJob(3)
+    await new Promise((r) => setTimeout(r, 6_000))
+    expect(await jobState(s, third)).toMatchObject({ state: "queued", attempts: 0 })
+
+    // Leave: revoke, stop, and delete what the guide lists.
+    await alice.page.getByRole("button", { name: `Revoke worker ${workerId}` }).click()
+    await alice.page.getByRole("button", { name: "Revoke it" }).click()
+    await visible(
+      alice.page
+        .getByRole("row", { name: new RegExp(workerId) })
+        .getByRole("cell", { name: "revoked" }),
+    )
+    for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))
+      if (id !== "") await docker("kill", id)
+    await worker.exited
+    const leave = await guideSpans("Leave")
+    const removals = leave.filter((c) => /^docker (volume|image) rm /.test(c))
+    expect(removals).toHaveLength(2)
+    await ok(inMachine(["rm ~/.local/bin/schwartz-worker", ...removals].join("\n")))
+    expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
+    expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
+  })
+})

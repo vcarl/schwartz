@@ -59,6 +59,16 @@ const connect = (database: string) =>
     ),
   )
 
+const freePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const probe = createServer()
+    probe.once("error", reject)
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address()
+      probe.close(() => resolve(typeof address === "object" && address !== null ? address.port : 0))
+    })
+  })
+
 export const waitFor = async <A>(
   what: string,
   probe: () => Promise<A | undefined | false>,
@@ -84,7 +94,11 @@ export interface Proc {
 const spawnProc = (script: string, args: Array<string>, env: NodeJS.ProcessEnv): Proc =>
   spawnCommand(NODE, [join(ROOT, script), ...args], env)
 
-const spawnCommand = (command: string, args: Array<string>, env: NodeJS.ProcessEnv): Proc => {
+export const spawnCommand = (
+  command: string,
+  args: Array<string>,
+  env: NodeJS.ProcessEnv,
+): Proc => {
   const child = spawn(command, args, { cwd: ROOT, env })
   let out = ""
   let err = ""
@@ -114,6 +128,8 @@ export interface ScenarioOptions {
   readonly kit?: RuntimeKit
   /** Serve the console build (`apps/console/dist`) at the coordinator's root. */
   readonly console?: boolean
+  /** Listen on every interface, and tell workers to come as `host.docker.internal`. */
+  readonly reachableFromContainers?: boolean
   readonly acceptSeconds?: number
   readonly leaseSeconds?: number
 }
@@ -190,6 +206,8 @@ export const startScenario = async (
     const db = connect(database)
     stops.push(() => db.dispose())
 
+    // A fixed port only when workers must be told the address before the node is listening.
+    const port = options.reachableFromContainers ? await freePort() : 0
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       DATABASE_URL: pgUrl(database),
@@ -198,8 +216,11 @@ export const startScenario = async (
       S3_ACCESS_KEY_ID: "schwartz",
       S3_SECRET_ACCESS_KEY: "schwartz-local",
       COORDINATOR_KEY_FILE: join(dir, "coordinator.key"),
-      HOST: "127.0.0.1",
-      PORT: "0",
+      HOST: options.reachableFromContainers ? "0.0.0.0" : "127.0.0.1",
+      PORT: String(port),
+      ...(options.reachableFromContainers
+        ? { PUBLIC_URL: `http://host.docker.internal:${port}` }
+        : {}),
       ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),
       ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
       LEASE_SECONDS: String(options.leaseSeconds ?? LEASE_SECONDS),
@@ -327,7 +348,7 @@ export const startScenario = async (
         return jobId
       },
       dir,
-      origin: listening.replace("127.0.0.1", "localhost"),
+      origin: `http://localhost:${new URL(listening).port}`,
       joinHome: async (name) => {
         const home = join(dir, `home-${name}`)
         const bin = join(dir, "bin")
