@@ -1,0 +1,98 @@
+/** Read-only views of the coordinator's database, for assertions and the demo. */
+import { LogEntry, Receipt, Ticket, UsageRecord } from "@schwartz/contracts"
+import { Effect, Schema } from "effect"
+import { SqlClient } from "effect/sql"
+import { type Scenario, waitFor } from "./harness.ts"
+
+const sql = SqlClient.SqlClient
+
+export const tickets = (s: Scenario) =>
+  s
+    .query(
+      sql.pipe(
+        Effect.flatMap(
+          (q) =>
+            q`SELECT ticket, state, attempt, worker_id, job_id FROM tickets ORDER BY issued_at`,
+        ),
+      ),
+    )
+    .then((rows) =>
+      rows.map((r) => ({
+        ticket: Schema.decodeUnknownSync(Ticket)(r["ticket"]),
+        state: r["state"] as string,
+        attempt: r["attempt"] as number,
+        workerId: r["workerId"] as string,
+      })),
+    )
+
+export const receipts = (s: Scenario) =>
+  s
+    .query(sql.pipe(Effect.flatMap((q) => q`SELECT receipt FROM receipts ORDER BY log_index`)))
+    .then((rows) => rows.map((r) => Schema.decodeUnknownSync(Receipt)(r["receipt"])))
+
+export const logEntries = (s: Scenario) =>
+  s
+    .query(sql.pipe(Effect.flatMap((q) => q`SELECT entry FROM log_entries ORDER BY index`)))
+    .then((rows) => rows.map((r) => Schema.decodeUnknownSync(LogEntry)(r["entry"])))
+
+export interface GradeView {
+  readonly inputDigest: string
+  readonly sample: number
+  readonly score: number
+}
+
+export const grades = (s: Scenario): Promise<ReadonlyArray<GradeView>> =>
+  s
+    .query(
+      sql.pipe(
+        Effect.flatMap(
+          (q) => q`
+            SELECT e.input_digest, e.sample, g.score
+            FROM grades g JOIN executions e ON e.digest = g.execution_digest
+            ORDER BY e.input_digest, e.sample`,
+        ),
+      ),
+    )
+    .then((rows) =>
+      rows.map((r) => ({
+        inputDigest: r["inputDigest"] as string,
+        sample: r["sample"] as number,
+        score: r["score"] as number,
+      })),
+    )
+
+export const executionCount = (s: Scenario) =>
+  s
+    .query(sql.pipe(Effect.flatMap((q) => q`SELECT count(*)::int AS n FROM executions`)))
+    .then((rows) => rows[0]?.["n"] as number)
+
+export const jobState = (s: Scenario, jobId: string) =>
+  s
+    .query(sql.pipe(Effect.flatMap((q) => q`SELECT state, attempts FROM jobs WHERE id = ${jobId}`)))
+    .then((rows) => ({
+      state: rows[0]?.["state"] as string,
+      attempts: rows[0]?.["attempts"] as number,
+    }))
+
+/** `usage <jobId>` through the CLI, in attempt order. */
+export const usage = async (s: Scenario, jobId: string) =>
+  Schema.decodeUnknownSync(Schema.Array(UsageRecord))(await s.cli("usage", jobId)).toSorted(
+    (a, b) => a.attempt - b.attempt,
+  )
+
+export const waitForGrades = (s: Scenario, count: number, seconds = 90) =>
+  waitFor(
+    `${count} grades`,
+    async () => {
+      const found = await grades(s)
+      return found.length >= count && found
+    },
+    seconds,
+  )
+
+/** The only element; a test that expects exactly one fails here, not later. */
+export const only = <A>(xs: ReadonlyArray<A>): A => {
+  const [first, ...rest] = xs
+  if (first === undefined || rest.length > 0) throw new Error(`expected one, got ${xs.length}`)
+  return first
+}

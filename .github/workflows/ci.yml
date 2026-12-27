@@ -33,3 +33,23 @@ jobs:
         run: pnpm run boundaries
       - name: Typecheck and test
         run: pnpm exec nx run-many -t typecheck test --output-style=static
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # tools/e2e starts and removes its own compose stack; the database tests use the default one.
+      - run: docker compose up -d --wait
+      - run: pnpm e2e
+      - name: Remove the stack
+        if: always()
+        run: docker compose down -v --remove-orphans
