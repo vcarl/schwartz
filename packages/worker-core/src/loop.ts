@@ -4,11 +4,13 @@ import {
   type Assignment,
   digestOf,
   type Receipt,
+  type RequestRefused,
   signObject,
   type Ticket,
 } from "@schwartz/contracts"
 import { Data, Effect, Fiber, Ref } from "effect"
 import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
+import { clockSkew, describeSkew, FIX_CLOCK } from "./doctor.ts"
 import { keepWeights } from "./download.ts"
 import { lockHome } from "./lock.ts"
 import type { Machine } from "./machine.ts"
@@ -221,13 +223,56 @@ export const handleAssignment = (
     return result
   })
 
-/** One poll. Null when nothing is assigned or the coordinator cannot be reached. */
+const JOIN_AGAIN =
+  "stop the worker, press Add machine in the console, run the command it shows, then start the worker"
+
+/** Why the node refuses this worker, and what its operator can do about it. */
+const refusalAdvice = Effect.fnUntraced(function* (
+  reason: RequestRefused["reason"],
+  coordinatorUrl: string,
+) {
+  switch (reason) {
+    case "revoked-key":
+      return `This machine was revoked, so it gets no more work. If you did not do that, stop the worker and ask the node's owner; to join again, ${JOIN_AGAIN}.`
+    case "unknown-key":
+      return `The node does not know this machine. To join it, ${JOIN_AGAIN}.`
+    case "wrong-node":
+      return `This machine is enrolled with another node than the one at ${new URL(coordinatorUrl).host}. To join this one, ${JOIN_AGAIN}.`
+    case "clock-skew": {
+      const skew = yield* clockSkew(coordinatorUrl)
+      const known =
+        skew === undefined || skew === null ? "this machine's clock is wrong" : describeSkew(skew)
+      return `The node refuses our requests because ${known}: ${FIX_CLOCK}.`
+    }
+    default:
+      return `The node refuses our requests (${reason}). Update the worker; if that does not help, ask the node's owner.`
+  }
+})
+
+/** After a refusal that only joining again can end. We stay up, or the system would restart us. */
+const LOCKED_OUT_SECONDS = 600
+
+/**
+ * One poll. No assignment when there is none or the coordinator cannot be reached; `lockedOut` when
+ * the node no longer takes this key.
+ */
 const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
   retried(coordinator.poll, Date.now() + 30_000, "poll").pipe(
     // No ticket is live, so no open result can be resumed. An unanswered poll proves nothing.
     Effect.tap((a) => Effect.sync(() => a === null && discardOthers(config.home, null))),
-    Effect.tapError((e) => Effect.logWarning(`poll failed: ${e._tag}`)),
-    Effect.catch(() => Effect.succeed(null)),
+    Effect.map((assignment) => ({ assignment, lockedOut: false })),
+    Effect.catch((e) =>
+      Effect.gen(function* () {
+        yield* Effect.logWarning(
+          e._tag === "RequestRefused"
+            ? yield* refusalAdvice(e.reason, config.coordinatorUrl)
+            : `poll failed: ${e._tag}`,
+        )
+        const lockedOut =
+          e._tag === "RequestRefused" && ["revoked-key", "unknown-key"].includes(e.reason)
+        return { assignment: null, lockedOut }
+      }),
+    ),
   )
 
 /** Polls once and handles the ticket it gets, if any. */
@@ -241,7 +286,7 @@ export const runOnce = (config: WorkerConfig) =>
       runtime.ref.artifactDigest,
       runtime.modelSpecs,
     )
-    const assignment = yield* pollOnce(config, coordinator)
+    const { assignment } = yield* pollOnce(config, coordinator)
     return assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
   }).pipe(Effect.scoped)
 
@@ -264,19 +309,22 @@ export const runForever = (config: WorkerConfig) =>
     }).pipe(Effect.forkScoped)
     let downloads: Fiber.Fiber<never> | undefined
     while (true) {
-      const assignment = yield* pollOnce(config, coordinator)
+      const { assignment, lockedOut } = yield* pollOnce(config, coordinator)
       // Only an accepted receipt may poll again at once: a released or dropped job comes straight
       // back, and would burn its attempts (SPEC §4.6).
       let done: Outcome | null = null
-      if (assignment !== null) {
+      if (assignment !== null || lockedOut) {
         // A download could take the bandwidth heartbeats need. It resumes where it stopped.
         if (downloads !== undefined) yield* Fiber.interrupt(downloads)
         downloads = undefined
-        done = yield* handleAssignment(config, coordinator, assignment)
+        if (assignment !== null) done = yield* handleAssignment(config, coordinator, assignment)
       }
       // Not before the node has answered: where it is decides where weights may be.
-      downloads ??= yield* startDownloads
+      if (!lockedOut) downloads ??= yield* startDownloads
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
-        yield* Effect.sleep(config.pollSeconds * 1000)
+        yield* Effect.sleep(
+          1000 *
+            (lockedOut ? Math.max(LOCKED_OUT_SECONDS, config.pollSeconds) : config.pollSeconds),
+        )
     }
   }).pipe(Effect.scoped)

@@ -249,11 +249,30 @@ const reach = (url: string) =>
     Effect.result,
   )
 
+/**
+ * How far the node's clock is ahead of ours, in ms. Undefined if the node does not answer, null if
+ * it does not say what time it is.
+ */
+export const clockSkew = Effect.fnUntraced(function* (coordinatorUrl: string) {
+  const asked = Date.now()
+  const reached = yield* reach(coordinatorUrl)
+  if (reached._tag === "Failure") return undefined
+  // To the second, and taken somewhere between the two readings of our own clock.
+  const skew = Date.parse(reached.success ?? "") + 500 - (asked + Date.now()) / 2
+  return Number.isNaN(skew) ? null : skew
+})
+
+/** e.g. `this machine's clock is 90 s behind the node's`. */
+export const describeSkew = (skew: number): string =>
+  `this machine's clock is ${Math.round(Math.abs(skew) / 1000)} s ${skew > 0 ? "behind" : "ahead of"} the node's`
+
+export const FIX_CLOCK =
+  "turn on time synchronization (Linux: `timedatectl set-ntp true`; WSL2: `wsl --shutdown` in Windows, then start it again)"
+
 const checkNode = Effect.fnUntraced(function* (node: NodeAddress) {
   const { host } = new URL(node.coordinatorUrl)
-  const asked = Date.now()
-  const reached = yield* reach(node.coordinatorUrl)
-  if (reached._tag === "Failure")
+  const skew = yield* clockSkew(node.coordinatorUrl)
+  if (skew === undefined)
     return [
       {
         name: "node",
@@ -263,19 +282,15 @@ const checkNode = Effect.fnUntraced(function* (node: NodeAddress) {
       },
     ] satisfies Array<Check>
   const checks: Array<Check> = [{ name: "node", status: "ok", detail: `${host} answers` }]
-  // To the second, and taken somewhere between the two readings of our own clock.
-  const theirs = Date.parse(reached.success ?? "")
-  const skew = theirs + 500 - (asked + Date.now()) / 2
-  const seconds = Math.round(Math.abs(skew) / 1000)
   checks.push(
-    Number.isNaN(theirs)
+    skew === null
       ? { name: "clock", status: "note", detail: "the node does not say what time it is" }
       : Math.abs(skew) > MAX_SKEW_MS
         ? {
             name: "clock",
             status: "failure",
-            detail: `this machine's clock is ${seconds} s ${skew > 0 ? "behind" : "ahead of"} the node's`,
-            fix: "turn on time synchronization (Linux: `timedatectl set-ntp true`; WSL2: `wsl --shutdown` in Windows, then start it again)",
+            detail: describeSkew(skew),
+            fix: FIX_CLOCK,
           }
         : { name: "clock", status: "ok", detail: "within 30 s of the node's" },
   )
