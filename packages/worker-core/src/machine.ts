@@ -75,7 +75,7 @@ export const loadMachine = (
         0,
         128,
       ),
-    privateNames: [os.hostname(), os.userInfo().username],
+    privateNames: [os.hostname(), os.userInfo().username, os.homedir()],
   }
 }
 

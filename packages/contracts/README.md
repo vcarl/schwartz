@@ -55,7 +55,7 @@ result.executionDigests[i] // replay index and grade key for result.executions[i
 
 Without `bounds`, `decodeResult` allows whatever any ticket could. `resultBytesLimit(bounds)` is the largest body the coordinator takes for a ticket.
 
-`encodeResult` does not validate. A worker runs `decodeResult` on its own bytes, and `privacyProblems(result, [hostname, userName])`, before it uploads them. Intake runs both, without the names.
+`encodeResult` does not validate. A worker runs `decodeResult` on its own bytes, and `privacyProblems(result, [hostname, userName, homeDirectory])`, before it uploads them. Intake runs both, without the names.
 
 `decodeCanonical(InputBlob, LIMITS.blobBytes)(bytes)` does the same for a content-addressed JSON object. Check `digestBytes(bytes)` against the digest you asked for first.
 

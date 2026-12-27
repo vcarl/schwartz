@@ -123,8 +123,8 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 3.10 Operators' privacy
 
-- **Mechanism.** Results carry no hostname, user name, file path or email; intake refuses any that do. The public record names an operator by handle and a worker by a short id; legal identity is never published and stays with the identity provider and the coordinator's private record and keyed hash.
-- **Proves.** Published data never contains the fields above.
+- **Mechanism.** Nothing a worker writes into a result holds a hostname, user name, file path or email; intake refuses any that does. Model output may mention paths and emails, because the model never sees the machine it runs on; the worker still refuses to seal output holding its own hostname, user name or home directory. The public record names an operator by handle and a worker by a short id; legal identity is never published and stays with the identity provider and the coordinator's private record and keyed hash.
+- **Proves.** The parts of published data that workers write never contain the fields above.
 - **Doesn't prove.** That an operator cannot be identified from their handle, region and hardware together.
 
 ## 4. Trust model v1: deter and detect
@@ -323,7 +323,7 @@ The coordinator runs these on every submitted result, in order. A submission tha
 4. The result body hashes to its digest, has canonical bytes, and its header's ticket digest, model spec digest, worker id and hardware id equal the ticket's and the registry's.
 5. The runtime digest is on the manifest; the weights digests equal the model spec's.
 6. Every requested input and sample is present exactly once; every execution's input digest and seed equal the ticket's; every `requestDigest` equals the digest of the request the coordinator rebuilds from the input blob, model spec and seed (§5.6).
-7. No host path, hostname, user name or email anywhere in the result.
+7. No host path, hostname, user name or email in the header or in any error text. Model output is not checked at intake: an honest answer may contain a path or an email.
 8. Timestamps lie within the lease; telemetry is present and well-formed.
 9. Replay: no ticket, result or execution digest already accepted.
 
@@ -361,7 +361,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 - **Weights.** Weights live in a worker-owned cache keyed by digest. The worker hashes files when they enter the cache and again on every load (streamed, before the runtime opens them); the load-time digest is what the result header records.
 - **MLX on macOS.** The Mac app bundles a relocatable Python with a pinned MLX and `mlx-lm`, signed inside the app like the llama.cpp builds. Its digest is the bundle directory's manifest digest.
 - **Resume.** Executions append to an open result file under the ticket digest. After a crash the daemon resumes the open file if its ticket is still live, and discards it if not. Only sealed results are uploaded.
-- **Privacy.** The worker strips nothing after the fact: it never writes host paths, names or user data into a result in the first place, and refuses to seal one that contains them.
+- **Privacy.** The worker strips nothing after the fact: it never writes host paths, names or user data into a result in the first place, and refuses to seal one that contains them. In model output it looks only for its own hostname, user name and home directory.
 - **Preflight.** `worker doctor` runs every check a ticket would need (runtime builds present and on the manifest, GPU and driver visible, weights cache readable, clock skew under 30 seconds, coordinator reachable) and prints one report naming every fix. Enrollment runs it first.
 
 ### 5.7 Workload interface (the agentic hook)

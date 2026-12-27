@@ -457,7 +457,11 @@ layer(Live)("tickets and intake", (it) => {
       }),
     ],
     ["a missing execution", "executions", (b) => ({ ...b, executions: b.executions.slice(1) })],
-    ["an email", "privacy", first(() => ({ output: "write to someone@gmail.com" }))],
+    [
+      "an email in an error",
+      "privacy",
+      first(() => ({ finishReason: "error", error: "ask someone@gmail.com" })),
+    ],
     ["a start before the lease", "timing", header({ startedAt: "1969-01-01T00:00:00.000Z" })],
     ["an end in the future", "timing", header({ finishedAt: "2099-01-01T00:00:00.000Z" })],
     ["no timing", "timing", first(() => ({ timing: noTiming }))],

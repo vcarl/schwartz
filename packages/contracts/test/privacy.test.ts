@@ -22,23 +22,29 @@ it("passes a clean result", () => {
   expect(privacyProblems(resultBody, ["buildbox", "ada"])).toEqual([])
 })
 
-it.each([
-  ["see /Users/ada/models/x.gguf", "host path"],
-  ["file:///home/ada/x", "host path"],
-  ["C:\\Users\\ada\\x", "host path"],
-  ["write to ada.l@corp.io.", "email"],
-])("refuses model output %j", (text, found) => {
-  expect(privacyProblems(withOutput(text))).toEqual([`execution 0 output: ${found}`])
-})
+const OWN = ["buildbox.local", "ada", "/Users/ada"]
+
+it.each(["see /Users/ada/models/x.gguf", "I am ada", "running on buildbox.local."])(
+  "refuses model output %j, which names this machine or its user",
+  (text) => {
+    expect(privacyProblems(withOutput(text), OWN)).toEqual([
+      "execution 0 output: this machine's hostname, user name or home directory",
+    ])
+    expect(privacyProblems(withOutput(text))).toEqual([])
+  },
+)
 
 it.each([
   "#!/usr/bin/env python",
   "threading.local() and ~/.bashrc",
   "https://site.org/home/news",
-  "mail ada@example.com",
+  "git clone git@github.com:org/repo.git",
+  "cd /home/user/project",
+  "C:\\Users\\name\\x",
+  "Ada Lovelace wrote to grace@corp.io about Canada",
   "@app.route('/x')",
 ])("allows model output %j, which says nothing about the host", (text) => {
-  expect(privacyProblems(withOutput(text), ["ada"])).toEqual([])
+  expect(privacyProblems(withOutput(text), OWN)).toEqual([])
 })
 
 it.each([
