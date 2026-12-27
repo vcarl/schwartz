@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Pins pnpm for the image build by its lockfile. Keep the version equal to packageManager in the root package.json.",
+  "dependencies": {
+    "pnpm": "12.30.1"
+  }
+}
