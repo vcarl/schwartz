@@ -2,7 +2,15 @@
 import { digestOf, verifyObject } from "@schwartz/contracts"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { ACCEPT_SECONDS, LEASE_SECONDS, type Scenario, startScenario } from "../src/harness.ts"
-import { executionCount, grades, jobState, receipts, tickets } from "../src/queries.ts"
+import {
+  executionCount,
+  grades,
+  jobState,
+  logEntries,
+  receipts,
+  tickets,
+  usage,
+} from "../src/queries.ts"
 import { acceptedReceipt, receiptOf, TestWorker } from "../src/worker-api.ts"
 
 let s: Scenario
@@ -154,18 +162,45 @@ describe("a result that must not be accepted", () => {
     await requeued(worker, jobId, assignment.ticket.ticketId)
   })
 
-  it("is refused as ended when a used ticket goes straight to finalize", async () => {
+  it("refuses a different result on a used ticket as ended, straight to finalize", async () => {
     const worker = await TestWorker.make(s, "a")
     await s.addJob("job-1")
     const assignment = await worker.assignment()
     const result = worker.result(assignment)
     acceptedReceipt(await worker.submit(assignment.ticket, result))
 
-    expect(await worker.finalize(assignment.ticket, result.digest, result.executionCount)).toEqual({
+    const other = digestOf("another result")
+    expect(await worker.finalize(assignment.ticket, other, result.executionCount)).toEqual({
       status: 409,
       body: { _tag: "TicketNotLive", reason: "ended" },
     })
     expect((await receipts(s)).filter((r) => r.verdict === "accepted")).toHaveLength(1)
+  })
+
+  // SPEC §6.8 (m0): repeating finalize for the same ticket and result returns the receipt
+  // already issued and records nothing. Fails until the coordinator implements that.
+  it("answers an identical finalize with the same receipt and records nothing new", async () => {
+    const worker = await TestWorker.make(s, "a")
+    const jobId = await s.addJob("job-1")
+    const assignment = await worker.assignment()
+    const result = worker.result(assignment)
+    const first = acceptedReceipt(await worker.submit(assignment.ticket, result))
+    const before = {
+      receipts: (await receipts(s)).length,
+      executions: await executionCount(s),
+      log: (await logEntries(s)).length,
+      usage: (await usage(s, jobId)).length,
+    }
+
+    const again = await worker.finalize(assignment.ticket, result.digest, result.executionCount)
+    expect(again.status).toBe(200)
+    expect(receiptOf(again)).toEqual(first)
+    expect({
+      receipts: (await receipts(s)).length,
+      executions: await executionCount(s),
+      log: (await logEntries(s)).length,
+      usage: (await usage(s, jobId)).length,
+    }).toEqual(before)
   })
 
   it("is refused when another key claims an enrolled worker's key id", async () => {
