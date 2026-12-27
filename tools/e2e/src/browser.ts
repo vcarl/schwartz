@@ -52,7 +52,7 @@ export const signUp = async ({ page }: Person, s: Scenario, invite: string, hand
 
 export const owner = async (s: Scenario, browser: Browser, handle = "owner-one") => {
   const person = await newPerson(browser)
-  const { invite } = (await s.cli("invite", "--role", "owner")) as { invite: string }
+  const { token: invite } = (await s.cli("invite", "--role", "owner")) as { token: string }
   await signUp(person, s, invite, handle)
   return person
 }

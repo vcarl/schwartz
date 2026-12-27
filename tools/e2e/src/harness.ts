@@ -206,8 +206,9 @@ export const startScenario = async (
     const db = connect(database)
     stops.push(() => db.dispose())
 
-    // A fixed port only when workers must be told the address before the node is listening.
-    const port = options.reachableFromContainers ? await freePort() : 0
+    // A fixed port: the node's address (ORIGIN) has to be known before it is listening, since the
+    // `invite` command prints links that start with it.
+    const port = await freePort()
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       DATABASE_URL: pgUrl(database),
@@ -218,6 +219,7 @@ export const startScenario = async (
       COORDINATOR_KEY_FILE: join(dir, "coordinator.key"),
       HOST: options.reachableFromContainers ? "0.0.0.0" : "127.0.0.1",
       PORT: String(port),
+      ORIGIN: `http://localhost:${port}`,
       ...(options.reachableFromContainers
         ? { PUBLIC_URL: `http://host.docker.internal:${port}` }
         : {}),

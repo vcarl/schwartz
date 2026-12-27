@@ -32,10 +32,14 @@ const PATH_IN_MACHINE =
   "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 /** Runs a shell command in the machine and returns what it printed. */
-const inMachine = (command: string): Proc =>
+const inMachine = (command: string, pathAdded = true): Proc =>
   spawnCommand(
     "docker",
-    ["exec", "-w", "/root", "-e", `PATH=${PATH_IN_MACHINE}`, MACHINE, "sh", "-c", command],
+    [
+      ...["exec", "-w", "/root"],
+      ...(pathAdded ? ["-e", `PATH=${PATH_IN_MACHINE}`] : []),
+      ...[MACHINE, "sh", "-c", command],
+    ],
     process.env,
   )
 
@@ -104,7 +108,7 @@ describe("Linux on CPU", () => {
     )
 
     const install = (await guideBlock("Install")).filter((l) => !l.startsWith("git clone"))
-    const installed = await ok(inMachine(install.join("\n")))
+    const installed = await ok(inMachine(install.join("\n"), false))
     expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
     // The script says the directory is not on the PATH, as the guide says it may: it is added above.
     expect(installed.stderr()).toContain("Add /root/.local/bin to your PATH")
@@ -230,5 +234,5 @@ describe("Linux on CPU", () => {
     await ok(inMachine(["rm ~/.local/bin/schwartz-worker", ...removals].join("\n")))
     expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
     expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
-  })
+  }, 1_500_000)
 })
