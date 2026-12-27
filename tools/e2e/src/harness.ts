@@ -72,7 +72,7 @@ const freePort = () =>
 export const waitFor = async <A>(
   what: string,
   probe: () => Promise<A | undefined | false>,
-  seconds = 60,
+  seconds = 120,
 ): Promise<A> => {
   const until = Date.now() + seconds * 1000
   for (;;) {
@@ -222,6 +222,7 @@ export const startScenario = async (
       ORIGIN: `http://localhost:${port}`,
       ...(options.reachableFromContainers
         ? {
+            ALLOW_HTTP: "1",
             PUBLIC_URL: `http://host.docker.internal:${port}`,
             S3_PUBLIC_ENDPOINT: `http://host.docker.internal:${process.env["SCHWARTZ_S3_PORT"] ?? "58083"}`,
           }

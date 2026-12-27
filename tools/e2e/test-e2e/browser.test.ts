@@ -10,7 +10,7 @@ import {
   visible,
 } from "../src/browser.ts"
 import { startScenario, waitFor } from "../src/harness.ts"
-import { jobState, tickets } from "../src/queries.ts"
+import { jobState, tickets, waitForPolls } from "../src/queries.ts"
 
 let browser: Awaited<ReturnType<typeof launch>>
 beforeAll(async () => {
@@ -50,7 +50,7 @@ it("an invited stranger joins a machine, sees its jobs live, drains, resumes and
         .getByRole("cell", { name: "drained" }),
     )
     const second = await s.addJob("job-2")
-    await new Promise((r) => setTimeout(r, 5_000))
+    await waitForPolls(s, workerId)
     expect(await jobState(s, second)).toMatchObject({ state: "queued", attempts: 0 })
     await alice.page.getByRole("button", { name: `Resume worker ${workerId}` }).click()
     await waitFor("the second job", async () => (await jobState(s, second)).state === "accepted")

@@ -29,7 +29,8 @@ it.skipIf(process.platform !== "darwin")(
     )
     expect(await copy.exited).toBe(0)
 
-    const install = (await guideBlock("Install")).filter((l) => !l.startsWith("git clone"))
+    const [clone, ...install] = await guideBlock("Install")
+    expect(clone).toMatch(/^git clone https:\/\/\S+\/schwartz(\.git)?$/)
     const installed = sh(install.join("\n"), scratch)
     const code = await installed.exited
     expect(installed.stderr(), "install").toContain("Installed ")

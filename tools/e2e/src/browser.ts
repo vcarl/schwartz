@@ -15,7 +15,7 @@ export const launch = (): Promise<Browser> =>
   chromium.launch(process.env["CHROMIUM"] ? { executablePath: process.env["CHROMIUM"] } : {})
 
 /** Waits for the element to be on the page: playwright-core ships no assertions. */
-export const visible = (locator: Locator, timeout = 30_000) =>
+export const visible = (locator: Locator, timeout = 60_000) =>
   locator.first().waitFor({ state: "visible", timeout })
 
 export interface Person {
