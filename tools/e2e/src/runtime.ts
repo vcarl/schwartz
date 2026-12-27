@@ -13,13 +13,15 @@ export const processesMatching = async (needle: string): Promise<Array<string>> 
     .map((line) => line.trim())
 }
 
-/** Names of sandbox containers still present, running or not (SPEC §5.2). */
-export const sandboxContainers = async (): Promise<Array<string>> => {
+/** One verifier's sandbox containers still present, running or not (SPEC §5.2). Others may be grading. */
+export const sandboxContainers = async (
+  verifierPid: number | undefined,
+): Promise<Array<string>> => {
   const { stdout } = await run("docker", [
     "ps",
     "-a",
     "--filter",
-    "name=schwartz-scorer-",
+    `name=schwartz-scorer-${verifierPid}-`,
     "--format",
     "{{.Names}}",
   ])

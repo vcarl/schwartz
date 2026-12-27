@@ -134,7 +134,7 @@ describe("code items graded in the sandbox", () => {
       ],
     })
     const wrong = await s.addJob("code-wrong", fakeCodeJobFile)
-    s.startVerifier()
+    const verifier = s.startVerifier()
     worker.start()
     await accepted(right)
     await accepted(wrong)
@@ -156,6 +156,6 @@ describe("code items graded in the sandbox", () => {
     expect(byJob.find((g) => g.score === 1 && g.key === "fake-code/add")?.detail).toBe(
       "all tests passed",
     )
-    expect(await sandboxContainers()).toEqual([])
+    expect(await sandboxContainers(verifier.child.pid)).toEqual([])
   })
 })
