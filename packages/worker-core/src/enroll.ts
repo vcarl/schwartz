@@ -26,7 +26,13 @@ export interface Pairing extends NodeAddress {
 }
 
 export type EnrollOutcome =
-  | { readonly outcome: "enrolled"; readonly workerId: string; readonly operatorHandle: string }
+  | {
+      readonly outcome: "enrolled"
+      readonly workerId: string
+      readonly operatorHandle: string
+      /** It was enrolled before this command, which was not used. */
+      readonly already: boolean
+    }
   /** `advice` says what to do next, in full sentences. */
   | { readonly outcome: "failed"; readonly reason: string; readonly advice: string }
 
@@ -64,12 +70,13 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
     worker.enrollment({ payload: signRequest(machine, "enrollment", {}) }),
   ).pipe(maxBodySize, Effect.timeout(REQUEST_MS))
 
-  const checked = (record: EnrollmentRecord): EnrollOutcome =>
+  const checked = (record: EnrollmentRecord, already = false): EnrollOutcome =>
     verifyObject(pairing.coordinatorPublicKey, record) && record.machineKeyId === machine.pair.keyId
       ? {
           outcome: "enrolled",
           workerId: record.workerId,
           operatorHandle: record.operatorHandle,
+          already,
         }
       : failed(
           "bad-record",
@@ -103,16 +110,16 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
       if (Date.now() > Date.parse(expiresAt) + EXPIRY_GRACE_MS) return refused("expired")
     }
   })
-  const follow = (s: EnrollmentStatus) =>
+  const follow = (s: EnrollmentStatus, already = false) =>
     s.status === "pending"
       ? wait(s.expiresAt)
-      : Effect.succeed(s.status === "enrolled" ? checked(s.record) : refused(s.reason))
+      : Effect.succeed(s.status === "enrolled" ? checked(s.record, already) : refused(s.reason))
 
   // This key may already be waiting or enrolled, if the command was stopped and run again. A
   // second request with the token would void it.
   const before = yield* Effect.result(status)
   if (before._tag === "Success" && before.success.status !== "refused")
-    return yield* follow(before.success)
+    return yield* follow(before.success, true)
   if (before._tag === "Failure") {
     const e = before.failure
     if (e._tag !== "RequestRefused")

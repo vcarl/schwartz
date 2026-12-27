@@ -10,10 +10,12 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
+import { copyFile } from "node:fs/promises"
 import { basename, join, sep } from "node:path"
 import { pipeline } from "node:stream/promises"
 import {
@@ -26,6 +28,9 @@ import {
 } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { readGgufHeader } from "./gguf.ts"
+
+/** Room to leave on the disk besides the models. */
+export const FREE_MARGIN_BYTES = 2 * 2 ** 30
 
 export const hashFile = async (path: string, signal?: AbortSignal): Promise<string> => {
   const hash = createHash("sha256")
@@ -120,8 +125,11 @@ export const presentWeights = (
   return name(0)
 }
 
-/** Links a file into the cache under its digest. Nothing is copied. */
-export const addWeights = async (home: string, file: string): Promise<string> => {
+/**
+ * Puts a file into the cache under its digest: a link, so that nothing is copied. `copy` is for a
+ * container, where a link to the host's file would lead nowhere once the container ends.
+ */
+export const addWeights = async (home: string, file: string, copy = false): Promise<string> => {
   const real = realpathSync(file)
   const digest = await hashFile(real)
   const target = weightsPath(home, digest)
@@ -132,7 +140,18 @@ export const addWeights = async (home: string, file: string): Promise<string> =>
   try {
     linkSync(real, target)
   } catch {
-    symlinkSync(real, target)
+    if (!copy) symlinkSync(real, target)
+    else {
+      const { bavail, bsize } = statfsSync(join(home, "weights"))
+      if (bavail * bsize < statSync(real).size + FREE_MARGIN_BYTES)
+        throw new Error("not enough disk space to copy the weights")
+      await copyFile(real, `${target}.copy`)
+      if ((await hashFile(`${target}.copy`)) !== digest) {
+        rmSync(`${target}.copy`)
+        throw new Error("the file changed while it was copied")
+      }
+      renameSync(`${target}.copy`, target)
+    }
   }
   return digest
 }

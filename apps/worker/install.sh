@@ -77,7 +77,40 @@ install_linux() {
   write_command << END
 #!/bin/sh
 # The schwartz worker ($variant), written by apps/worker/install.sh. Its data is in the volume
-# schwartz-worker.
+# schwartz-worker. It sees no file of yours, but for one named to the three commands that take a
+# file: that one is mounted under /host, read-only.
+set -eu
+file=''
+case "\${1:-} \${2:-}" in
+  'weights add' | 'model add') [ \$# -eq 3 ] && file=\$3 ;;
+  'inspect '*) [ \$# -eq 2 ] && file=\$2 ;;
+esac
+if [ -n "\$file" ]; then
+  [ -e "\$file" ] || { echo "There is no \$file here." >&2; exit 1; }
+  dir=\$(CDPATH='' cd -- "\$(dirname -- "\$file")" && pwd)
+  name=\$(basename -- "\$file")
+  case \$dir\$name in
+    *[,\"]*) echo "Rename the file first: its path has a comma or a quote." >&2; exit 1 ;;
+  esac
+  command=\$1
+  [ \$# -eq 3 ] && command="\$1 \$2"
+  # A split model is named by its first file; the others go with it.
+  part=\${name%-00001-of-[0-9][0-9][0-9][0-9][0-9].gguf}
+  set --
+  if [ "\$part" = "\$name" ]; then
+    set -- --mount "type=bind,src=\$dir/\$name,dst=/host/\$name,readonly"
+  else
+    for each in "\$dir/\$part"-[0-9][0-9][0-9][0-9][0-9]"\${name#"\$part"-00001}"; do
+      set -- "\$@" --mount "type=bind,src=\$each,dst=/host/\${each##*/},readonly"
+    done
+  fi
+  # label=disable: without it, SELinux hides the mounted file from the container.
+  # shellcheck disable=SC2086 # the command is one or two plain words
+  exec $engine run --rm --init "\$@" \\
+    --volume schwartz-worker:/data --read-only --tmpfs /tmp --network none \\
+    --cap-drop ALL --security-opt no-new-privileges --security-opt label=disable --log-driver none \\
+    schwartz-worker \$command "/host/\$name"
+fi
 exec $engine run --rm --init --interactive $gpus \\
   --volume schwartz-worker:/data --read-only --tmpfs /tmp \\
   --cap-drop ALL --security-opt no-new-privileges --log-driver none \\

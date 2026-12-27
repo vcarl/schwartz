@@ -18,6 +18,7 @@ import {
   knownModelSpecs,
   llamacppRuntimeLayer,
   loadMachine,
+  makeNetwork,
   maxBodySize,
   missingWeights,
   type NodeAddress,
@@ -33,6 +34,7 @@ import {
   runOnce,
   saveModelSpec,
   saveNode,
+  sizeOf,
 } from "@schwartz/worker-core"
 import { Cause, Effect, Exit, Layer, Logger } from "effect"
 import { FetchHttpClient } from "effect/http"
@@ -61,6 +63,9 @@ const path = (name: string) => resolve(env(name))
 
 const args = process.argv.slice(2)
 const command = args[0] === "enroll" ? "enroll" : args.join(" ")
+/** Everything this program connects to goes through here (SPEC §5.2). */
+const network = makeNetwork({ allowHttp: process.env["ALLOW_HTTP"] === "1" })
+
 /** For the person at the terminal; stdout is JSON. */
 const say = (text: string) => void process.stderr.write(`${text}\n`)
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
@@ -110,7 +115,9 @@ const onFiles = async (): Promise<unknown> => {
   if (noun === "weights" && verb === "add" && file !== undefined && args.length === 3) {
     const weightsDigests: Array<string> = []
     for (const each of ggufSet(file))
-      weightsDigests.push(await addWeights(path("WORKER_HOME"), each))
+      weightsDigests.push(
+        await addWeights(path("WORKER_HOME"), each, process.env["COPY_WEIGHTS"] === "1"),
+      )
     return { weightsDigest: weightsDigests[0], weightsDigests }
   }
   if (noun === "model" && verb === "add" && file !== undefined && args.length === 3)
@@ -128,6 +135,7 @@ const savedNode = (): NodeAddress => {
     throw new Error(
       "this machine has not joined a node; press Add machine in the console and run the command it shows",
     )
+  network.trust(node.coordinatorUrl)
   return node
 }
 
@@ -141,7 +149,9 @@ const examine = (node: NodeAddress | null, joining: boolean) =>
   )
 
 const doctorHere = Effect.gen(function* () {
-  const { checks, passed } = yield* examine(readNode(path("WORKER_HOME")), false)
+  const node = readNode(path("WORKER_HOME"))
+  if (node !== null) network.trust(node.coordinatorUrl)
+  const { checks, passed } = yield* examine(node, false)
   if (!passed) process.exitCode = 1
   return out({ passed, checks })
 })
@@ -151,6 +161,7 @@ const enrollHere = Effect.gen(function* () {
   const pairing = parsePairing(args.slice(1))
   if (pairing === null)
     throw new Error("the command is incomplete; copy all of it from the console's Add machine page")
+  network.trust(pairing.coordinatorUrl)
   if (!(yield* examine(pairing, true)).passed)
     throw new Error(
       "\nThis machine cannot join yet. Fix the failures above, then run the same command again: the token has not been used, and is good for 10 minutes from when the console showed it.",
@@ -183,7 +194,12 @@ const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly 
   if (result.outcome === "enrolled") {
     const { coordinatorUrl, coordinatorPublicKey } = pairing
     saveNode(home, { coordinatorUrl, coordinatorPublicKey })
-    say(`\nThis machine is enrolled as worker ${result.workerId}.`)
+    const { workerId, operatorHandle, already } = result
+    say(
+      already
+        ? `\nThis machine was already enrolled, as worker ${workerId} of the account "${operatorHandle}". Nothing changed, and the new command was not used.\nIf that is not the account you meant, revoke the machine there first; then press Add machine in yours and run the new command.`
+        : `\nThis machine is enrolled as worker ${workerId}. It belongs to the account "${operatorHandle}".`,
+    )
   } else {
     say(`\n${result.advice}`)
     process.exitCode = 1
@@ -210,41 +226,37 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
     const machine = loadMachine(home, node.coordinatorPublicKey, false, ref.backend)
     const { gpus, memoryBytes } = machine.hardwareProfile
     const memory = gpus.reduce((sum, gpu) => sum + gpu.memoryBytes, 0) || memoryBytes
-    const offered = yield* offeredModels(machine, node.coordinatorUrl, ref.artifactDigest)
-    const offers = offered.map(({ digest, modelSpec, totalBytes }) => ({
-      digest,
-      name: modelSpec.name,
-      modelSpec,
-      totalBytes,
-    }))
+    const offers = yield* offeredModels(machine, node.coordinatorUrl, ref.artifactDigest)
     const picked = wanted.map((w) => pick(offers, w))
     for (const offer of picked) {
       saveModelSpec(home, offer.modelSpec)
-      if (offer.totalBytes !== null && offer.totalBytes > memory)
+      if (offer.downloadBytes > memory)
         say(
-          `${offer.name} is ${gib(offer.totalBytes)}, more than this machine's ${gib(memory)}: it will probably fail to load.`,
+          `${offer.name} is ${gib(offer.downloadBytes)}, more than this machine's ${gib(memory)}: it will probably fail to load.`,
         )
     }
     const mine = new Set(chosen().map((c) => c.digest))
     const missing = missingWeights(home)
-    const models = offers.map(({ digest, name, modelSpec, totalBytes }) => ({
-      digest,
-      name,
-      totalBytes,
-      chosen: mine.has(digest),
-      onDisk: mine.has(digest) && !modelSpec.weightsDigests.some((w) => missing.has(w)),
+    const models = offers.map((offer) => ({
+      digest: offer.digest,
+      name: offer.name,
+      size: sizeOf(offer),
+      downloadBytes: offer.downloadBytes,
+      withoutSource: offer.withoutSource,
+      chosen: mine.has(offer.digest),
+      onDisk: mine.has(offer.digest) && !offer.modelSpec.weightsDigests.some((w) => missing.has(w)),
     }))
     if (models.length === 0) say("The node has no model for this machine's runtime build.")
     for (const m of models)
       say(
-        `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.totalBytes === null ? "no download" : gib(m.totalBytes).padStart(11)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
+        `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.size.padStart(9)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
       )
     for (const offer of picked)
-      if (offer.totalBytes === null)
+      if (offer.withoutSource > 0)
         say(
-          `\n${offer.name} has no download: add its files with \`schwartz-worker weights add <file>\`.`,
+          `\n${offer.name} has ${sizeOf(offer)}: get what is missing from the node's owner and add it with \`schwartz-worker weights add <file>\`.`,
         )
-    if (picked.some((offer) => offer.totalBytes !== null))
+    if (picked.some((offer) => offer.downloadBytes > 0))
       say(
         "\nThe running worker downloads chosen models. To do it now: schwartz-worker weights pull",
       )
@@ -253,6 +265,9 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
 
 const pullHere = (wanted: ReadonlyArray<string>) =>
   Effect.gen(function* () {
+    // A node on a private network may name weights there too, once it has answered from there.
+    const node = savedNode()
+    yield* Effect.promise(() => network.fetch(node.coordinatorUrl).catch(() => undefined))
     const home = path("WORKER_HOME")
     const only = wanted.length === 0 ? null : new Set(wanted.map((w) => pick(chosen(), w).digest))
     const missing = [...missingWeights(home, only)]
@@ -262,7 +277,7 @@ const pullHere = (wanted: ReadonlyArray<string>) =>
           `weights ${digest.slice(0, 12)}: the model names no source; use \`schwartz-worker weights add <file>\``,
         )
     const sources = missing.flatMap(([, source]) => (source === null ? [] : [source]))
-    yield* pullWeights(sources, { home, say }).pipe(
+    yield* pullWeights(sources, { home, say, fetch: network.fetch }).pipe(
       Effect.catch((e) => Effect.die(new Error(e.message))),
     )
     if (sources.length < missing.length) process.exitCode = 1
@@ -286,6 +301,7 @@ const withRuntime = Effect.gen(function* () {
     ...node,
     machine,
     home,
+    fetch: network.fetch,
     pollSeconds: number("POLL_SECONDS", 30),
     crashAfter: number("CRASH_AFTER", 0),
   }
@@ -304,7 +320,9 @@ const program = Effect.suspend(() => {
   if (["init", "run", "run --once"].includes(command)) return withRuntime
   return Effect.promise(onFiles).pipe(Effect.map(out))
 }).pipe(
-  Effect.provide(FetchHttpClient.layer),
+  Effect.provide(
+    FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, network.fetch))),
+  ),
   maxBodySize,
   // What we throw on purpose is a sentence for the operator; anything else keeps its stack.
   Effect.catchDefect((e) => {

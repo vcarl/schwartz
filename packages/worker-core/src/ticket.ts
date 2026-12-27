@@ -85,12 +85,8 @@ export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assign
         (e) => e.refused,
       ).pipe(
         Effect.mapError(
-          (e) =>
-            new Refuse({
-              reason: e.refused
-                ? `input fetch refused with HTTP ${e.status}`
-                : "could not fetch an input",
-            }),
+          // Not why: the node must not learn from us what is at an address it named (SPEC §5.2).
+          () => new Refuse({ reason: "could not fetch an input" }),
         ),
         Effect.filterOrFail(
           (bytes) => digestBytes(bytes) === digest,

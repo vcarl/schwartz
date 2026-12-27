@@ -31,7 +31,8 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
       </ol>
       <p>
         <strong>Confirm only if all six words match, in this order.</strong> If any differ, do not
-        confirm: discard it, and run the command again only on a machine you control.
+        confirm: discard it. Someone else may have used your command, so press Add machine again and
+        run the new one.
       </p>
       <p>
         {p.platform}, {hw.chip}, {hw.cpuCores} cores, {(hw.memoryBytes / GiB).toFixed(0)} GiB memory

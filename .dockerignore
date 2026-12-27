@@ -1,0 +1,16 @@
+# Only what apps/worker/Dockerfile copies. A new image has to add its own files here.
+*
+!LICENSE
+!NOTICE
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!apps/worker/package.json
+!apps/worker/src
+!apps/worker/image
+!packages/contracts/package.json
+!packages/contracts/src
+!packages/worker-core/package.json
+!packages/worker-core/src
+**/node_modules
+**/.DS_Store

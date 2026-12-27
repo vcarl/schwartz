@@ -9,6 +9,7 @@ import {
 } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import { advertisement, type Machine, signRequest } from "./machine.ts"
+import { isAddressRefused } from "./network.ts"
 
 /** Every client and server sets this (SPEC §5.2). */
 export const maxBodySize = Effect.provideService(
@@ -31,9 +32,15 @@ export class StorageFailure extends Data.TaggedError("StorageFailure")<{
   readonly status: number | null
   readonly detail: string
 }> {
-  /** A 4xx will not change by asking again for the same URL (a wrong endpoint, an expired URL). */
+  /**
+   * Asking again for the same URL will not help: a 4xx (a wrong endpoint, an expired URL), a
+   * redirect, which we never follow, or an address we do not connect to (SPEC §5.2).
+   */
   get refused(): boolean {
-    return this.status !== null && this.status >= 400 && this.status < 500
+    return (
+      this.detail === "AddressRefused" ||
+      (this.status !== null && this.status >= 300 && this.status < 500)
+    )
   }
 }
 
@@ -41,13 +48,18 @@ const storageFailure = (url: string) => (e: HttpClientError.HttpClientError | Ca
   new StorageFailure({
     host: URL.canParse(url) ? new URL(url).host : "unknown host",
     status: e._tag === "HttpClientError" ? (e.response?.status ?? null) : null,
-    detail: e._tag,
+    detail: isAddressRefused(e) ? "AddressRefused" : e._tag,
   })
 
 const describe = (e: { readonly _tag: string }): string => {
-  const x = e as { response?: { status: number }; host?: string; status?: number | null }
+  const x = e as {
+    response?: { status: number }
+    host?: string
+    status?: number | null
+    detail?: string
+  }
   const status = x.status ?? x.response?.status
-  return `${e._tag}${status ? ` HTTP ${status}` : ""}${x.host ? ` on ${x.host}` : ""}`
+  return `${x.detail === "AddressRefused" ? x.detail : e._tag}${status ? ` HTTP ${status}` : ""}${x.host ? ` on ${x.host}` : ""}`
 }
 
 /**

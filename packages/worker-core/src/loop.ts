@@ -31,6 +31,8 @@ export interface WorkerConfig {
   /** `WORKER_HOME`, where the open result is kept (SPEC §5.6). */
   readonly home: string
   readonly coordinatorUrl: string
+  /** For weights: a `Network`'s, which checks every address (SPEC §5.2). */
+  readonly fetch: typeof globalThis.fetch
   readonly coordinatorPublicKey: string
   readonly pollSeconds: number
   /** For tests of resume: abort the process after it has run this many executions. 0 = never. */
@@ -166,7 +168,7 @@ export const handleAssignment = (
       ).pipe(
         Effect.mapError((e) =>
           e._tag === "StorageFailure" && e.refused
-            ? new Refuse({ reason: `result upload refused with HTTP ${e.status}` })
+            ? new Refuse({ reason: "could not upload the result" })
             : e,
         ),
       )
@@ -256,10 +258,11 @@ export const runForever = (config: WorkerConfig) =>
     )
     const startDownloads = keepWeights({
       home: config.home,
+      fetch: config.fetch,
       runtimeBuild: runtime.ref.artifactDigest,
       say: (text) => void process.stderr.write(`${text}\n`),
     }).pipe(Effect.forkScoped)
-    let downloads = yield* startDownloads
+    let downloads: Fiber.Fiber<never> | undefined
     while (true) {
       const assignment = yield* pollOnce(config, coordinator)
       // Only an accepted receipt may poll again at once: a released or dropped job comes straight
@@ -267,10 +270,12 @@ export const runForever = (config: WorkerConfig) =>
       let done: Outcome | null = null
       if (assignment !== null) {
         // A download could take the bandwidth heartbeats need. It resumes where it stopped.
-        yield* Fiber.interrupt(downloads)
+        if (downloads !== undefined) yield* Fiber.interrupt(downloads)
+        downloads = undefined
         done = yield* handleAssignment(config, coordinator, assignment)
-        downloads = yield* startDownloads
       }
+      // Not before the node has answered: where it is decides where weights may be.
+      downloads ??= yield* startDownloads
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
         yield* Effect.sleep(config.pollSeconds * 1000)
     }

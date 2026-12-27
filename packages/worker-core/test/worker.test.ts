@@ -255,8 +255,14 @@ it("releases at once when an input is refused, and keeps the signed query out of
   )
   expect(outcome).toMatchObject({
     outcome: "released",
-    reason: "input fetch refused with HTTP 403",
+    reason: "could not fetch an input",
   })
+})
+
+it("follows no redirect from storage, and does not say that there was one (SPEC §5.2)", async () => {
+  const { stub, program } = run({ storageRedirects: true })
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "released" })
+  expect(stub.requests.at(-1)?.body["reason"]).toBe("could not fetch an input")
 })
 
 it("logs each retry with the operation, status and host only", async () => {
@@ -283,7 +289,7 @@ it("releases a result whose upload keeps being refused, after asking for new URL
   stub.expireUploadUrls(10)
   expect(await Effect.runPromise(program)).toMatchObject({
     outcome: "released",
-    reason: "result upload refused with HTTP 403",
+    reason: "could not upload the result",
   })
   expect(stub.kinds().filter((k) => k === "upload")).toHaveLength(3)
 })
