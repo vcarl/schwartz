@@ -1,17 +1,14 @@
 /** The CLI contract and the worker API, against real processes and the raw bytes they send. */
-import { type ChildProcess, execFile, spawn } from "node:child_process"
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import type { ChildProcess } from "node:child_process"
+import { mkdtempSync, readFileSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createInterface } from "node:readline"
-import { promisify } from "node:util"
 import {
   digestOf,
   encodeResult,
   LIMITS,
   type LogEntry,
   type Receipt,
-  signObject,
   type UsageRecord,
   verifyLogChain,
   verifyObject,
@@ -23,16 +20,19 @@ import { ConfigProvider, Effect, Exit, Layer, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { afterAll, beforeAll, expect, it } from "vitest"
 import {
+  client,
+  iso,
   jobFor,
   newModel,
   newWorker,
   type PollResponse,
   run,
+  runCli,
   s3,
-  type TestWorker,
+  serve,
+  writeJson,
 } from "./support.ts"
 
-const main = join(import.meta.dirname, "../src/main.ts")
 const directory = mkdtempSync(join(tmpdir(), "coordinator-cli-"))
 const keyFile = join(directory, "coordinator.pem")
 const scope = Effect.runSync(Scope.make())
@@ -42,43 +42,12 @@ let base = ""
 let node = ""
 let publicKey = ""
 
-const cli = async <A>(...args: ReadonlyArray<string>): Promise<A> => {
-  const { stdout } = await promisify(execFile)(process.execPath, [main, ...args], { env })
-  return JSON.parse(stdout)
-}
-const file = (value: unknown) => {
-  const path = join(directory, `${digestOf(value)}.json`)
-  writeFileSync(path, JSON.stringify(value))
-  return path
-}
-const iso = (offset = 0) => new Date(Date.now() + offset).toISOString()
+const cli = <A>(...args: ReadonlyArray<string>) => runCli<A>(env, ...args)
+const file = (value: unknown) => writeJson(directory, value)
 
 /** Every response body the server sent to a worker. */
 const sent: Array<string> = []
-const post = async (path: string, body: unknown) => {
-  const response = await fetch(`${base}/v1/worker/${path}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  })
-  const text = await response.text()
-  sent.push(text)
-  return { status: response.status, body: text === "" ? null : JSON.parse(text) }
-}
-const send = (worker: TestWorker, kind: string, fields: object, over: object = {}) =>
-  post(
-    kind,
-    signObject(worker.pair, {
-      kind,
-      node,
-      machineKeyId: worker.pair.keyId,
-      signedAt: iso(),
-      ...fields,
-      ...over,
-    }),
-  )
-const poll = (worker: TestWorker, over: object = {}) =>
-  send(worker, "poll", { advertisement: worker.advertisement(iso()) }, over)
+const { post, send, poll } = client(() => ({ base, node }), sent)
 
 beforeAll(async () => {
   const url = await Effect.runPromise(Scope.provide(makeTestDatabase, scope))
@@ -89,12 +58,7 @@ beforeAll(async () => {
   await expect(cli("serve")).rejects.toThrow()
   await cli("migrate")
   await cli("migrate")
-  server = spawn(process.execPath, [main, "serve"], { env, stdio: ["ignore", "pipe", "inherit"] })
-  if (server.stdout === null) throw new Error("no stdout")
-  for await (const line of createInterface({ input: server.stdout })) {
-    base = JSON.parse(line).listening
-    break
-  }
+  ;({ server, base } = await serve(env))
 })
 afterAll(async () => {
   server?.kill("SIGTERM")
@@ -152,6 +116,8 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
   expect(Date.parse(beat.body.leaseExpiresAt)).toBeGreaterThan(Date.now())
   const body = run(ticket, model, iso())
   const { bytes, digest: resultDigest } = encodeResult(body)
+  const tooLarge = { ticketDigest, resultDigest, size: LIMITS.resultBytes }
+  expect((await send(worker, "upload", tooLarge)).body).toMatchObject({ reason: "too-large" })
   const upload = await send(worker, "upload", { ticketDigest, resultDigest, size: bytes.length })
   const put = await fetch(upload.body.url, { method: "PUT", body: Buffer.from(bytes) })
   expect(put.status).toBe(200)
@@ -159,10 +125,7 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
   const finalized = await send(worker, "finalize", { envelope })
   expect(finalized).toMatchObject({ status: 200, body: { verdict: "accepted" } })
   expect(verifyObject(publicKey, finalized.body)).toBe(true)
-  expect(await send(worker, "finalize", { envelope })).toMatchObject({
-    status: 409,
-    body: { _tag: "TicketNotLive", reason: "ended" },
-  })
+  expect((await send(worker, "finalize", { envelope })).body).toEqual(finalized.body)
 
   const shown = await cli<{ state: string; attempts: number; receipts: Array<Receipt> }>(
     "job",
