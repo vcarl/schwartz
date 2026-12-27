@@ -87,6 +87,10 @@ export const wordsPrinted = (proc: Proc): Promise<Array<string>> =>
   waitFor("the worker to print its words", async () => {
     const m = /six words:\s*\n\s*\n\s*(.+)\n/.exec(proc.stderr())
     return m?.[1]?.trim().split(/\s+/)
+  }).catch((e) => {
+    throw new Error(
+      `${e.message}\n--- worker stderr\n${proc.stderr()}\n--- stdout\n${proc.stdout()}`,
+    )
   })
 
 export const wordsShown = ({ page }: Person): Promise<Array<string>> =>

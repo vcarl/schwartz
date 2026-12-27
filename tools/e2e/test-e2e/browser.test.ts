@@ -64,7 +64,7 @@ it("an invited stranger joins a machine, sees its jobs live, drains, resumes and
         .getByRole("row", { name: new RegExp(workerId) })
         .getByRole("cell", { name: "revoked" }),
     )
-    await waitFor("the worker to be refused", async () => /RequestRefused/.test(worker.stderr()))
+    await waitFor("the worker to be refused", async () => /was revoked/.test(worker.stderr()))
   } finally {
     await close()
   }
