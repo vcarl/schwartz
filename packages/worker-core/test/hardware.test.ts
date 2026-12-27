@@ -47,9 +47,7 @@ it("names the hardware class by count, model, memory and backend (SPEC §4.11)",
 
 it("names an ARM processor from lscpu", () => {
   // Newer versions indent it.
-  expect(parseLscpu("Vendor ID:   ARM
-  Model name:  Neoverse-N1
-")).toBe("Neoverse-N1")
+  expect(parseLscpu("Vendor ID:   ARM\n  Model name:  Neoverse-N1\n")).toBe("Neoverse-N1")
   expect(parseLscpu("Vendor ID:  ARM\nModel name:  Neoverse-N1\n")).toBe("Neoverse-N1")
   expect(parseLscpu("Vendor ID:  Apple\nModel name:  -\n")).toBe("Apple")
   expect(parseLscpu("")).toBe("")
