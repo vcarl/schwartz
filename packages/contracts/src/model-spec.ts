@@ -1,15 +1,36 @@
 /** Model specs, input blobs, and the request both sides build from them (SPEC §5.6). */
 import { Schema } from "effect"
 import { canonicalBytes, digestBytes } from "./canonical.ts"
-import { Count, Digest, DigestList, Label, NonNegative, PositiveInt, Text } from "./primitives.ts"
+import {
+  Count,
+  Digest,
+  DigestList,
+  Label,
+  ListOf,
+  NonNegative,
+  PositiveInt,
+  Text,
+} from "./primitives.ts"
 
 const Probability = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))
+
+/** No credentials: a model spec is public. */
+const HttpsUrl = Schema.String.check(
+  Schema.isMaxLength(2_048),
+  Schema.isPattern(/^https:\/\/[!-~]+$/),
+  Schema.makeFilter((s) => {
+    const url = URL.parse(s)
+    return (url !== null && url.username === "" && url.password === "") || "Expected an HTTPS URL"
+  }),
+)
 
 export const ModelSpec = Schema.Struct({
   kind: Schema.Literal("model-spec"),
   /** Sent as `model` in every request. */
   name: Label(128),
   weightsDigests: DigestList(64),
+  /** Where to download weights files that are not on disk (SPEC §5.4). May be empty. */
+  weightsSources: ListOf(Schema.Struct({ digest: Digest, size: PositiveInt, url: HttpsUrl }), 64),
   runtimeFamily: Label(32),
   /** Runtime artifact digests this spec may run on. */
   runtimeBuilds: DigestList(64),
@@ -25,7 +46,16 @@ export const ModelSpec = Schema.Struct({
   contextSize: PositiveInt,
   /** Token limit per execution, reasoning included (the usage record's `tokenLimit`). */
   maxTokens: PositiveInt.check(Schema.isLessThanOrEqualTo(131_072)),
-})
+}).check(
+  Schema.makeFilter((m) => {
+    const digests = m.weightsSources.map((s) => s.digest)
+    return (
+      (new Set(digests).size === digests.length &&
+        digests.every((d) => m.weightsDigests.includes(d))) ||
+      "Expected at most one source for each of the spec's weights"
+    )
+  }),
+)
 export type ModelSpec = typeof ModelSpec.Type
 
 /** Stored at its digest. Holds only what the model sees; scorers live in the job file. */

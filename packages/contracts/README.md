@@ -7,6 +7,7 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 | Import | Holds | May be used by |
 |---|---|---|
 | `@schwartz/contracts` | Everything below | Everyone |
+| `@schwartz/contracts/console` | `ConsoleApi` and what it carries. Reaches no `node:` module, so a browser can load it. | The console and the coordinator |
 | `@schwartz/contracts/job-file` | `JobFile`, `JobItem`, `ScorerConfig`: expected answers | Services, scorers and the owner CLI. Never worker code (SPEC §3.5). |
 | `@schwartz/contracts/fixtures` | `FAKE_RUNTIME`, `FAKE_WORKER_BUILD`, `fakeModelSpec`, `fakeJobFile`, `fakeCompletion` | The fake runtime and tests |
 
@@ -16,15 +17,19 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 
 - **Tickets and receipts:** `Ticket`, `Receipt`, `ReleaseRef`, `RuntimeRef`, `IntakeCheck`, `INTAKE_CHECKS` (in order)
 - **Results:** `ResultHeader`, `Execution`, `Envelope`, `encodeResult`, `readResult`, `decodeResult`, `resultBytesLimit`, `ANY_TICKET`, types `ResultBody`, `DecodedResult` and `ResultBounds`
-- **Enrollment:** `HardwareProfile`, `EnrollmentRequest`, `EnrollmentRecord`, `Advertisement`, `hardwareIdOf`
+- **Enrollment:** `HardwareProfile`, `sortedGpus`, `EnrollmentRequest`, `EnrollmentStatus`, `EnrollmentRecord`, `Advertisement`, `hardwareIdOf`, `fingerprintWordsOf`, `enrollArguments`
 - **Models and inputs:** `ModelSpec`, `InputBlob`, `buildRequest`
 - **Log:** `LogEntry`, `nextLogEntry`, `logEntryHash`, `verifyLogChain`, `GENESIS_HASH`, type `LogEvent`
 - **Usage:** `UsageRecord`, `UsageQuantity`, `UsageCounts`, `Purpose`, `ServiceClass`
-- **API:** `SchwartzApi` (group `worker`), `PollRequest`, `HeartbeatRequest`, `ReleaseRequest`, `UploadRequest`, `FinalizeRequest`, `Assignment`, `MAX_CLOCK_SKEW_MS`; errors `RequestRefused` (403) and `TicketNotLive` (409)
+- **API:** `SchwartzApi` (group `worker`), `EnrollmentStatusRequest`, `PollRequest`, `HeartbeatRequest`, `ReleaseRequest`, `UploadRequest`, `FinalizeRequest`, `Assignment`, `MAX_CLOCK_SKEW_MS`; errors `RequestRefused` (403), `TicketNotLive` (409) and `RateLimited` (429)
 - **Keys:** `generateKeyPair`, `importPrivateKey`, `exportPrivateKey`, `keyIdOf`, `workerIdOf`, `signObject`, `verifyObject`, type `KeyPair`
 - **Bytes:** `canonicalJson`, `canonicalBytes`, `digestOf`, `digestBytes`, `decodeStrict`, `decodeCanonical`, `DecodeError`
 - **Privacy:** `privacyProblems`, and its parts `headerPrivacyProblems` and `executionPrivacyProblems`
 - **Primitives:** `LIMITS`, `Digest`, `KeyId`, `Uuid`, `WorkerId`, `Timestamp`, `Label(max)`, `Text(max)` and the rest of `src/primitives.ts`
+
+## Pairing (SPEC §4.3)
+
+The console shows one command that ends in `enrollArguments(...)`. The worker posts a signed `EnrollmentRequest` to `enroll` once: a second request with the same token voids the enrollment. Then it asks `enrollment` until the status is `enrolled` or `refused`. If the answer to `enroll` is lost, it asks `enrollment`; `unknown-key` there means that the request never arrived. The worker prints `fingerprintWordsOf(machineKeyId)` from its own key, never the words from the response.
 
 ## Sign, verify, digest
 

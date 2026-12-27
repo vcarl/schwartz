@@ -115,7 +115,7 @@ const seed = (
       modelSpecDigest,
       workerId,
       hardwareId: hex(),
-      hardwareProfile: { chip: "fake", cpuCores: 1, memoryBytes: 1, gpu: null, os: "fake" },
+      hardwareProfile: { chip: "fake", cpuCores: 1, memoryBytes: 1, gpus: [], os: "fake" },
       runtime: FAKE_RUNTIME,
       weightsDigests: fakeModelSpec.weightsDigests,
       chatTemplateDigest: fakeModelSpec.chatTemplateDigest,

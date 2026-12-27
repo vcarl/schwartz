@@ -426,7 +426,7 @@ layer(Live)("tickets and intake", (it) => {
     executions: body.executions.map((e, i) => (i === 0 ? { ...e, ...change(e) } : e)),
   })
   const other = "cd".repeat(32)
-  const profile = { chip: "x", cpuCores: 1, memoryBytes: 1, gpu: null, os: "x" }
+  const profile = { chip: "x", cpuCores: 1, memoryBytes: 1, gpus: [], os: "x" }
   const noTiming = {
     timeToFirstTokenMs: null,
     prefillTokensPerSecond: null,

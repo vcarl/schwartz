@@ -8,6 +8,7 @@ import {
   digestOf,
   type EnrollmentRecord,
   EnrollmentRequest,
+  fingerprintWordsOf,
   Handle,
   LIMITS,
   ModelSpec,
@@ -41,7 +42,7 @@ const readJson = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, path: 
     return yield* decodeStrict(schema)(json)
   })
 
-/** The owner vouches for the operator and the machine: M0 has no identity proof or pairing. */
+/** The owner vouches for the operator and the machine, so nobody confirms the words (SPEC §4.3). */
 export const enroll = Effect.fnUntraced(function* (path: string, handleInput: string) {
   const sql = yield* SqlClient.SqlClient
   const key = yield* CoordinatorKey
@@ -58,6 +59,7 @@ export const enroll = Effect.fnUntraced(function* (path: string, handleInput: st
     node: _node,
     signedAt: _signedAt,
     signature: _signature,
+    token: _token,
     ...machine
   } = request
   const enrolledAt = iso(yield* now)
@@ -67,7 +69,7 @@ export const enroll = Effect.fnUntraced(function* (path: string, handleInput: st
     operatorHandle,
     ...machine,
     attestation: { tier: "none" },
-    fingerprintWords: null,
+    fingerprintWords: fingerprintWordsOf(request.machineKeyId),
     calibration: null,
     operatorApproval: null,
     enrolledAt,

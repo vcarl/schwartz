@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./console": "./src/console.ts",
     "./job-file": "./src/job-file.ts",
     "./fixtures": "./src/fixtures.ts"
   },

@@ -9,4 +9,6 @@ export * from "./privacy.ts"
 export * from "./result.ts"
 export * from "./ticket.ts"
 export * from "./usage.ts"
+export * from "./words.ts"
+// ./console.ts is its own entry point: a browser loads it, so it reaches no node: module.
 // ./job-file.ts is its own entry point: it holds expected answers (SPEC §3.5).

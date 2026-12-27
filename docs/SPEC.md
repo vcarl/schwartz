@@ -461,7 +461,7 @@ Grades, recheck outcomes and withdrawals are later log entries that reference th
 | `fingerprintWords` | The six words both sides compared |
 | `platform` | `macos` or `linux` |
 | `attestation` | `{ tier: "apple", appAttestKeyId, attestationDigest, appId }` or `{ tier: "none" }` |
-| `hardwareProfile`, `hardwareId`, `hardwareClass` | As probed (by the app on Macs) |
+| `hardwareProfile`, `hardwareId`, `hardwareClass` | As probed (by the app on Macs); the profile lists each GPU, sorted by model then memory |
 | `workerBuild` | Mac app or Linux image digest, on the manifest |
 | `calibration` | Digest of the calibration result |
 | `operatorApproval` | Digest of the passkey assertion that confirmed the fingerprint |

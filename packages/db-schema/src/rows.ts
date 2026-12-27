@@ -3,6 +3,7 @@ import {
   Advertisement,
   AttestationTier,
   EnrollmentRecord,
+  EnrollmentRequest,
   LogEntry,
   ModelSpec,
   Purpose,
@@ -14,6 +15,7 @@ import {
   UsageRecord,
   Workload,
 } from "@schwartz/contracts"
+import { Role } from "@schwartz/contracts/console"
 import { ScorerConfig } from "@schwartz/contracts/job-file"
 import { Schema } from "effect"
 
@@ -22,6 +24,7 @@ const Time = Schema.Date
 export const OperatorRow = Schema.Struct({
   id: Schema.String,
   handle: Schema.String,
+  role: Role,
   admittedAt: Time,
 })
 export type OperatorRow = typeof OperatorRow.Type
@@ -33,9 +36,76 @@ export const WorkerRow = Schema.Struct({
   supplierAccount: Schema.String,
   enrollment: EnrollmentRecord,
   advertisement: Schema.NullOr(Advertisement),
+  lastSeenAt: Schema.NullOr(Time),
+  drainedAt: Schema.NullOr(Time),
   revokedAt: Schema.NullOr(Time),
 })
 export type WorkerRow = typeof WorkerRow.Type
+
+/** `tokenSha` here and below is the SHA-256 of the token's text; the token is stored nowhere. */
+export const InviteRow = Schema.Struct({
+  tokenSha: Schema.String,
+  role: Role,
+  createdBy: Schema.NullOr(Schema.String),
+  createdAt: Time,
+  expiresAt: Time,
+  usedBy: Schema.NullOr(Schema.String),
+})
+export type InviteRow = typeof InviteRow.Type
+
+export const PasskeyRow = Schema.Struct({
+  credentialId: Schema.String,
+  operatorId: Schema.String,
+  publicKey: Schema.Uint8Array,
+  counter: Schema.BigInt,
+  transports: Schema.Array(Schema.String),
+  createdAt: Time,
+})
+export type PasskeyRow = typeof PasskeyRow.Type
+
+export const ChallengeRow = Schema.Struct({
+  challenge: Schema.String,
+  purpose: Schema.Literals(["sign-up", "sign-in", "confirm-enrollment", "revoke-worker"]),
+  operatorId: Schema.NullOr(Schema.String),
+  /** The handle, enrollment id or worker id that the answer approves. */
+  subject: Schema.NullOr(Schema.String),
+  expiresAt: Time,
+})
+export type ChallengeRow = typeof ChallengeRow.Type
+
+export const SessionRow = Schema.Struct({
+  tokenSha: Schema.String,
+  operatorId: Schema.String,
+  createdAt: Time,
+  expiresAt: Time,
+})
+export type SessionRow = typeof SessionRow.Type
+
+export const EnrollmentTokenRow = SessionRow
+export type EnrollmentTokenRow = SessionRow
+
+const {
+  kind: _kind,
+  node: _node,
+  token: _token,
+  signedAt: _signedAt,
+  signature: _signature,
+  ...machine
+} = EnrollmentRequest.fields
+
+/** Insert everything but `machineKeyId`, which is generated. */
+export const EnrollmentRow = Schema.Struct({
+  id: Schema.String,
+  tokenSha: Schema.String,
+  operatorId: Schema.String,
+  machineKeyId: Schema.String,
+  machine: Schema.Struct(machine),
+  state: Schema.Literals(["pending", "confirmed", "discarded", "voided"]),
+  requestedAt: Time,
+  expiresAt: Time,
+  assertion: Schema.NullOr(Schema.JsonObject),
+})
+export type EnrollmentRow = typeof EnrollmentRow.Type
 
 export const RuntimeBuildRow = Schema.Struct({ digest: Schema.String, addedAt: Time })
 export type RuntimeBuildRow = typeof RuntimeBuildRow.Type

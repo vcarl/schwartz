@@ -64,6 +64,7 @@ export const installStandIn = async (dir: string): Promise<StandIn> => {
       kind: "model-spec",
       name: "stand-in",
       weightsDigests: [digestBytes(standInGguf())],
+      weightsSources: [],
       runtimeFamily: "llamacpp",
       runtimeBuilds: [runtimeBuild],
       chatTemplateDigest: digestBytes(Buffer.from(STAND_IN_TEMPLATE)),
