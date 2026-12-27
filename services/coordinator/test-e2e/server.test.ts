@@ -112,6 +112,32 @@ const submit = async ({ worker, ticket, model }: Awaited<ReturnType<typeof lease
   return send(worker, "finalize", { envelope: worker.envelope(ticket, body) })
 }
 
+it("lists the models a worker could serve on its builds, and their total size", async () => {
+  const [unknown, sourced] = [newModel(), newModel()]
+  const weightsSources = sourced.weightsDigests.map((digest) => ({
+    digest,
+    size: 1_234,
+    url: "https://example.org/model.gguf",
+  }))
+  const downloadable = { ...sourced, weightsSources }
+  const elsewhere = { ...newModel(), runtimeBuilds: [digestOf("a build that is not listed")] }
+  for (const model of [unknown, downloadable, elsewhere]) await cli("model", "add", file(model))
+  const worker = newWorker(node, unknown)
+  const ask = async (...runtimeBuilds: Array<string>) =>
+    (await send(worker, "models", { runtimeBuilds })).body
+  expect(await ask(FAKE_RUNTIME.artifactDigest)).toMatchObject({ reason: "unknown-key" })
+  await cli("enroll", file(worker.enrollmentRequest(iso())), "--operator", "models")
+
+  const { models } = await ask(FAKE_RUNTIME.artifactDigest)
+  expect(models.slice(0, 2)).toEqual([
+    { modelSpec: downloadable, totalBytes: 1_234 },
+    { modelSpec: unknown, totalBytes: null },
+  ])
+  // On the worker's word alone, a build that is not on the manifest serves nothing.
+  expect(await ask(...elsewhere.runtimeBuilds)).toEqual({ models: [] })
+  expect(await ask()).toEqual({ models: [] })
+})
+
 const big = () => ({ ...newModel(), maxTokens: LIMITS.tokens, contextSize: LIMITS.tokens })
 type Tokens = Execution["tokens"]
 const n = LIMITS.tokens
