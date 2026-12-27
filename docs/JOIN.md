@@ -31,7 +31,7 @@ A virtual machine works too, with its GPUs passed through.
 ## Install
 
 ```sh
-git clone <this repository's address> schwartz
+git clone https://github.com/vcarl/schwartz.git
 cd schwartz
 sh apps/worker/install.sh
 ```
