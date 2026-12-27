@@ -11,10 +11,8 @@ import { LIMITS } from "@schwartz/contracts"
 import { Schema } from "effect"
 import type { Completion } from "./runtime.ts"
 
-/** The runtime answered, but not with a usable completion. Fails the execution. */
+/** The runtime answered, but not with a usable completion: its fault, not the model's. */
 export class BadAnswer extends Error {}
-/** The runtime died, dropped the request or took too long. */
-export class Broken extends Error {}
 
 const Int = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 const Byte = Int.check(Schema.isLessThanOrEqualTo(255))

@@ -1,6 +1,7 @@
 /** The llama.cpp runtime against the stand-in server; no model runs. */
 import { spawn } from "node:child_process"
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -145,7 +146,7 @@ it("refuses weights that changed in the cache (SPEC §5.6)", async () => {
   await expect(Effect.runPromise(load)).rejects.toThrow("the weights do not match their digest")
 })
 
-it("stays warm between jobs, restarts for another spec, and restarts after a crash", async () => {
+it("stays warm between jobs, restarts for another spec, and survives a request that kills it", async () => {
   vi.stubEnv("STAND_IN_CRASH_ON", "boom")
   // The stand-in's boot takes this long, so a load that did not boot is quicker.
   vi.stubEnv("STAND_IN_BOOT_MS", "700")
@@ -177,33 +178,53 @@ it("stays warm between jobs, restarts for another spec, and restarts after a cra
       const split = yield* answer("Repeat this word: 🍊")
       expect(split).toMatchObject({ output: "🍊", usage: { completionTokens: 3 } })
       expect(split.tokens.ids).toHaveLength(2)
-      // One crash fails one execution; an answer in between starts the count again.
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
-      expect((yield* answer("Repeat this word: fig")).finishReason).toBe("stop")
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
+      // Three failures of one execution are the end of it, but not of the runtime.
       expect(yield* Effect.flip(answer("boom"))).toMatchObject({
         _tag: "RuntimeGone",
-        message: "the runtime crashed 3 times in a row",
+        message: "failed 3 times in a row: the runtime crashed or dropped the request",
       })
+      expect((yield* answer("Repeat this word: fig")).output).toBe("fig")
     }).pipe(Effect.provide(layer)),
   )
 }, 30_000)
 
-it("counts HTTP 5xx as a crash, so a runtime that always fails gives no result", async () => {
-  vi.stubEnv("STAND_IN_FAIL_ON", "a") // in every item of the job, but not in the load probe
-  const prepared = await installStandIn(temp())
-  const stub = makeStub({ modelSpec: prepared.modelSpec })
+/** A one-execution job against the stand-in with these switches. */
+const runSingle = async (switches: Record<string, string>) => {
+  for (const [name, value] of Object.entries(switches)) vi.stubEnv(name, value)
+  const { modelSpec } = await installStandIn(temp())
+  const stub = makeStub({ modelSpec, single: true })
   const { layer } = await setUp(stub.config.home)
   const outcome = await Effect.runPromise(
     runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
   )
+  return { stub, outcome }
+}
+
+it.each([
+  ["STAND_IN_CRASH_ON", "the runtime crashed or dropped the request"],
+  ["STAND_IN_FAIL_ON", "the runtime answered with HTTP 500: server_error"],
+])("releases a job of one execution after three failures, and says why: %s", async (name, why) => {
+  const { stub, outcome } = await runSingle({ [name]: "tangerine" })
   expect(outcome).toMatchObject({
     outcome: "released",
-    reason: "the runtime crashed 3 times in a row",
+    reason: `input ${stub.ticket.inputs[0]}, sample 0: failed 3 times in a row: ${why}`,
   })
+  expect(stub.uploads.size).toBe(0)
 })
+
+it.each(["STAND_IN_CRASH_ON", "STAND_IN_FAIL_ON"])(
+  "runs an execution again after a failure and records only the answer: %s (SPEC §5.6)",
+  async (name) => {
+    const once = join(temp(), "failed")
+    const { stub, outcome } = await runSingle({ [name]: "tangerine", STAND_IN_FAIL_ONCE: once })
+    expect(outcome).toMatchObject({ outcome: "receipt" })
+    expect(existsSync(once)).toBe(true)
+    const bytes = [...stub.uploads.values()][0] ?? new Uint8Array()
+    const { executions } = await Effect.runPromise(decodeResult(bytes))
+    expect(executions).toHaveLength(1)
+    expect(executions[0]).toMatchObject({ output: "tangerine", error: null })
+  },
+)
 
 it("stops advertising a spec that fails to load until its files change (SPEC §5.6)", async () => {
   const { layer, modelSpec, home } = await setUp(temp(), { chatTemplateDigest: "ab".repeat(32) })
@@ -239,7 +260,7 @@ it("releases a ticket whose weights changed while it ran, and loads them again f
     Effect.gen(function* () {
       expect(yield* runOnce(stub.config)).toMatchObject({
         outcome: "released",
-        reason: "the weights changed while the ticket ran",
+        reason: expect.stringContaining("the weights changed while the ticket ran"),
       })
       expect(yield* runOnce(stub.config)).toMatchObject({ outcome: "receipt" })
     }).pipe(Effect.provide(touching), Effect.provide(stub.client), maxBodySize),

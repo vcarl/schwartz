@@ -2,9 +2,12 @@
 import type { Execution, ModelSpec, RuntimeRef } from "@schwartz/contracts"
 import { Context, Data, type Effect } from "effect"
 
-/** One request or one load failed. The message goes in results and releases: no host data. */
+/**
+ * A load failed, or the runtime refused one request, which becomes an execution error (SPEC §5.6).
+ * The message goes in results and releases: no host data.
+ */
 export class RuntimeError extends Data.TaggedError("RuntimeError")<{ readonly message: string }> {}
-/** The runtime cannot go on with this ticket. */
+/** The runtime cannot go on with this ticket, which is released. Never the model's fault. */
 export class RuntimeGone extends Data.TaggedError("RuntimeGone")<{ readonly message: string }> {}
 
 /** What a runtime reports for one request; the worker adds the digests and the seed. */

@@ -172,7 +172,11 @@ export const execute = (
       const started = performance.now()
       const done = yield* runtime.complete(c.request.bytes).pipe(
         Effect.catchTag("RuntimeError", (e) => Effect.succeed(failed(e.message, started))),
-        Effect.catchTag("RuntimeGone", (e) => Effect.fail(new Refuse({ reason: e.message }))),
+        Effect.catchTag("RuntimeGone", (e) =>
+          Effect.fail(
+            new Refuse({ reason: `input ${c.inputDigest}, sample ${c.sample}: ${e.message}` }),
+          ),
+        ),
       )
       const execution: Execution = {
         inputDigest: c.inputDigest,

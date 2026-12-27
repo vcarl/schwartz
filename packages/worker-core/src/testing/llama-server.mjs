@@ -12,10 +12,11 @@
  *   STAND_IN_TOKEN_MS        time per generated token
  *   STAND_IN_CRASH_ON=text   dies while it answers a prompt that holds `text`
  *   STAND_IN_FAIL_ON=text    answers HTTP 500 to a prompt that holds `text`
+ *   STAND_IN_FAIL_ONCE=path  the two above happen once: the file at `path` records that it did
  *   STAND_IN_TEMPLATE=text   reports this chat template instead of its own
  *   STAND_IN_IGNORE_SIGTERM  set: only SIGKILL stops it
  */
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
 
@@ -61,9 +62,17 @@ const reply = (res, status, body) => {
   res.end(JSON.stringify(body))
 }
 
+const failsOn = (text, prompt) => {
+  if (!text || !prompt.includes(text)) return false
+  const once = env.STAND_IN_FAIL_ONCE
+  if (once && existsSync(once)) return false
+  if (once) writeFileSync(once, "")
+  return true
+}
+
 const complete = async (body, res) => {
   const prompt = body.messages.at(-1).content
-  if (env.STAND_IN_FAIL_ON && prompt.includes(env.STAND_IN_FAIL_ON))
+  if (failsOn(env.STAND_IN_FAIL_ON, prompt))
     return reply(res, 500, failure(500, "server_error", "Compute error."))
   const promptTokens = render(body.messages).length
   if (promptTokens + 1 > Number(flag("-c") || 4096))
@@ -82,7 +91,7 @@ const complete = async (body, res) => {
   const generated = all.slice(0, body.max_tokens)
   const textOf = (tokens) => tokens.map((t) => t?.c ?? "").join("")
   if (env.STAND_IN_TOKEN_MS) await sleep(Number(env.STAND_IN_TOKEN_MS) * generated.length)
-  if (env.STAND_IN_CRASH_ON && prompt.includes(env.STAND_IN_CRASH_ON)) process.abort()
+  if (failsOn(env.STAND_IN_CRASH_ON, prompt)) process.abort()
   const content = textOf(generated.slice(thoughts.length))
   const reported = generated.filter((t) => t !== null).map((t) => entry(t.id, t.c))
   return reply(res, 200, {

@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { digestBytes, digestOf, type ModelSpec, type RuntimeRef } from "@schwartz/contracts"
 import { Effect, Exit, Layer, Schedule, Schema, Scope } from "effect"
-import { answerBytesLimit, BadAnswer, Broken, errorType, parseCompletion } from "./completion.ts"
-import { Runtime, RuntimeError, RuntimeGone } from "./runtime.ts"
+import { answerBytesLimit, BadAnswer, errorType, parseCompletion } from "./completion.ts"
+import { type Completion, Runtime, RuntimeError, RuntimeGone } from "./runtime.ts"
 import { cleanEnv, type Server, startServer } from "./supervisor.ts"
 import {
   buildDigest,
@@ -34,7 +34,8 @@ const BOOT_MS = 300_000
 const PROBE_MS = 120_000
 /** Past this the server hangs: ten minutes for a long prompt on a CPU, then two tokens a second. */
 const answerMs = (maxTokens: number) => 600_000 + maxTokens * 500
-const MAX_CRASHES = 3
+/** Failures in a row, on one execution, that release the ticket (SPEC §5.6). */
+const MAX_FAILURES = 3
 const REPLY_BYTES = 4 * 1024 * 1024
 const PROBE_TEXT = "PROBE_TEMPLATE_CHECK_XYZZY"
 
@@ -262,7 +263,6 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
             readonly loaded: Loaded
           }
         | undefined
-      let crashes = 0
       let peak: number | null = null
       /** The weights changed under a server that has since stopped. */
       let changed = false
@@ -363,33 +363,73 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         return current
       })
 
-      const answer = (server: Server, request: Uint8Array, maxTokens: number) =>
-        Effect.tryPromise({
+      /** A `RuntimeError` is the runtime's refusal of this request; a string is its own failure. */
+      const answer = (server: Server, request: Uint8Array, maxTokens: number) => {
+        const late = AbortSignal.timeout(answerMs(maxTokens))
+        return Effect.tryPromise({
           try: async (interrupted) => {
             const started = performance.now()
             const response = await send(
               server.port,
               "/v1/chat/completions",
               request,
-              AbortSignal.any([interrupted, AbortSignal.timeout(answerMs(maxTokens))]),
+              AbortSignal.any([interrupted, late]),
             )
-            // The server's own failure, not this request's.
-            if ((response.statusCode ?? 0) >= 500) {
-              response.destroy()
-              throw new Broken()
-            }
-            if (response.statusCode !== 200) {
+            const status = response.statusCode ?? 0
+            if (status !== 200) {
               const Failure = Schema.Struct({ error: Schema.Struct({ type: Schema.String }) })
               const reply = await readJson(response).catch(() => null)
-              const type = Schema.is(Failure)(reply) ? reply.error.type : null
-              throw new BadAnswer(
-                `the runtime refused the request with HTTP ${response.statusCode}: ${errorType(type)}`,
-              )
+              const what = `HTTP ${status}: ${errorType(Schema.is(Failure)(reply) ? reply.error.type : null)}`
+              throw status >= 400 && status < 500
+                ? new RuntimeError({ message: `the runtime refused the request with ${what}` })
+                : new BadAnswer(`the runtime answered with ${what}`)
             }
             const reply = await readJson(response, answerBytesLimit(maxTokens))
             return parseCompletion(reply, performance.now() - started)
           },
-          catch: (e) => (e instanceof BadAnswer ? e : new Broken()),
+          catch: (e): RuntimeError | string => {
+            if (e instanceof RuntimeError) return e
+            if (e instanceof BadAnswer) return e.message
+            return late.aborted
+              ? "the runtime did not answer in time"
+              : "the runtime crashed or dropped the request"
+          },
+        })
+      }
+
+      /** Runs a request, again after a restart each time the runtime fails at it. */
+      const attempt = (
+        spec: ModelSpec,
+        request: Uint8Array,
+        failures: number,
+      ): Effect.Effect<Completion, RuntimeError | RuntimeGone> =>
+        Effect.gen(function* () {
+          if (!weightsUnchanged())
+            return yield* new RuntimeGone({ message: "the weights changed while the ticket ran" })
+          const { server } = yield* start(spec).pipe(
+            Effect.mapError((e) => new RuntimeGone({ message: e.message })),
+          )
+          const result = yield* Effect.result(answer(server, request, spec.maxTokens))
+          if (result._tag === "Failure") {
+            const failure = result.failure
+            if (failure instanceof RuntimeError) return yield* failure
+            yield* Effect.logWarning(`${failure} (failure ${failures + 1})`).pipe(
+              Effect.annotateLogs({ tail: server.logTail() }),
+            )
+            yield* stop
+            if (failures + 1 >= MAX_FAILURES)
+              return yield* new RuntimeGone({
+                message: `failed ${MAX_FAILURES} times in a row: ${failure}`,
+              })
+            return yield* attempt(spec, request, failures + 1)
+          }
+          const completion = result.success
+          const missing = (completion.usage.completionTokens ?? 0) - completion.tokens.ids.length
+          if (missing > 0)
+            yield* Effect.logWarning(`the runtime reported no logprobs for ${missing} tokens`)
+          const resident = yield* residentBytes(server.pid)
+          peak = Math.max(peak ?? 0, resident ?? 0) || null
+          return { ...completion, peakMemoryBytes: peak }
         })
 
       return {
@@ -402,7 +442,6 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         load: (spec) =>
           Effect.suspend(() => {
             wanted = spec
-            crashes = 0
             return start(spec)
           }).pipe(
             Effect.map((s) => {
@@ -412,38 +451,11 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
           ),
         weightsUnchanged,
         complete: (request) =>
-          Effect.gen(function* () {
-            if (wanted === undefined)
-              return yield* new RuntimeGone({ message: "nothing is loaded" })
-            if (!weightsUnchanged())
-              return yield* new RuntimeGone({ message: "the weights changed while the ticket ran" })
-            const { server } = yield* start(wanted).pipe(
-              Effect.mapError((e) => new RuntimeGone({ message: e.message })),
-            )
-            const result = yield* Effect.result(answer(server, request, wanted.maxTokens))
-            if (result._tag === "Failure") {
-              if (result.failure instanceof BadAnswer) {
-                crashes = 0
-                return yield* new RuntimeError({ message: result.failure.message })
-              }
-              crashes += 1
-              yield* Effect.logWarning(`the runtime crashed (${crashes} in a row)`).pipe(
-                Effect.annotateLogs({ tail: server.logTail() }),
-              )
-              yield* stop
-              return yield* crashes >= MAX_CRASHES
-                ? new RuntimeGone({ message: `the runtime crashed ${MAX_CRASHES} times in a row` })
-                : new RuntimeError({ message: "the runtime crashed during this request" })
-            }
-            crashes = 0
-            const completion = result.success
-            const missing = (completion.usage.completionTokens ?? 0) - completion.tokens.ids.length
-            if (missing > 0)
-              yield* Effect.logWarning(`the runtime reported no logprobs for ${missing} tokens`)
-            const resident = yield* residentBytes(server.pid)
-            peak = Math.max(peak ?? 0, resident ?? 0) || null
-            return { ...completion, peakMemoryBytes: peak }
-          }),
+          Effect.suspend(() =>
+            wanted === undefined
+              ? Effect.fail(new RuntimeGone({ message: "nothing is loaded" }))
+              : attempt(wanted, request, 0),
+          ),
       }
     }),
   )
