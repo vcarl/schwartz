@@ -180,6 +180,8 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
               >
                 Drain
               </button>
+            ) : !canResume(w, session) ? (
+              <span>The owner paused this machine; only the owner can resume it.</span>
             ) : (
               <button
                 type="button"
