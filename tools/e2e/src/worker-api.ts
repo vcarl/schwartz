@@ -118,7 +118,8 @@ export class TestWorker {
 
   /** Polls until a ticket arrives. */
   async assignment(): Promise<Assignment> {
-    for (let i = 0; i < 60; i++) {
+    const until = Date.now() + 120_000
+    while (Date.now() < until) {
       const { status, body } = await this.poll()
       if (status !== 200) throw new Error(`poll answered ${status}: ${JSON.stringify(body)}`)
       const { assignment } = body as { assignment: unknown }

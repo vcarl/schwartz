@@ -24,7 +24,7 @@ import {
 } from "../src/browser.ts"
 import { type Proc, type Scenario, spawnCommand, startScenario, waitFor } from "../src/harness.ts"
 import { docker, guideBlock, guideSpans, serveOverHttps, writeContext } from "../src/join-guide.ts"
-import { jobState, tickets, workerRows } from "../src/queries.ts"
+import { jobState, tickets, waitForPolls, workerRows } from "../src/queries.ts"
 
 const MACHINE = "schwartz-e2e-machine"
 const NETWORK = "schwartz-e2e-net"
@@ -107,7 +107,9 @@ describe("Linux on CPU", () => {
       ),
     )
 
-    const install = (await guideBlock("Install")).filter((l) => !l.startsWith("git clone"))
+    const [clone, ...install] = await guideBlock("Install")
+    // A local copy stands in for the clone; the line itself must name this repository over https.
+    expect(clone).toMatch(/^git clone https:\/\/\S+\/schwartz(\.git)?$/)
     const installed = await ok(inMachine(install.join("\n"), false))
     expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
     // The script says the directory is not on the PATH, as the guide says it may: it is added above.
@@ -221,7 +223,7 @@ describe("Linux on CPU", () => {
         .getByRole("cell", { name: "drained" }),
     )
     const third = await addJob(3)
-    await new Promise((r) => setTimeout(r, 6_000))
+    await waitForPolls(s, workerId)
     expect(await jobState(s, third)).toMatchObject({ state: "queued", attempts: 0 })
 
     // Leave: revoke, stop, and delete what the guide lists.

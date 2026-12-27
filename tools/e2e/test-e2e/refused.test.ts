@@ -1,7 +1,7 @@
 /** SPEC §5.3: what the coordinator refuses (checks 1-2: error, no receipt) or rejects (3-9: receipt). */
 import { digestOf, verifyObject } from "@schwartz/contracts"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { ACCEPT_SECONDS, LEASE_SECONDS, type Scenario, startScenario } from "../src/harness.ts"
+import { type Scenario, startScenario } from "../src/harness.ts"
 import {
   executionCount,
   grades,
@@ -10,6 +10,7 @@ import {
   receipts,
   tickets,
   usage,
+  waitForLeaseEnd,
 } from "../src/queries.ts"
 import { acceptedReceipt, receiptOf, TestWorker } from "../src/worker-api.ts"
 
@@ -124,7 +125,7 @@ describe("a result that must not be accepted", () => {
     const jobId = await s.addJob("job-1")
     const assignment = await worker.assignment()
     const result = worker.result(assignment)
-    await new Promise((r) => setTimeout(r, (ACCEPT_SECONDS + 2) * 1000))
+    await waitForLeaseEnd(s)
 
     const expired = { status: 409, body: { _tag: "TicketNotLive", reason: "expired" } }
     expect(await worker.upload(assignment.ticket, result.digest, result.bytes.length)).toEqual(
@@ -151,7 +152,7 @@ describe("a result that must not be accepted", () => {
       body: result.bytes,
     })
     expect(put.ok).toBe(true)
-    await new Promise((r) => setTimeout(r, (LEASE_SECONDS + 2) * 1000))
+    await waitForLeaseEnd(s)
 
     expect(await worker.finalize(assignment.ticket, result.digest, result.executionCount)).toEqual({
       status: 409,

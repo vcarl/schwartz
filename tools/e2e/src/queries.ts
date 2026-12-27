@@ -138,3 +138,45 @@ export const workerRows = (s: Scenario) =>
         revokedAt: (r["revokedAt"] as Date | null) ?? null,
       })),
     )
+
+/** Waits until the newest ticket's lease is over by the database's own clock. */
+export const waitForLeaseEnd = (s: Scenario) =>
+  waitFor(
+    "the lease to end",
+    async () => {
+      const rows = await s.query(
+        sql.pipe(
+          Effect.flatMap(
+            (q) =>
+              q`SELECT lease_expires_at < now() AS over FROM tickets ORDER BY issued_at DESC LIMIT 1`,
+          ),
+        ),
+      )
+      return rows[0]?.["over"] === true
+    },
+    120,
+  )
+
+/** Waits until the worker has been seen `times` more times: a worker that was going to take a job has by then. */
+export const waitForPolls = async (s: Scenario, workerId: string, times = 2) => {
+  const seen = () =>
+    s
+      .query(
+        sql.pipe(Effect.flatMap((q) => q`SELECT last_seen_at FROM workers WHERE id = ${workerId}`)),
+      )
+      .then((rows) => String(rows[0]?.["lastSeenAt"]))
+  let last = await seen()
+  let count = 0
+  await waitFor(
+    `${times} more polls from ${workerId}`,
+    async () => {
+      const now = await seen()
+      if (now !== last) {
+        last = now
+        count += 1
+      }
+      return count >= times
+    },
+    120,
+  )
+}
