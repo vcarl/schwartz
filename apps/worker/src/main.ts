@@ -77,8 +77,7 @@ const withRuntime = Effect.gen(function* () {
     coordinatorUrl: env("COORDINATOR_URL"),
     coordinatorPublicKey: env("COORDINATOR_PUBLIC_KEY"),
     pollSeconds: number("POLL_SECONDS", 30),
-    // FAKE_RUNTIME_ABORT_AFTER is its old name.
-    crashAfter: number("CRASH_AFTER", number("FAKE_RUNTIME_ABORT_AFTER", 0)),
+    crashAfter: number("CRASH_AFTER", 0),
   }
   if (command === "run --once") return out((yield* runOnce(config)) ?? { outcome: "none" })
   return yield* runForever(config)

@@ -40,5 +40,7 @@ export class Runtime extends Context.Service<
     readonly complete: (
       request: Uint8Array,
     ) => Effect.Effect<Completion, RuntimeError | RuntimeGone>
+    /** Whether every answer since `load` came from the weights it hashed. */
+    readonly weightsUnchanged: () => boolean
   }
 >()("@schwartz/worker-core/Runtime") {}

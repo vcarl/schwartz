@@ -9,8 +9,15 @@ import { digestBytes, digestOf, type ModelSpec, type RuntimeRef } from "@schwart
 import { Effect, Exit, Layer, Schedule, Schema, Scope } from "effect"
 import { answerBytesLimit, BadAnswer, Broken, errorType, parseCompletion } from "./completion.ts"
 import { Runtime, RuntimeError, RuntimeGone } from "./runtime.ts"
-import { type Server, startServer } from "./supervisor.ts"
-import { buildDigest, hashFile, heldModelSpecs, weightsPath } from "./weights.ts"
+import { cleanEnv, type Server, startServer } from "./supervisor.ts"
+import {
+  buildDigest,
+  fileStamp,
+  hashFile,
+  heldModelSpecs,
+  modelSpecPath,
+  weightsPath,
+} from "./weights.ts"
 
 export interface LlamacppOptions {
   readonly home: string
@@ -207,8 +214,10 @@ const describe = async (runtimeDir: string, server: string) => {
   if (!realpathSync(command).startsWith(root + sep))
     throw new Error("LLAMA_SERVER must be inside RUNTIME_DIR")
   const artifactDigest = await buildDigest(root)
-  const version = await run(command, ["--version"])
-  const devices = await run(command, ["--list-devices"])
+  // As the server will run: some builds find their backends from the working directory.
+  const as = { cwd: root, env: cleanEnv() }
+  const version = await run(command, ["--version"], as)
+  const devices = await run(command, ["--list-devices"], as)
   const ref: RuntimeRef = {
     family: FAMILY,
     version: (/^version: (.+)$/m.exec(version.stdout + version.stderr)?.[1] ?? "unknown")
@@ -232,6 +241,8 @@ const residentBytes = (pid: number) =>
 interface Loaded {
   readonly weightsDigests: ReadonlyArray<string>
   readonly chatTemplateDigest: string
+  /** The weights file as it was when hashed. */
+  readonly weights: { readonly path: string; readonly stamp: string }
 }
 
 export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runtime> =>
@@ -253,9 +264,27 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         | undefined
       let crashes = 0
       let peak: number | null = null
+      /** The weights changed under a server that has since stopped. */
+      let changed = false
+      /** Specs that failed to load, and whether their files are still the same (SPEC §5.6). */
+      const unloadable = new Map<string, () => boolean>()
+
+      const intact = ({ weights }: Loaded) => fileStamp(weights.path) === weights.stamp
+      const weightsUnchanged = () => !changed && (current === undefined || intact(current.loaded))
+      /** Whether the spec and its weights are still as they were at this call. */
+      const filesOf = (spec: ModelSpec, specDigest: string) => {
+        const files = [
+          modelSpecPath(options.home, specDigest),
+          ...spec.weightsDigests.map((digest) => weightsPath(options.home, digest)),
+        ]
+        const stamps = () => files.map(fileStamp).join()
+        const then = stamps()
+        return () => stamps() === then
+      }
 
       const stop = Effect.suspend(() => {
         const scope = current?.scope
+        if (current !== undefined && !intact(current.loaded)) changed = true
         current = undefined
         return scope === undefined ? Effect.void : Scope.close(scope, Exit.void)
       })
@@ -273,6 +302,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         if (wantedWeights === undefined || others.length > 0)
           return yield* failed("weights in several files are not supported")
         const weights = weightsPath(options.home, wantedWeights)
+        const stamp = fileStamp(weights)
         const weightsDigest = yield* Effect.tryPromise({
           try: () => hashFile(weights),
           catch: () => failed("the weights cannot be read"),
@@ -283,13 +313,18 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         const server = yield* startServer(
           command,
           (port) => flags(weights, spec.contextSize, port),
+          root,
           options.graceMs ?? 10_000,
         ).pipe(Scope.provide(scope))
         const ready = Effect.gen(function* () {
           yield* healthy(server.port).pipe(within(BOOT_MS, "the runtime did not become healthy"))
+          if (fileStamp(weights) !== stamp)
+            return yield* failed("the weights changed while they were loaded")
           const chatTemplateDigest = yield* checkTemplate(server.port, spec.contextSize).pipe(
             within(PROBE_MS, "the template check did not finish"),
           )
+          if (chatTemplateDigest !== spec.chatTemplateDigest)
+            return yield* failed("the chat template is not the spec's")
           yield* ask(server.port, "/v1/chat/completions", Schema.Unknown, {
             model: spec.name,
             messages: [{ role: "user", content: "hi" }],
@@ -303,15 +338,25 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
           Effect.tapError((e) => Effect.logWarning(`${e.message}\n${server.logTail()}`)),
         )
         peak = yield* residentBytes(server.pid)
-        return { server, loaded: { weightsDigests: [weightsDigest], chatTemplateDigest } }
+        return {
+          server,
+          loaded: {
+            weightsDigests: [weightsDigest],
+            chatTemplateDigest,
+            weights: { path: weights, stamp },
+          },
+        }
       })
 
       const start = Effect.fnUntraced(function* (spec: ModelSpec) {
         const specDigest = digestOf(spec)
-        if (current?.specDigest === specDigest && current.server.alive()) return current
+        if (current?.specDigest === specDigest && current.server.alive() && intact(current.loaded))
+          return current
         yield* stop
+        const sameFiles = filesOf(spec, specDigest)
         const scope = yield* Scope.fork(layerScope)
         const booted = yield* boot(spec, scope).pipe(
+          Effect.tapError(() => Effect.sync(() => unloadable.set(specDigest, sameFiles))),
           Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, exit))),
         )
         current = { specDigest, scope, ...booted }
@@ -328,6 +373,11 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
               request,
               AbortSignal.any([interrupted, AbortSignal.timeout(answerMs(maxTokens))]),
             )
+            // The server's own failure, not this request's.
+            if ((response.statusCode ?? 0) >= 500) {
+              response.destroy()
+              throw new Broken()
+            }
             if (response.statusCode !== 200) {
               const Failure = Schema.Struct({ error: Schema.Struct({ type: Schema.String }) })
               const reply = await readJson(response).catch(() => null)
@@ -345,17 +395,28 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
       return {
         ref,
         workerBuild,
-        modelSpecs: () => heldModelSpecs(options.home, FAMILY, ref.artifactDigest),
+        modelSpecs: () =>
+          heldModelSpecs(options.home, FAMILY, ref.artifactDigest).filter(
+            (digest) => !unloadable.get(digest)?.(),
+          ),
         load: (spec) =>
           Effect.suspend(() => {
             wanted = spec
             crashes = 0
             return start(spec)
-          }).pipe(Effect.map((s) => s.loaded)),
+          }).pipe(
+            Effect.map((s) => {
+              changed = false
+              return s.loaded
+            }),
+          ),
+        weightsUnchanged,
         complete: (request) =>
           Effect.gen(function* () {
             if (wanted === undefined)
               return yield* new RuntimeGone({ message: "nothing is loaded" })
+            if (!weightsUnchanged())
+              return yield* new RuntimeGone({ message: "the weights changed while the ticket ran" })
             const { server } = yield* start(wanted).pipe(
               Effect.mapError((e) => new RuntimeGone({ message: e.message })),
             )

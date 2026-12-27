@@ -58,6 +58,14 @@ export const buildDigest = async (
   return digestOf(files)
 }
 
+/** Tells a file from a changed one without reading it: size, modification time and inode. */
+export const fileStamp = (path: string): string => {
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+  return stat === undefined ? "missing" : `${stat.size} ${stat.mtimeNs} ${stat.ino}`
+}
+
+export const modelSpecPath = (home: string, digest: string) =>
+  join(home, "models", `${digest}.json`)
 export const weightsPath = (home: string, digest: string) => join(home, "weights", digest)
 
 /** Links a file into the cache under its digest. Nothing is copied. */
@@ -86,7 +94,7 @@ export const addModelSpec = async (home: string, file: string): Promise<string> 
   const digest = digestOf(spec)
   const dir = join(home, "models")
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const path = join(dir, `${digest}.json`)
+  const path = modelSpecPath(home, digest)
   writeFileSync(`${path}.tmp`, canonicalBytes(spec))
   renameSync(`${path}.tmp`, path)
   return digest

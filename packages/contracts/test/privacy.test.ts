@@ -47,6 +47,13 @@ it.each([
   expect(privacyProblems(withOutput(text), OWN)).toEqual([])
 })
 
+it("ignores a hostname or user name that is an ordinary word, but not the home directory (SPEC §5.6)", () => {
+  const own = ["ubuntu", "root", "/root"]
+  expect(privacyProblems(withOutput("log in to ubuntu as root"), own)).toEqual([])
+  expect(privacyProblems(withError("the root cause"), own)).toEqual([])
+  expect(privacyProblems(withOutput("see /root/models"), own)).toHaveLength(1)
+})
+
 it.each([
   ["cannot open /opt/models/x.gguf", "host path"],
   ["--model=/srv/x", "host path"],

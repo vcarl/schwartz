@@ -21,10 +21,27 @@ const ANY_PATH = /(?:^|[\s=,:;"'`([])(?:\/[^\s/]|~\/|\\\\\w|[A-Za-z]:[\\/])/
 const WORD = /[\p{L}\p{N}_]/u
 const LOCAL_HOST = /\b[a-z0-9-]{1,63}\.(?:local|localdomain|lan|internal|home|corp|home\.arpa)\b/i
 
+/**
+ * Host and user names that say nothing about whose machine it is, and that honest answers contain
+ * (SPEC §5.6): what systems create, what machines are called, and first names that are English words.
+ */
+const ORDINARY = new Set(
+  `root admin administrator user users guest test tester dev developer demo local localhost
+  owner operator daemon nobody system service support backup deploy runner builder build ci
+  ubuntu debian fedora centos rocky arch alpine nixos linux ec2-user cloud-user azureuser opc
+  vagrant docker pi raspberrypi git www-data nginx postgres mysql redis jenkins ansible
+  host server worker node master main primary default home office lab studio desktop laptop
+  workstation computer machine pc mac macbook imac gpu cpu metal cuda model llama app web api
+  db data default runtime request apple intel
+  art bill bob chance dawn drew faith frank grace grant hope jack joy mark max may pat ray rich
+  rob rose will`.split(/\s+/),
+)
+const named = (identifiers: ReadonlyArray<string>) =>
+  identifiers.filter((id) => id !== "" && !ORDINARY.has(id.toLowerCase()))
+
 /** Exact case, whole words: a user called `ada` must not make every answer naming Ada fail. */
 const inModelText = (text: string, identifiers: ReadonlyArray<string>): string | undefined =>
-  identifiers.some((id) => {
-    if (id === "") return false
+  named(identifiers).some((id) => {
     for (let at = text.indexOf(id); at !== -1; at = text.indexOf(id, at + 1))
       if (!WORD.test(text[at - 1] ?? "") && !WORD.test(text[at + id.length] ?? "")) return true
     return false
@@ -36,8 +53,7 @@ const inWorkerText = (text: string, identifiers: ReadonlyArray<string>): string 
   if (ANY_PATH.test(text) || HOME_PATH.test(text)) return "host path"
   if (LOCAL_HOST.test(text)) return "hostname"
   const words = new Set(text.toLowerCase().split(/[^\p{L}\p{N}_.-]+/u))
-  if (identifiers.some((id) => id !== "" && words.has(id.toLowerCase())))
-    return "hostname or user name"
+  if (named(identifiers).some((id) => words.has(id.toLowerCase()))) return "hostname or user name"
   for (const [, domain] of text.matchAll(EMAIL))
     if (domain !== undefined && !RESERVED_DOMAIN.test(domain)) return "email"
   return undefined

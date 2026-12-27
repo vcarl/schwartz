@@ -11,6 +11,7 @@
  *   STAND_IN_BOOT_MS         /health says 503 for this long, as while a model loads
  *   STAND_IN_TOKEN_MS        time per generated token
  *   STAND_IN_CRASH_ON=text   dies while it answers a prompt that holds `text`
+ *   STAND_IN_FAIL_ON=text    answers HTTP 500 to a prompt that holds `text`
  *   STAND_IN_TEMPLATE=text   reports this chat template instead of its own
  *   STAND_IN_IGNORE_SIGTERM  set: only SIGKILL stops it
  */
@@ -62,6 +63,8 @@ const reply = (res, status, body) => {
 
 const complete = async (body, res) => {
   const prompt = body.messages.at(-1).content
+  if (env.STAND_IN_FAIL_ON && prompt.includes(env.STAND_IN_FAIL_ON))
+    return reply(res, 500, failure(500, "server_error", "Compute error."))
   const promptTokens = render(body.messages).length
   if (promptTokens + 1 > Number(flag("-c") || 4096))
     return reply(res, 400, failure(400, "exceed_context_size_error", "request exceeds the context"))

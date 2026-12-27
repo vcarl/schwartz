@@ -181,6 +181,9 @@ export const execute = (
         requestDigest: c.request.digest,
         ...done,
       }
+      // SPEC §5.6: now, not after hours of work that could never be sealed.
+      const leaks = executionPrivacyProblems(execution, count, machine.privateNames)
+      if (leaks.length > 0) return yield* new Refuse({ reason: privateData(leaks) })
       const size = yield* onDisk(() => open.append(execution))
       count += 1
       yield* Ref.set(progress, count)
@@ -190,6 +193,8 @@ export const execute = (
       if (size > resultBytesLimit(bounds))
         return yield* new Refuse({ reason: "the result is over the ticket's size" })
     }
+    if (!runtime.weightsUnchanged())
+      return yield* new Refuse({ reason: "the weights changed while the ticket ran" })
     const header: ResultHeader = {
       ticketDigest,
       jobId: ticket.jobId,
@@ -207,6 +212,9 @@ export const execute = (
     }
     return yield* onDisk(() => open.body(header))
   })
+
+const privateData = (problems: ReadonlyArray<string>) =>
+  `result holds private data: ${problems.join("; ")}`
 
 /** An execution the runtime could not complete (SPEC §6.2: error iff finish reason `error`). */
 const failed = (message: string, started: number) => ({
@@ -253,7 +261,6 @@ export const seal = (
       ),
     )
     problems.push(...headerPrivacyProblems(header, machine.privateNames))
-    if (problems.length > 0)
-      return yield* new Refuse({ reason: `result holds private data: ${problems.join("; ")}` })
+    if (problems.length > 0) return yield* new Refuse({ reason: privateData(problems) })
     return { bytes, digest }
   })
