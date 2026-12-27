@@ -12,6 +12,7 @@ catalog:
   "@effect/platform-node": ^4.2.1
   "@effect/sql-pg": ^4.2.1
   "@effect/vitest": ^4.2.2
+  "@simplewebauthn/server": ^14.2.1
   "@types/node": ^26.6.12
   aws4fetch: ^1.0.20
   typescript: ^7.1.2

@@ -57,6 +57,8 @@ export const PendingEnrollment = Schema.Struct({
   hardwareProfile: HardwareProfile,
   hardwareClass: Label(128),
   attestationTier: AttestationTier,
+  /** Where the request came from on the network. */
+  address: Label(64),
   requestedAt: Timestamp,
   expiresAt: Timestamp,
 })
@@ -315,6 +317,7 @@ const SignedInGroup = HttpApiGroup.make("console")
     }),
     /** An operator's own workers; every worker for the owner. Revoked ones too. */
     HttpApiEndpoint.get("workers", "/workers", { success: Schema.Array(WorkerSummary) }),
+    /** Only for one's own workers, the owner included. */
     HttpApiEndpoint.post("drain", "/workers/:workerId/drain", {
       ...worker,
       success: HttpApiSchema.NoContent,

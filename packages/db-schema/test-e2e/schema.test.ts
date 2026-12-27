@@ -232,6 +232,7 @@ layer(layerTestDatabase)("migration 1", (it) => {
           tokenSha,
           operatorId,
           machine: sql.json(machine),
+          address: "127.0.0.1",
           requestedAt: at,
           expiresAt: at,
           ...over,
