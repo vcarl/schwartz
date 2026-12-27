@@ -36,7 +36,7 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
       <p>
         {p.platform}, {hw.chip}, {hw.cpuCores} cores, {(hw.memoryBytes / GiB).toFixed(0)} GiB memory
         {hw.gpus.length > 0 ? `, GPU ${hw.gpus.map((g) => g.model).join(", ")}` : ", no GPU"};{" "}
-        {hw.os}. Attestation: {p.attestationTier}. Asked {when(p.requestedAt)}.
+        {hw.os}. Attestation: {p.attestationTier}. Asked {when(p.requestedAt)} from {p.address}.
       </p>
       <button
         type="button"

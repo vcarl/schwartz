@@ -200,6 +200,7 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
             enrollmentId: randomUUID(),
             fingerprintWords: words,
             platform: "linux",
+            address: "192.0.2.7",
             hardwareProfile: {
               ...hardwareProfile,
               chip: "AMD Ryzen 9",
