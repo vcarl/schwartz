@@ -34,8 +34,8 @@ afterEach(async () => {
   await rm(scratch, { recursive: true, force: true })
 })
 
-/** Processes that are this scenario's runtime: they hold its weights file on their command line. */
-const runtimes = () => processesMatching(kit.weightsFile)
+/** A worker's runtime processes: the server is started with weights kept under its home. */
+const runtimes = (worker: { home: string }) => processesMatching(worker.home)
 
 const accepted = (jobId: string) =>
   waitFor("the job to be accepted", async () => (await jobState(s, jobId)).state === "accepted")
@@ -47,7 +47,7 @@ describe("the llama.cpp runtime, with the stand-in server", () => {
     s.startVerifier()
     const proc = worker.start({ STAND_IN_TOKEN_MS: "40" })
     // The runtime is up while the job runs, so the check after SIGTERM means something.
-    await waitFor("the runtime to start", async () => (await runtimes()).length > 0)
+    await waitFor("the runtime to start", async () => (await runtimes(worker)).length > 0)
     await accepted(jobId)
     const grades = await waitForGrades(s, EXECUTIONS)
     expect(grades.map((g) => g.score).toSorted()).toEqual([0, 0, 1, 1])
@@ -55,7 +55,7 @@ describe("the llama.cpp runtime, with the stand-in server", () => {
 
     proc.child.kill("SIGTERM")
     expect(await proc.exited).toBe(0)
-    expect(await runtimes()).toEqual([])
+    expect(await runtimes(worker)).toEqual([])
   })
 
   it("a worker that crashes partway and restarts within its lease finishes under the same ticket", async () => {
@@ -64,7 +64,7 @@ describe("the llama.cpp runtime, with the stand-in server", () => {
     s.startVerifier()
     const crashing = worker.start({ CRASH_AFTER: "2", STAND_IN_TOKEN_MS: "5" })
     expect(await crashing.exited).toBe("SIGABRT")
-    expect(await runtimes()).toEqual([])
+    expect(await runtimes(worker)).toEqual([])
 
     const first = only(await tickets(s))
     expect(first.state).toBe("live")
