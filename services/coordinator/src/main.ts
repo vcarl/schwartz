@@ -11,6 +11,7 @@ import {
   addJob,
   addModel,
   addRuntime,
+  createInvite,
   enroll,
   requeueJob,
   revoke,
@@ -82,6 +83,9 @@ const coordinator = Command.make("coordinator").pipe(
       "enroll",
       { ...file("request.json"), operator: Flag.String("operator") },
       ({ file, operator }) => printed(enroll(file, operator)).pipe(database, key),
+    ),
+    Command.make("invite", { role: Flag.Literals("role", ["owner", "operator"]) }, ({ role }) =>
+      printed(createInvite(role, null)).pipe(database),
     ),
     Command.make("revoke", { workerId: Argument.String("workerId") }, ({ workerId }) =>
       printed(revoke(workerId)).pipe(database),

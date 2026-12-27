@@ -1,0 +1,214 @@
+/** Serves the console: its API (SPEC §9.2) and its static build. */
+import {
+  Conflict,
+  ConsoleApi,
+  CurrentOperator,
+  Forbidden,
+  NotFound,
+} from "@schwartz/contracts/console"
+import { WorkerRow } from "@schwartz/db-schema"
+import { Config, Effect, Layer, Option, Schema } from "effect"
+import { HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
+import { HttpApiBuilder } from "effect/http-api"
+import { SqlClient, SqlError } from "effect/sql"
+import {
+  layerAccess,
+  RateLimit,
+  signIn,
+  signInOptions,
+  signOut,
+  signUp,
+  signUpOptions,
+} from "./access.ts"
+import {
+  confirmEnrollment,
+  confirmOptions,
+  createEnrollmentToken,
+  discardEnrollment,
+  pendingEnrollments,
+} from "./enrollment.ts"
+import { iso, now, OwnerError } from "./node.ts"
+import { createInvite, requeueJob, revoke } from "./owner.ts"
+import { rowsOf } from "./sql.ts"
+import { events, jobs, tickets, usage, workers } from "./views.ts"
+import { passkeyOptions, verifyAssertion } from "./webauthn.ts"
+
+type Fault = SqlError.SqlError | Schema.SchemaError | OwnerError
+const isFault = (e: unknown): e is Fault =>
+  e instanceof SqlError.SqlError || Schema.isSchemaError(e) || e instanceof OwnerError
+
+/** Our own faults are a bare 500, with the cause logged. The rest is in the contract. */
+const answer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.catch(effect, (e) => (isFault(e) ? Effect.die(e) : Effect.fail(e as Exclude<E, Fault>)))
+
+const Access = HttpApiBuilder.group(ConsoleApi, "access", (handlers) =>
+  Effect.gen(function* () {
+    const limit = yield* RateLimit
+    return handlers
+      .handle("signUpOptions", ({ payload }) =>
+        limit("sign-up").pipe(
+          Effect.andThen(signUpOptions(payload.invite, payload.handle)),
+          answer,
+        ),
+      )
+      .handle("signUp", ({ payload }) =>
+        limit("sign-up").pipe(Effect.andThen(signUp(payload.invite, payload.response)), answer),
+      )
+      .handle("signInOptions", () => limit("sign-in").pipe(Effect.andThen(signInOptions), answer))
+      .handle("signIn", ({ payload }) =>
+        limit("sign-in").pipe(Effect.andThen(signIn(payload.response)), answer),
+      )
+      .handle("signOut", () => answer(signOut))
+  }),
+)
+
+const ownerOnly = Effect.gen(function* () {
+  const me = yield* CurrentOperator
+  if (me.role !== "owner") return yield* new Forbidden({ reason: "owner-only" })
+  return me
+})
+
+/** An unrevoked worker of this session's operator; with `any`, the owner may name any worker. */
+const workerOf = Effect.fnUntraced(function* (workerId: string, any: boolean) {
+  const sql = yield* SqlClient.SqlClient
+  const { operatorId, role } = yield* CurrentOperator
+  const [worker] = yield* rowsOf(WorkerRow)(sql`SELECT * FROM workers WHERE id = ${workerId}`)
+  if (worker === undefined || (worker.operatorId !== operatorId && !(any && role === "owner")))
+    return yield* new NotFound()
+  if (worker.revokedAt !== null) return yield* new Conflict({ reason: "worker-revoked" })
+  return worker
+})
+
+/** Draining twice keeps the first time. */
+const setDrained = Effect.fnUntraced(function* (workerId: string, drained: boolean) {
+  const sql = yield* SqlClient.SqlClient
+  yield* workerOf(workerId, false)
+  const at = drained ? iso(yield* now) : null
+  yield* sql`UPDATE workers
+    SET drained_at = CASE WHEN ${drained}::boolean THEN coalesce(drained_at, ${at}::timestamptz) END
+    WHERE id = ${workerId}`
+})
+
+const revocation = (operatorId: string, workerId: string) =>
+  ({ purpose: "revoke-worker", operatorId, subject: workerId }) as const
+
+const Console = HttpApiBuilder.group(ConsoleApi, "console", (handlers) =>
+  handlers
+    .handle("session", () => Effect.map(CurrentOperator, ({ handle, role }) => ({ handle, role })))
+    .handle("createEnrollmentToken", () =>
+      CurrentOperator.pipe(
+        Effect.flatMap((me) => createEnrollmentToken(me.operatorId)),
+        answer,
+      ),
+    )
+    .handle("enrollments", () =>
+      CurrentOperator.pipe(
+        Effect.flatMap((me) => pendingEnrollments(me.operatorId)),
+        answer,
+      ),
+    )
+    .handle("confirmOptions", ({ params }) =>
+      CurrentOperator.pipe(
+        Effect.flatMap((me) => confirmOptions(me.operatorId, params.enrollmentId)),
+        answer,
+      ),
+    )
+    .handle("confirm", ({ params, payload }) =>
+      CurrentOperator.pipe(
+        Effect.flatMap((me) => confirmEnrollment(me, params.enrollmentId, payload.response)),
+        answer,
+      ),
+    )
+    .handle("discard", ({ params }) =>
+      CurrentOperator.pipe(
+        Effect.flatMap((me) => discardEnrollment(me.operatorId, params.enrollmentId)),
+        answer,
+      ),
+    )
+    .handle("workers", () => answer(workers))
+    .handle("drain", ({ params }) => answer(setDrained(params.workerId, true)))
+    .handle("resume", ({ params }) => answer(setDrained(params.workerId, false)))
+    .handle("revokeOptions", ({ params }) =>
+      Effect.gen(function* () {
+        const { operatorId } = yield* CurrentOperator
+        yield* workerOf(params.workerId, true)
+        return yield* passkeyOptions(revocation(operatorId, params.workerId))
+      }).pipe(answer),
+    )
+    .handle("revoke", ({ params: { workerId }, payload }) =>
+      Effect.gen(function* () {
+        const { operatorId } = yield* CurrentOperator
+        yield* workerOf(workerId, true)
+        yield* verifyAssertion(payload.response, revocation(operatorId, workerId))
+        yield* revoke(workerId).pipe(
+          Effect.catchTag("OwnerError", () => new Conflict({ reason: "worker-revoked" })),
+        )
+      }).pipe(answer),
+    )
+    .handle("tickets", () => answer(tickets))
+    .handle("jobs", () => answer(Effect.andThen(ownerOnly, jobs)))
+    .handle("requeueJob", ({ params }) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient
+        yield* ownerOnly
+        const found = yield* sql`SELECT 1 FROM jobs WHERE id = ${params.jobId}`
+        if (found.length === 0) return yield* new NotFound()
+        yield* requeueJob(params.jobId).pipe(
+          Effect.catchTag("OwnerError", () => new Conflict({ reason: "job-not-abandoned" })),
+        )
+      }).pipe(answer),
+    )
+    .handle("usage", () => answer(Effect.andThen(ownerOnly, usage)))
+    .handle("createInvite", () =>
+      ownerOnly.pipe(
+        Effect.flatMap((me) => createInvite("operator", me.operatorId)),
+        answer,
+      ),
+    )
+    .handle("events", () => events),
+)
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self'",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ")
+
+const SecurityHeaders = HttpRouter.middleware(
+  (handler) =>
+    Effect.gen(function* () {
+      const { url } = yield* HttpServerRequest.HttpServerRequest
+      return HttpServerResponse.setHeaders(yield* handler, {
+        "content-security-policy": CONTENT_SECURITY_POLICY,
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        ...(url.startsWith("/v1/") ? { "cache-control": "no-store" } : {}),
+      })
+    }),
+  { global: true },
+)
+
+/** The build in `CONSOLE_DIR`, if that is set. Its own routes all lead to index.html. */
+const Static = Layer.unwrap(
+  Effect.map(Config.option(Config.NonEmptyString("CONSOLE_DIR")), (directory) =>
+    Option.match(directory, {
+      onNone: () => Layer.empty,
+      onSome: (root) => HttpStaticServer.layer({ root, spa: true, cacheControl: "no-cache" }),
+    }),
+  ),
+)
+
+export const layerConsole = Layer.mergeAll(
+  HttpApiBuilder.layer(ConsoleApi).pipe(
+    Layer.provide([Access, Console]),
+    Layer.provide(layerAccess),
+  ),
+  Static,
+  SecurityHeaders,
+)

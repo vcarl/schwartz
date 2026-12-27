@@ -1,0 +1,294 @@
+/**
+ * What the console shows. Every query names its columns: an operator never sees a job's purpose,
+ * scorers, a supplier account or a usage record (SPEC §3.10, §6.7).
+ */
+import { PgClient } from "@effect/sql-pg"
+import {
+  Advertisement,
+  EnrollmentRecord,
+  Purpose,
+  Receipt,
+  ReleaseRef,
+  Ticket,
+  UsageCounts,
+} from "@schwartz/contracts"
+import {
+  type ConsoleEvent,
+  CurrentOperator,
+  type JobSummary,
+  type TicketSummary,
+  UsageSummary,
+  type WorkerSummary,
+} from "@schwartz/contracts/console"
+import { JobState, TicketState } from "@schwartz/db-schema"
+import { Context, Effect, Layer, PubSub, Queue, Schedule, Schema, Stream } from "effect"
+import { SqlClient } from "effect/sql"
+import { sessionIsLive } from "./access.ts"
+import { iso, now } from "./node.ts"
+import { rowsOf } from "./sql.ts"
+
+const NEWEST = 200
+const monthAgo = Effect.map(now, (at) => iso(at - 30 * 24 * 3600 * 1_000))
+const Time = Schema.Date
+const time = (date: Date | null) => date?.toISOString() ?? null
+
+/** Rows of `workers w` that this session may see: the owner every one, an operator their own. */
+const visible = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const { role, operatorId } = yield* CurrentOperator
+  return sql`(${role === "owner"}::boolean OR w.operator_id = ${operatorId})`
+})
+
+const WorkerView = Schema.Struct({
+  operatorHandle: Schema.String,
+  enrollment: EnrollmentRecord,
+  advertisement: Schema.NullOr(Advertisement),
+  lastSeenAt: Schema.NullOr(Time),
+  drainedAt: Schema.NullOr(Time),
+  revokedAt: Schema.NullOr(Time),
+  ticket: Schema.NullOr(Ticket),
+  progress: Schema.NullOr(Schema.Int),
+  leaseExpiresAt: Schema.NullOr(Time),
+  accepted: Schema.Int,
+  rejected: Schema.Int,
+  expired: Schema.Int,
+})
+
+export const workers = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const rows = yield* rowsOf(WorkerView)(sql`
+    SELECT o.handle AS operator_handle, w.enrollment, w.advertisement,
+      w.last_seen_at, w.drained_at, w.revoked_at, t.ticket, t.progress, t.lease_expires_at, ended.*
+    FROM workers w
+    JOIN operators o ON o.id = w.operator_id
+    LEFT JOIN tickets t ON t.worker_id = w.id AND t.state = 'live'
+    CROSS JOIN LATERAL (
+      SELECT count(*) FILTER (WHERE e.state = 'accepted')::integer AS accepted,
+        count(*) FILTER (WHERE e.state = 'rejected')::integer AS rejected,
+        count(*) FILTER (WHERE e.state = 'expired')::integer AS expired
+      FROM tickets e WHERE e.worker_id = w.id AND e.ended_at > ${yield* monthAgo}
+    ) ended
+    WHERE ${yield* visible}
+    ORDER BY w.revoked_at IS NOT NULL, o.handle, w.id`)
+  const digests = rows.flatMap((r) => [
+    ...(r.advertisement?.modelSpecs ?? []),
+    ...(r.ticket === null ? [] : [r.ticket.modelSpecDigest]),
+  ])
+  const named = yield* sql<{ digest: string; name: string }>`
+    SELECT digest, spec->>'name' AS name FROM model_specs
+    WHERE digest IN ${sql.in([...new Set(digests)])}`
+  const names = new Map(named.map((m) => [m.digest, m.name]))
+  const model = (digest: string) => ({ digest, name: names.get(digest) ?? null })
+  return rows.map((r): WorkerSummary => {
+    const { enrollment, advertisement: ad, ticket } = r
+    return {
+      workerId: enrollment.workerId,
+      operatorHandle: r.operatorHandle,
+      platform: enrollment.platform,
+      hardwareProfile: enrollment.hardwareProfile,
+      hardwareClass: enrollment.hardwareClass,
+      attestationTier: enrollment.attestation.tier,
+      enrolledAt: enrollment.enrolledAt,
+      lastSeenAt: time(r.lastSeenAt),
+      drainedAt: time(r.drainedAt),
+      revokedAt: time(r.revokedAt),
+      advertisement:
+        ad === null
+          ? null
+          : {
+              status: ad.availability.status,
+              region: ad.region,
+              runtimeBuilds: ad.runtimeBuilds,
+              models: ad.modelSpecs.map(model),
+              maxMemoryForJobs: ad.maxMemoryForJobs,
+              signedAt: ad.signedAt,
+            },
+      currentTicket:
+        ticket === null || r.leaseExpiresAt === null
+          ? null
+          : {
+              ticketId: ticket.ticketId,
+              model: model(ticket.modelSpecDigest),
+              progress: r.progress ?? 0,
+              executions: ticket.inputs.length * ticket.samples,
+              issuedAt: ticket.issuedAt,
+              leaseExpiresAt: r.leaseExpiresAt.toISOString(),
+            },
+      last30Days: { accepted: r.accepted, rejected: r.rejected, expired: r.expired },
+    }
+  })
+})
+
+const TicketView = Schema.Struct({
+  operatorHandle: Schema.String,
+  attempt: Schema.Int,
+  ticket: Ticket,
+  modelName: Schema.NullOr(Schema.String),
+  state: TicketState,
+  endedAt: Schema.NullOr(Time),
+  receipt: Schema.NullOr(Receipt),
+})
+
+export const tickets = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const { role } = yield* CurrentOperator
+  const rows = yield* rowsOf(TicketView)(sql`
+    SELECT o.handle AS operator_handle, t.attempt, t.ticket, m.spec->>'name' AS model_name,
+      t.state, t.ended_at, r.receipt
+    FROM tickets t
+    JOIN workers w ON w.id = t.worker_id
+    JOIN operators o ON o.id = w.operator_id
+    LEFT JOIN model_specs m ON m.digest = t.ticket->>'modelSpecDigest'
+    LEFT JOIN receipts r ON r.ticket_id = t.id
+    WHERE ${yield* visible}
+    ORDER BY t.issued_at DESC, t.id LIMIT ${NEWEST}`)
+  return rows.map(
+    ({ operatorHandle, attempt, ticket, modelName, state, endedAt, receipt }): TicketSummary => ({
+      ticketId: ticket.ticketId,
+      jobId: ticket.jobId,
+      attempt,
+      workerId: ticket.workerId,
+      operatorHandle,
+      model: { digest: ticket.modelSpecDigest, name: modelName },
+      executions: ticket.inputs.length * ticket.samples,
+      state,
+      issuedAt: ticket.issuedAt,
+      endedAt: time(endedAt),
+      receipt: receipt && {
+        verdict: receipt.verdict,
+        failedCheck: receipt.failedCheck,
+        reason: role === "owner" ? receipt.reason : null,
+        resultDigest: receipt.resultDigest,
+        receivedAt: receipt.receivedAt,
+        logIndex: receipt.logIndex,
+      },
+    }),
+  )
+})
+
+const JobView = Schema.Struct({
+  jobId: Schema.String,
+  requesterReference: Schema.String,
+  purpose: Purpose,
+  modelSpecDigest: Schema.String,
+  modelName: Schema.String,
+  release: ReleaseRef,
+  executions: Schema.Int,
+  state: JobState,
+  attempts: Schema.Int,
+  attemptLimit: Schema.Int,
+  queuedAt: Time,
+})
+
+/** For the owner only: the caller checks. */
+export const jobs = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const rows = yield* rowsOf(JobView)(sql`
+    SELECT j.id AS job_id, j.requester_reference, j.purpose, j.model_spec_digest,
+      m.spec->>'name' AS model_name, j.release, j.state, j.attempts, j.attempt_limit, j.queued_at,
+      (SELECT count(*) FROM job_items i WHERE i.job_id = j.id)::integer * j.samples AS executions
+    FROM jobs j JOIN model_specs m ON m.digest = j.model_spec_digest
+    ORDER BY j.queued_at DESC, j.id LIMIT ${NEWEST}`)
+  return rows.map(
+    ({ modelSpecDigest: digest, modelName: name, queuedAt, ...job }): JobSummary => ({
+      ...job,
+      model: { digest, name },
+      queuedAt: queuedAt.toISOString(),
+    }),
+  )
+})
+
+/** For the owner only: the caller checks. A record that was corrected gives way to its correction. */
+export const usage = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  /** Unknown if any term is, never smaller. */
+  const total = (value: string) =>
+    `CASE WHEN count(*) = count(${value}) THEN sum((${value})::double precision) END`
+  const counts = (side: string) =>
+    sql.literal(
+      `jsonb_build_object(${Object.keys(UsageCounts.fields)
+        .map((f) => `'${f}', ${total(`q->'${side}'->>'${f}'`)}`)
+        .join(", ")})`,
+    )
+  return yield* rowsOf(UsageSummary)(sql`
+    SELECT o.handle AS operator_handle, w.id AS worker_id, u.record->>'outcome' AS outcome,
+      count(DISTINCT u.ticket_id)::integer AS tickets,
+      coalesce(sum((q->>'executionsRequested')::integer), 0)::integer AS executions_requested,
+      (${sql.literal(total("q->>'executionsCompleted'"))})::integer AS executions_completed,
+      ${counts("workerCounts")} AS worker_counts, ${counts("nodeCounts")} AS node_counts
+    FROM usage_records u
+    JOIN workers w ON w.id = u.record->>'workerId'
+    JOIN operators o ON o.id = w.operator_id
+    LEFT JOIN LATERAL jsonb_array_elements(u.record->'quantities') q ON true
+    WHERE (u.record->>'recordedAt')::timestamptz > ${yield* monthAgo}
+      AND NOT EXISTS (SELECT 1 FROM usage_records c WHERE c.corrects = u.record_id)
+    GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`)
+})
+
+type View = ConsoleEvent["view"]
+interface Change {
+  readonly view: View
+  readonly operatorId: string
+}
+
+/**
+ * What changed, as Postgres announces it (the triggers in migration 1). Null means that anything
+ * may have: the line to Postgres was down until now.
+ */
+export class Changes extends Context.Service<Changes, PubSub.PubSub<Change | null>>()(
+  "@schwartz/coordinator/Changes",
+) {
+  static readonly layer = Layer.effect(
+    Changes,
+    Effect.gen(function* () {
+      const pg = yield* PgClient.PgClient
+      // A session that reads too slowly loses the oldest; it holds no more than this.
+      const changes = yield* PubSub.sliding<Change | null>(1_024)
+      yield* Effect.gen(function* () {
+        const announced = yield* pg.listen("console")
+        yield* PubSub.publish(changes, null)
+        while (true) {
+          const [view, operatorId = ""] = (yield* Queue.take(announced)).payload.split(":")
+          yield* PubSub.publish(changes, { view: view as View, operatorId })
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.tapCause((cause) => Effect.logWarning("lost the console's changes", cause)),
+        Effect.retry(Schedule.spaced("1 second")),
+        Effect.forkScoped,
+      )
+      return changes
+    }),
+  )
+}
+
+const OPERATOR_VIEWS: ReadonlyArray<View> = ["enrollments", "workers", "tickets"]
+const OWNER_VIEWS: ReadonlyArray<View> = [...OPERATOR_VIEWS, "jobs", "usage"]
+
+/** Every view once, then each one as it changes, until the session ends (SPEC §9.2). */
+export const events = Effect.gen(function* () {
+  const { role, operatorId } = yield* CurrentOperator
+  const changes = yield* Changes
+  const context = yield* Effect.context<SqlClient.SqlClient>()
+  const isLive = (yield* sessionIsLive).pipe(
+    Effect.catchCause((cause) => Effect.as(Effect.logWarning("ending a stream", cause), false)),
+  )
+  const views = role === "owner" ? OWNER_VIEWS : OPERATOR_VIEWS
+  /** Nobody else's pairing concerns the owner either. */
+  const concerns = ({ view, operatorId: whose }: Change) =>
+    whose === operatorId || (role === "owner" && view !== "enrollments")
+  return Stream.unwrap(
+    Effect.map(PubSub.subscribe(changes), (subscription) =>
+      Stream.fromSubscription(subscription).pipe(
+        Stream.map((change) => (change === null ? views : concerns(change) ? [change.view] : [])),
+        Stream.flattenIterable,
+        Stream.groupedWithin(1_000, "250 millis"),
+        Stream.takeWhileEffect(() => isLive),
+        Stream.map((changed) => [...new Set(changed)]),
+        (changed) => Stream.concat(Stream.make(views), changed),
+        Stream.flattenIterable,
+        Stream.map((view): ConsoleEvent => ({ view })),
+      ),
+    ),
+  ).pipe(Stream.provideContext(context))
+})

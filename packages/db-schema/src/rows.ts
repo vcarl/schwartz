@@ -81,8 +81,11 @@ export const SessionRow = Schema.Struct({
 })
 export type SessionRow = typeof SessionRow.Type
 
-export const EnrollmentTokenRow = SessionRow
-export type EnrollmentTokenRow = SessionRow
+export const EnrollmentTokenRow = Schema.Struct({
+  ...SessionRow.fields,
+  usedAt: Schema.NullOr(Time),
+})
+export type EnrollmentTokenRow = typeof EnrollmentTokenRow.Type
 
 const {
   kind: _kind,
@@ -100,6 +103,7 @@ export const EnrollmentRow = Schema.Struct({
   operatorId: Schema.String,
   machineKeyId: Schema.String,
   machine: Schema.Struct(machine),
+  address: Schema.String,
   state: Schema.Literals(["pending", "confirmed", "discarded", "voided"]),
   requestedAt: Time,
   expiresAt: Time,

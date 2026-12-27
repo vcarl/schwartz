@@ -1,10 +1,10 @@
-/** Serves the worker API (SPEC §6.8). Everything a worker sends is hostile (SPEC §5.2). */
+/** Serves the worker API (SPEC §6.8), beside the console. Everything a worker sends is hostile (SPEC §5.2). */
 import { createServer } from "node:http"
 import { NodeHttpServer } from "@effect/platform-node"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
   LIMITS,
-  MAX_CLOCK_SKEW_MS,
+  RateLimited,
   RequestRefused,
   resultBytesLimit,
   SchwartzApi,
@@ -17,10 +17,22 @@ import { ByteSize, Config, Effect, Layer, Schedule, Schema } from "effect"
 import { HttpIncomingMessage, HttpRouter } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { SqlClient } from "effect/sql"
+import { RateLimit, remoteAddress } from "./access.ts"
+import { layerConsole } from "./console.ts"
+import { checkFresh, enrollmentStatus, requestEnrollment } from "./enrollment.ts"
 import { boundsOf, finalize, Intake } from "./intake.ts"
-import { CoordinatorKey, now } from "./node.ts"
+import { iso, now, Site } from "./node.ts"
 import { rowsOf } from "./sql.ts"
-import { heartbeat, lockLiveTicket, modelSpecOf, release, sweep, ticketFor } from "./tickets.ts"
+import {
+  heartbeat,
+  lockLiveTicket,
+  modelSpecOf,
+  modelsFor,
+  release,
+  sweep,
+  ticketFor,
+} from "./tickets.ts"
+import { Changes } from "./views.ts"
 
 /** The worker whose enrolled, unrevoked key signed this request, for this node, now. */
 const authenticate = Effect.fnUntraced(function* (request: {
@@ -30,7 +42,6 @@ const authenticate = Effect.fnUntraced(function* (request: {
   readonly signature: string
 }) {
   const sql = yield* SqlClient.SqlClient
-  const { keyId } = yield* CoordinatorKey
   const refuse = (reason: RequestRefused["reason"]) => new RequestRefused({ reason })
   const [worker] = yield* rowsOf(WorkerRow)(
     sql`SELECT * FROM workers WHERE machine_key_id = ${request.machineKeyId}`,
@@ -39,18 +50,19 @@ const authenticate = Effect.fnUntraced(function* (request: {
   if (!verifyObject(worker.enrollment.machinePublicKey, request))
     return yield* refuse("bad-signature")
   if (worker.revokedAt !== null) return yield* refuse("revoked-key")
-  if (request.node !== keyId) return yield* refuse("wrong-node")
-  if (Math.abs(Date.parse(request.signedAt) - (yield* now)) > MAX_CLOCK_SKEW_MS)
-    return yield* refuse("clock-skew")
+  yield* checkFresh(request)
+  // Passes over a worker whose row is locked: its transaction may last, and the next request is near.
+  yield* sql`UPDATE workers SET last_seen_at = ${iso(yield* now)}
+    WHERE id = (SELECT id FROM workers WHERE id = ${worker.id} FOR UPDATE SKIP LOCKED)`
   return worker
 })
 
-/** Only these two reach a worker. Anything else is our fault: a bare 500, with the cause logged. */
+/** Only these reach a worker. Anything else is our fault: a bare 500, with the cause logged. */
 const answer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.catch((e) =>
-      e instanceof RequestRefused || e instanceof TicketNotLive
-        ? Effect.fail(e as Extract<E, RequestRefused | TicketNotLive>)
+      e instanceof RequestRefused || e instanceof TicketNotLive || e instanceof RateLimited
+        ? Effect.fail(e as Extract<E, RequestRefused | TicketNotLive | RateLimited>)
         : Effect.die(e),
     ),
   )
@@ -61,9 +73,19 @@ const secondsLeft = (ticket: Ticket) =>
 
 const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
   handlers
-    // The pairing endpoints exist only in the contract yet.
-    .handle("enroll", () => Effect.die("not implemented"))
-    .handle("enrollment", () => Effect.die("not implemented"))
+    .handle("enroll", ({ payload }) =>
+      Effect.gen(function* () {
+        yield* (yield* RateLimit)("enroll")
+        return yield* requestEnrollment(payload, yield* remoteAddress)
+      }).pipe(answer),
+    )
+    .handle("enrollment", ({ payload }) => answer(enrollmentStatus(payload)))
+    .handle("models", ({ payload }) =>
+      Effect.gen(function* () {
+        yield* authenticate(payload)
+        return { models: yield* modelsFor(payload.runtimeBuilds) }
+      }).pipe(answer),
+    )
     .handle("poll", ({ payload }) =>
       Effect.gen(function* () {
         const worker = yield* authenticate(payload)
@@ -123,14 +145,15 @@ const Sweeper = Layer.effectDiscard(
   ),
 )
 
-/** The API on `HOST`:`PORT`, and the sweep. Provides the `HttpServer`, for its address. */
+/** Both APIs and the console on `HOST`:`PORT`, and the sweep. Provides the `HttpServer`, for its address. */
 export const layerServer = Layer.merge(
-  HttpRouter.serve(HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)), {
-    disableListenLog: true,
-  }),
+  HttpRouter.serve(
+    Layer.merge(HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)), layerConsole),
+    { disableListenLog: true },
+  ),
   Sweeper,
 ).pipe(
-  Layer.provide(Intake.layer),
+  Layer.provide([Intake.layer, RateLimit.layer, Changes.layer, Site.layer]),
   Layer.provideMerge(
     NodeHttpServer.layerConfig(() => createServer(), {
       host: Config.NonEmptyString("HOST").pipe(Config.withDefault("127.0.0.1")),

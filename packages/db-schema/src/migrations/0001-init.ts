@@ -89,8 +89,11 @@ CREATE TABLE enrollment_tokens (
   operator_id uuid NOT NULL REFERENCES operators,
   created_at timestamptz NOT NULL,
   expires_at timestamptz NOT NULL,
+  used_at timestamptz,
   UNIQUE (token_sha, operator_id)
 );
+COMMENT ON COLUMN enrollment_tokens.used_at IS
+  'The first request that carried it, even one that was refused (SPEC §4.3).';
 
 CREATE TABLE enrollments (
   id uuid PRIMARY KEY,
@@ -98,6 +101,7 @@ CREATE TABLE enrollments (
   operator_id uuid NOT NULL,
   machine_key_id digest GENERATED ALWAYS AS (machine->>'machineKeyId') STORED NOT NULL,
   machine jsonb NOT NULL,
+  address text NOT NULL,
   state text NOT NULL DEFAULT 'pending'
     CHECK (state IN ('pending', 'confirmed', 'discarded', 'voided')),
   requested_at timestamptz NOT NULL,
@@ -186,6 +190,7 @@ CREATE TABLE tickets (
 );
 CREATE UNIQUE INDEX tickets_one_live_per_job ON tickets (job_id) WHERE state = 'live';
 CREATE UNIQUE INDEX tickets_one_live_per_worker ON tickets (worker_id) WHERE state = 'live';
+CREATE INDEX tickets_worker ON tickets (worker_id, issued_at);
 CREATE INDEX tickets_lease ON tickets (lease_expires_at) WHERE state = 'live';
 COMMENT ON COLUMN tickets.accepted_at IS 'The first heartbeat, which accepts the ticket (SPEC §4.6).';
 COMMENT ON COLUMN tickets.lease_expires_at IS
@@ -253,6 +258,32 @@ CREATE UNIQUE INDEX usage_records_one_original ON usage_records (ticket_id)
 CREATE INDEX usage_records_job ON usage_records (job_id);
 COMMENT ON TABLE usage_records IS
   'Private to the node (SPEC §6.7). A correction names the record it replaces, for the same ticket.';
+
+CREATE FUNCTION announce() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  CASE TG_TABLE_NAME
+    WHEN 'enrollments' THEN PERFORM pg_notify('console', 'enrollments:' || NEW.operator_id);
+    WHEN 'workers' THEN PERFORM pg_notify('console', 'workers:' || NEW.operator_id);
+    WHEN 'tickets' THEN
+      PERFORM pg_notify('console', view || ':' || w.operator_id)
+        FROM workers w, unnest(ARRAY['tickets', 'workers']) view WHERE w.id = NEW.worker_id;
+    WHEN 'jobs' THEN PERFORM pg_notify('console', 'jobs:');
+    WHEN 'usage_records' THEN PERFORM pg_notify('console', 'usage:');
+  END CASE;
+  RETURN NULL;
+END $$;
+COMMENT ON FUNCTION announce IS
+  'Says which console view changed, and for which operator (SPEC §9.2). A trigger, so that the command line announces too.';
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON enrollments
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON workers
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON tickets
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON jobs
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT ON usage_records
+  FOR EACH ROW EXECUTE FUNCTION announce();
 
 CREATE TRIGGER append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON log_entries
   FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
