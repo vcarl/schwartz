@@ -67,11 +67,11 @@ export const verifyAssignment = (
 const decodeInput = decodeCanonical(InputBlob, LIMITS.blobBytes)
 
 /** Every input, in the ticket's order, hashed and decoded. */
-export const fetchInputs = (coordinator: Coordinator, { inputs }: Assignment) =>
+export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assignment) =>
   Effect.forEach(
     inputs,
     ({ digest, url }) =>
-      retried(coordinator.getBytes(url)).pipe(
+      retried(coordinator.getBytes(url), Date.parse(ticket.expiresAt)).pipe(
         Effect.mapError(() => new Refuse({ reason: "could not fetch an input" })),
         Effect.filterOrFail(
           (bytes) => digestBytes(bytes) === digest,

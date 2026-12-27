@@ -30,6 +30,11 @@ export interface Options {
   readonly tamper?: (ticket: Record<string, unknown>) => Record<string, unknown>
   readonly signWith?: KeyPair
   readonly tamperInput?: boolean
+  /** The finalize answer takes this long. */
+  readonly finalizeDelayMs?: number
+  /** Once the upload URL is issued, this many finalize calls fail, or this many never answer. */
+  readonly finalizeOutage?: number
+  readonly finalizeHangs?: number
 }
 
 export const makeStub = (options: Options = {}) => {
@@ -84,7 +89,15 @@ export const makeStub = (options: Options = {}) => {
   const requests: Array<{ readonly kind: string; readonly body: Record<string, unknown> }> = []
   const uploads = new Map<string, Uint8Array>()
   let heartbeats = 0
-  let apiFailures = 0
+  /** Per kind of API call: how many next calls fail like a dropped connection, or never answer. */
+  const failures = new Map<string, number>()
+  const hangs = new Map<string, number>()
+  let putFailures = 0
+  const take = (m: Map<string, number>, kind: string) => {
+    const n = m.get(kind) ?? 0
+    if (n > 0) m.set(kind, n - 1)
+    return n > 0
+  }
   const leaseMs = options.leaseMs ?? 60_000
 
   const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
@@ -106,24 +119,28 @@ export const makeStub = (options: Options = {}) => {
       })
       .handle("upload", ({ payload }) => {
         requests.push({ kind: "upload", body: payload })
+        if (options.finalizeOutage) failures.set("finalize", options.finalizeOutage)
+        if (options.finalizeHangs) hangs.set("finalize", options.finalizeHangs)
         return Effect.succeed({ url: "http://stub.test/s3/incoming/x" })
       })
       .handle("finalize", ({ payload }) => {
         requests.push({ kind: "finalize", body: payload })
-        return Effect.succeed(
-          signObject(coordinator, {
-            kind: "receipt" as const,
-            resultDigest: payload.envelope.resultDigest,
-            ticketDigest: payload.envelope.ticketDigest,
-            verdict: "accepted" as const,
-            checks: [...INTAKE_CHECKS],
-            failedCheck: null,
-            reason: null,
-            requester: "owner" as const,
-            receivedAt: iso(0),
-            logIndex: 1,
-            coordinatorKeyId: coordinator.keyId,
-          }),
+        return Effect.sleep(options.finalizeDelayMs ?? 0).pipe(
+          Effect.as(
+            signObject(coordinator, {
+              kind: "receipt" as const,
+              resultDigest: payload.envelope.resultDigest,
+              ticketDigest: payload.envelope.ticketDigest,
+              verdict: "accepted" as const,
+              checks: [...INTAKE_CHECKS],
+              failedCheck: null,
+              reason: null,
+              requester: "owner" as const,
+              receivedAt: iso(0),
+              logIndex: 1,
+              coordinatorKeyId: coordinator.keyId,
+            }),
+          ),
         )
       }),
   )
@@ -143,6 +160,10 @@ export const makeStub = (options: Options = {}) => {
     const { pathname } = new URL(request.url)
     if (pathname.startsWith("/s3/")) {
       if (request.method === "PUT") {
+        if (putFailures > 0) {
+          putFailures -= 1
+          return new Response(null, { status: 403 })
+        }
         uploads.set(pathname, new Uint8Array(await request.arrayBuffer()))
         return new Response(null, { status: 200 })
       }
@@ -151,10 +172,9 @@ export const makeStub = (options: Options = {}) => {
         ? new Response(null, { status: 404 })
         : new Response(new Uint8Array(found))
     }
-    if (apiFailures > 0) {
-      apiFailures -= 1
-      throw new TypeError("fetch failed")
-    }
+    const kind = pathname.split("/").at(-1) ?? ""
+    if (take(hangs, kind)) return new Promise<Response>(() => {})
+    if (take(failures, kind)) throw new TypeError("fetch failed")
     return handler(request)
   }
 
@@ -164,9 +184,17 @@ export const makeStub = (options: Options = {}) => {
     requests,
     uploads,
     kinds: () => requests.map((r) => r.kind),
-    /** The next `n` API calls fail like a dropped connection. */
-    failNext: (n: number) => {
-      apiFailures = n
+    /** The next `n` calls of this kind fail like a dropped connection. */
+    fail: (kind: string, n: number) => {
+      failures.set(kind, n)
+    },
+    /** The next `n` calls of this kind never get an answer. */
+    hang: (kind: string, n: number) => {
+      hangs.set(kind, n)
+    },
+    /** The next `n` result uploads are refused, as an expired URL would be. */
+    expireUploadUrls: (n: number) => {
+      putFailures = n
     },
     client: FetchHttpClient.layer.pipe(
       Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch)),
