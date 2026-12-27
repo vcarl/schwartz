@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect, Exit } from "effect"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, it, vi } from "vitest"
 import { DEFAULT_TIMEOUT_MS, MAX_TRIES, scoreCodeExec } from "../src/code-exec.ts"
 import { removeLeftovers, SANDBOX_IMAGE, score } from "../src/index.ts"
 
@@ -109,34 +109,86 @@ describe("a Docker failure is not a verdict on the answer (SPEC §5.2 boundary 3
   const attempt = (code: string) =>
     Effect.runPromise(Effect.result(scoreCodeExec(code, "pass\n", 2_000)))
 
-  it("retries a start that fails, and gives scorer_error only after 5 tries", async () => {
-    const real = execFileSync("which", ["docker"], { encoding: "utf8" }).trim()
-    const dir = mkdtempSync(join(tmpdir(), "docker-shim-"))
-    writeFileSync(
-      join(dir, "docker"),
-      `#!/bin/sh\nif [ "$1" = start ]; then echo "shim: start refused" >&2; exit 1; fi\nexec ${real} "$@"\n`,
-    )
-    chmodSync(join(dir, "docker"), 0o755)
-    const tried = await withEnv({ PATH: `${dir}:${process.env["PATH"]}` }, async () => {
-      const out = []
-      for (let i = 0; i < MAX_TRIES; i++) out.push(await attempt("x = 1"))
-      return out
-    })
-    expect(tried.slice(0, -1).map((r) => r._tag)).toEqual(Array(MAX_TRIES - 1).fill("Failure"))
-    const last = tried.at(-1)
-    expect(last?._tag === "Success" && last.success).toMatchObject({
-      score: 0,
-      failure: "scorer_error",
-    })
-    expect((await attempt("x = 1"))._tag).toBe("Success") // the shim is gone: graded for real
-  })
-
   it("does not count a daemon that is down as a try", async () => {
     await withEnv({ DOCKER_HOST: "unix:///nonexistent/docker.sock" }, async () => {
       for (let i = 0; i < MAX_TRIES + 2; i++) expect((await attempt("y = 2"))._tag).toBe("Failure")
     })
     const after = await attempt("y = 2")
     expect(after._tag === "Success" && after.success).toMatchObject({ score: 1 })
+  })
+
+  /** A `docker` that runs `body` for the given subcommand, and the real one otherwise. */
+  const shim = (subcommand: string, body: string) => {
+    const real = execFileSync("which", ["docker"], { encoding: "utf8" }).trim()
+    const dir = mkdtempSync(join(tmpdir(), "docker-shim-"))
+    writeFileSync(
+      join(dir, "docker"),
+      `#!/bin/sh\nREAL=${real}\nif [ "$1" = ${subcommand} ]; then\n${body}\nfi\nexec $REAL "$@"\n`,
+    )
+    chmodSync(join(dir, "docker"), 0o755)
+    return { PATH: `${dir}:${process.env["PATH"]}` }
+  }
+  const fiveTries = async (code: string) => {
+    const out = []
+    for (let i = 0; i < MAX_TRIES; i++) out.push(await attempt(code))
+    return out
+  }
+  const endsInScorerError = (tried: Awaited<ReturnType<typeof fiveTries>>) => {
+    expect(tried.slice(0, -1).map((r) => r._tag)).toEqual(Array(MAX_TRIES - 1).fill("Failure"))
+    const last = tried.at(-1)
+    expect(last?._tag === "Success" && last.success).toMatchObject({
+      score: 0,
+      failure: "scorer_error",
+    })
+  }
+
+  it("an answer that kills itself ends in a scorer_error grade, not a retry forever", async () => {
+    for (const sig of ["SIGKILL", "SIGTERM"])
+      endsInScorerError(
+        await fiveTries(`import os, signal\nos.kill(os.getpid(), signal.${sig})\n# ${sig}\n`),
+      )
+  })
+
+  it("a lost connection (client exit differs from the container's) is not a grade", async () => {
+    const env = shim("start", '$REAL "$@"; exit 3')
+    endsInScorerError(await withEnv(env, () => fiveTries("z = 3")))
+  })
+
+  it("a container stopped from outside is not a grade", async () => {
+    const run = Effect.runPromise(
+      Effect.result(scoreCodeExec("import time\ntime.sleep(30)\n", "pass\n", 25_000)),
+    )
+    for (let i = 0; i < 100 && leftovers().length === 0; i++)
+      await new Promise((r) => setTimeout(r, 100))
+    await new Promise((r) => setTimeout(r, 1_500))
+    for (const name of leftovers()) docker("stop", "-t", "1", name)
+    expect((await run)._tag).toBe("Failure")
+  })
+
+  it("a create that fails with the daemon up is an outage, never a scorer_error", async () => {
+    const env = shim("create", 'echo "shim: image unavailable" >&2; exit 1')
+    const tried = await withEnv(env, async () => {
+      const out = []
+      for (let i = 0; i < MAX_TRIES + 3; i++) out.push(await attempt("w = 4"))
+      return out
+    })
+    expect(tried.map((r) => r._tag)).toEqual(Array(MAX_TRIES + 3).fill("Failure"))
+    expect((await attempt("w = 4"))._tag).toBe("Success") // the shim is gone: graded for real
+  })
+
+  it("treats only ESRCH as a dead verifier", async () => {
+    const name = `schwartz-scorer-99999998-${randomUUID()}`
+    docker("create", "--name", name, SANDBOX_IMAGE, "true")
+    const spy = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("not permitted"), { code: "EPERM" })
+    })
+    try {
+      await Effect.runPromise(removeLeftovers)
+      expect(leftovers()).toContain(name)
+    } finally {
+      spy.mockRestore()
+      docker("rm", "-f", name)
+    }
   })
 
   it("removes containers of a crashed verifier, never a live one's", async () => {

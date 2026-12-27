@@ -31,6 +31,8 @@ const STARTED = "__SANDBOX_STARTED__"
 const HOST_GRACE_MS = 5_000
 /** From creating the container until the payload prints its marker: pulls and cold starts. */
 const START_MS = 60_000
+/** The in-container timer starts just before our marker read; allow for that. */
+const LIMIT_SLACK_MS = 300
 const NAME_PREFIX = "schwartz-scorer-"
 /** Per-stream capture cap; the rest is drained and dropped. */
 const OUTPUT_CAP_BYTES = 1 << 20
@@ -101,9 +103,19 @@ const docker = (args: string[], timeoutMs: number) =>
     ),
   )
 
+interface Attached {
+  readonly stdout: string
+  readonly stderr: string
+  /** The `docker start -a` client's exit status; null when it was killed. */
+  readonly clientCode: number | null
+  /** The payload printed its start marker: its code began to run. */
+  readonly started: boolean
+  readonly ranMs: number
+}
+
 /** `docker start -a -i`: feeds stdin, caps output, and kills the client past the run's limit. */
 const attach = (name: string, stdin: string, runMs: number) =>
-  new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+  new Promise<Attached>((resolve, reject) => {
     const child = spawn("docker", ["start", "-a", "-i", name], { stdio: ["pipe", "pipe", "pipe"] })
     const out: Record<"stdout" | "stderr", Buffer[]> = { stdout: [], stderr: [] }
     const size = { stdout: 0, stderr: 0 }
@@ -118,9 +130,11 @@ const attach = (name: string, stdin: string, runMs: number) =>
     // The generous limit covers container start; the run's own clock starts at the marker.
     let timer = setTimeout(() => child.kill("SIGKILL"), START_MS)
     let started = false
+    let startedAt = 0
     child.stderr.on("data", () => {
       if (started || !text("stderr").includes(`${STARTED}\n`)) return
       started = true
+      startedAt = Date.now()
       clearTimeout(timer)
       timer = setTimeout(() => child.kill("SIGKILL"), runMs)
     })
@@ -128,9 +142,16 @@ const attach = (name: string, stdin: string, runMs: number) =>
       clearTimeout(timer)
       reject(e)
     })
-    child.on("close", () => {
+    child.on("close", (code) => {
       clearTimeout(timer)
-      resolve({ stdout: text("stdout"), stderr: text("stderr") })
+      const stderr = text("stderr")
+      resolve({
+        stdout: text("stdout"),
+        stderr,
+        clientCode: code,
+        started: stderr.includes(`${STARTED}\n`),
+        ranMs: started ? Date.now() - startedAt : 0,
+      })
     })
     child.stdin.on("error", () => {}) // the payload may exit without reading it all
     child.stdin.end(stdin)
@@ -166,10 +187,14 @@ export const runSandboxed = (opts: {
   readonly timeoutMs: number
 }): Effect.Effect<SandboxResult, SandboxUnavailable | SandboxFailed> => {
   const name = `${NAME_PREFIX}${process.pid}-${randomUUID()}`
-  const failed = (reason: string) =>
+  // Before the payload's code starts, a failure is an outage and never counts against the answer;
+  // after, it is a try (SPEC §5.2 boundary 3). A daemon that has gone away is an outage either way.
+  const failed = (reason: string, started: boolean) =>
     Effect.promise(daemonUp).pipe(
       Effect.flatMap((up) =>
-        Effect.fail(up ? new SandboxFailed({ reason }) : new SandboxUnavailable({ reason })),
+        Effect.fail(
+          up && started ? new SandboxFailed({ reason }) : new SandboxUnavailable({ reason }),
+        ),
       ),
     )
   return Effect.gen(function* () {
@@ -177,7 +202,7 @@ export const runSandboxed = (opts: {
       try: () => docker(createArgs(name, opts.timeoutMs / 1000, opts.command), START_MS),
       catch: (e) => new SandboxUnavailable({ reason: String(e) }), // no docker binary
     })
-    if (created.code !== 0) return yield* failed(`create: ${created.stderr.slice(0, 300)}`)
+    if (created.code !== 0) return yield* failed(`create: ${created.stderr.slice(0, 300)}`, false)
     const ran = yield* Effect.tryPromise({
       try: () => attach(name, opts.stdin, opts.timeoutMs + HOST_GRACE_MS),
       catch: (e) => new SandboxUnavailable({ reason: String(e) }),
@@ -193,15 +218,26 @@ export const runSandboxed = (opts: {
         return undefined
       }
     })()
+    if (!ran.started)
+      return yield* failed(`the code never started: ${ran.stderr.slice(0, 200)}`, false)
     if (inspected.code !== 0 || state === undefined || state.Status !== "exited" || state.Running)
       return yield* failed(
         `not confirmed finished: ${inspected.stderr.slice(0, 200)} ${state?.Status ?? ""}`,
+        true,
       )
+    // The output is whole only if the client saw the container's own exit.
+    if (ran.clientCode !== state.ExitCode)
+      return yield* failed(`client exit ${ran.clientCode}, container exit ${state.ExitCode}`, true)
+    // A signal death that is neither the memory limit nor the time limit came from outside
+    // (docker stop, a daemon restart) or from the answer killing itself: not a verdict.
+    const signalled = state.ExitCode === 137 || state.ExitCode === 143
+    if (signalled && !state.OOMKilled && ran.ranMs < opts.timeoutMs - LIMIT_SLACK_MS)
+      return yield* failed(`killed by a signal after ${ran.ranMs} ms`, true)
     // A docker warning may precede the marker; everything before it is not the payload's.
     const at = ran.stderr.indexOf(`${STARTED}\n`)
     return {
       stdout: ran.stdout,
-      stderr: at < 0 ? ran.stderr : ran.stderr.slice(at + STARTED.length + 1),
+      stderr: ran.stderr.slice(at + STARTED.length + 1),
       exitCode: state.OOMKilled ? 137 : state.ExitCode,
     }
   }).pipe(Effect.ensuring(removeContainer(name)))
@@ -222,8 +258,9 @@ export const removeLeftovers = Effect.promise(async () => {
     if (!Number.isInteger(pid)) continue
     try {
       process.kill(pid, 0)
-    } catch {
-      await docker(["rm", "-f", name], 30_000)
+    } catch (e) {
+      // EPERM: alive, under another user.
+      if ((e as NodeJS.ErrnoException).code === "ESRCH") await docker(["rm", "-f", name], 30_000)
     }
   }
 })
