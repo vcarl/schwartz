@@ -9,7 +9,7 @@ import {
   readResult,
 } from "@schwartz/contracts"
 import { JobItemRow } from "@schwartz/db-schema"
-import { score, scorerDigest } from "@schwartz/scorers"
+import { SandboxUnavailable, score, scorerDigest, type TryStore } from "@schwartz/scorers"
 import { Data, Effect, Schema } from "effect"
 import { SqlClient } from "effect/sql"
 
@@ -30,6 +30,11 @@ export class Outage extends Data.TaggedError("Outage")<{
 
 /** Containers started at once for one result. */
 const CONCURRENCY = 4
+
+/** Slice of grading one result may take before it yields to the others (SPEC §7.2). */
+export const SLICE_MS = 60_000
+
+class Slice extends Data.TaggedError("Slice")<object> {}
 
 const decodeItem = Schema.decodeUnknownEffect(JobItemRow)
 
@@ -53,10 +58,34 @@ const causedByData = (e: { readonly reason?: { readonly _tag: string } }) =>
  * (SPEC §5.1). Whatever one result's data can break is `Ungradable`, so it never blocks others.
  * ponytail: "ungraded" means no grade at all; re-grading under a new scorer digest is M1 errata.
  */
-export const gradeNext = (skip: ReadonlySet<string>) =>
+export const gradeNext = (
+  skip: ReadonlySet<string>,
+  worked: Map<string, number> = new Map(),
+  sliceMs: number = SLICE_MS,
+) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient
     const store = yield* ArtifactStore
+    const unavailable = (e: { readonly message: string }) =>
+      new SandboxUnavailable({ reason: `tries: ${e.message}` })
+    const tries: TryStore = {
+      get: (key) =>
+        sql<{ tries: number }>`SELECT tries FROM scorer_tries WHERE key = ${key}`.pipe(
+          Effect.map((rows) => rows[0]?.tries ?? 0),
+          Effect.mapError(unavailable),
+        ),
+      set: (key, n) =>
+        sql`INSERT INTO scorer_tries ${sql.insert({ key, tries: n })}
+          ON CONFLICT (key) DO UPDATE SET tries = EXCLUDED.tries`.pipe(
+          Effect.asVoid,
+          Effect.mapError(unavailable),
+        ),
+      clear: (key) =>
+        sql`DELETE FROM scorer_tries WHERE key = ${key}`.pipe(
+          Effect.asVoid,
+          Effect.mapError(unavailable),
+        ),
+    }
     const claimed = yield* sql<{ ticketId: string; resultDigest: string; jobId: string }>`
       SELECT r.ticket_id, r.result_digest, t.job_id
       FROM receipts r JOIN tickets t ON t.id = r.ticket_id
@@ -64,9 +93,11 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
         AND EXISTS (SELECT 1 FROM executions e WHERE e.ticket_id = r.ticket_id
                     AND NOT EXISTS (SELECT 1 FROM grades g WHERE g.execution_digest = e.digest))
         AND r.result_digest <> ALL (string_to_array(${[...skip].join(",")}, ','))
-      ORDER BY r.log_index LIMIT 1`
+      ORDER BY array_position(string_to_array(${[...worked.keys()].join(",")}, ','), r.result_digest) NULLS FIRST,
+        r.log_index
+      LIMIT 1`
     const [first] = claimed
-    if (first === undefined) return false
+    if (first === undefined) return undefined
     const { ticketId, resultDigest, jobId } = first
     const bad = (reason: string) => new Ungradable({ resultDigest, reason })
 
@@ -106,7 +137,7 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
       const result =
         execution.error !== null
           ? { score: 0, details: `execution error: ${execution.error}` }
-          : yield* score(execution.output, item.scorer).pipe(
+          : yield* score(execution.output, item.scorer, tries).pipe(
               Effect.catchTag("SandboxUnavailable", (e) =>
                 Effect.fail(new Outage({ resultDigest, reason: e.reason })),
               ),
@@ -132,17 +163,26 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
       batch = []
       return Effect.forEach(run, grade, { concurrency: CONCURRENCY, discard: true })
     })
-    yield* readResult(bytes, ANY_TICKET, (read) =>
+    // After `sliceMs` this result yields: what is graded is kept, and the rest waits its turn,
+    // behind every result that has waited longer (the oldest `worked` entry goes first).
+    const deadline = Date.now() + sliceMs
+    const finished = yield* readResult(bytes, ANY_TICKET, (read) =>
       Effect.suspend(() => {
         if (graded.has(read.digest)) return Effect.void
         batch.push(read)
         return batch.length >= CONCURRENCY ? flush : Effect.void
-      }),
+      }).pipe(
+        Effect.flatMap(() => (Date.now() > deadline ? Effect.fail(new Slice()) : Effect.void)),
+      ),
     ).pipe(
       Effect.flatMap(() => flush),
+      Effect.as(true),
+      Effect.catchTag("Slice", () => Effect.succeed(false)),
       Effect.catchTag("DecodeError", (e) => Effect.fail(bad(`undecodable: ${e.message}`))),
     )
-    return true
+    worked.delete(resultDigest)
+    if (!finished) worked.set(resultDigest, Date.now()) // to the back of the line
+    return { resultDigest, finished }
   })
 
 /**
@@ -150,7 +190,12 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
  * stderr and left alone for `retryAfterMs` (in-memory: a restart tries everything again); infra
  * errors propagate. Returns how many results were graded and how many newly failed.
  */
-export const drain = (failures: Map<string, number>, retryAfterMs: number) =>
+export const drain = (
+  failures: Map<string, number>,
+  retryAfterMs: number,
+  sliceMs: number = SLICE_MS,
+  worked: Map<string, number> = new Map(),
+) =>
   Effect.gen(function* () {
     let graded = 0
     let failed = 0
@@ -159,10 +204,11 @@ export const drain = (failures: Map<string, number>, retryAfterMs: number) =>
       const skip = new Set(
         [...failures].filter(([, at]) => now - at < retryAfterMs).map(([d]) => d),
       )
-      const outcome = yield* Effect.result(gradeNext(skip))
+      const outcome = yield* Effect.result(gradeNext(skip, worked, sliceMs))
       if (outcome._tag === "Success") {
-        if (!outcome.success) return { graded, failed }
-        graded++
+        const next = outcome.success
+        if (next === undefined) return { graded, failed }
+        if (next.finished) graded++
         continue
       }
       const e = outcome.failure
@@ -172,6 +218,7 @@ export const drain = (failures: Map<string, number>, retryAfterMs: number) =>
       )
       // An outage also counts as failed: the result is not fully graded, and `--once` says so.
       failures.set(e.resultDigest, Date.now())
+      worked.delete(e.resultDigest)
       failed++
     }
   })

@@ -21,10 +21,24 @@ export const MAX_TRIES = 5
 /** Longest answer the sandbox is given; more is an ordinary 0 (the program goes over stdin). */
 export const MAX_CODE_CHARS = 128 * 1024
 /**
- * Failed tries per (answer, tests). In memory: a restart starts counting again.
- * ponytail: unbounded in an endless outage of one answer; clear on success or give-up.
+ * Failed tries per (answer, tests). The verifier keeps them in its database so that a restart or
+ * a fresh `run --once` cannot reset them (SPEC §5.2 boundary 3); the default lives in memory.
  */
-const tries = new Map<string, number>()
+export interface TryStore {
+  readonly get: (key: string) => Effect.Effect<number, SandboxUnavailable>
+  readonly set: (key: string, tries: number) => Effect.Effect<void, SandboxUnavailable>
+  readonly clear: (key: string) => Effect.Effect<void, SandboxUnavailable>
+}
+
+export const memoryTries = (): TryStore => {
+  const m = new Map<string, number>()
+  return {
+    get: (k) => Effect.sync(() => m.get(k) ?? 0),
+    set: (k, n) => Effect.sync(() => void m.set(k, n)),
+    clear: (k) => Effect.sync(() => void m.delete(k)),
+  }
+}
+const defaultTries = memoryTries()
 
 const classifyFailure = (stdout: string, stderr: string, exitCode: number): string => {
   if (exitCode === KILLED_EXIT) return "killed: memory limit or ignored timeout"
@@ -53,30 +67,42 @@ export const scoreCodeExec = (
   output: string,
   testCode: string,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  tries: TryStore = defaultTries,
 ): Effect.Effect<PromptScore, SandboxUnavailable> => {
   if (output.length > MAX_CODE_CHARS) return Effect.succeed(zero("answer too long to run"))
   const marker = `ALL_TESTS_PASSED_${randomUUID()}`
   const key = createHash("sha256").update(`${testCode}\0${timeoutMs}\0${output}`).digest("hex")
-  return runSandboxed({
-    command: ["python3", "-"],
-    stdin: `${extractCode(output)}\n\n${testCode}\nprint('${marker}')\n`,
-    timeoutMs,
-  }).pipe(
-    Effect.map(({ stdout, stderr, exitCode }): PromptScore => {
-      tries.delete(key)
-      if (exitCode === TIMEOUT_EXIT) return zero(`timed out after ${timeoutMs / 1000}s`)
-      return exitCode === 0 && stdout.includes(marker)
-        ? { kind: "prompt", score: 1, details: "all tests passed" }
-        : zero(classifyFailure(stdout, stderr, exitCode))
+  const run = Effect.suspend(() =>
+    runSandboxed({
+      command: ["python3", "-"],
+      stdin: `${extractCode(output)}\n\n${testCode}\nprint('${marker}')\n`,
+      timeoutMs,
     }),
-    Effect.catchTag("SandboxFailed", (e) => {
-      const n = (tries.get(key) ?? 0) + 1
-      if (n < MAX_TRIES) {
-        tries.set(key, n)
-        return Effect.fail(new SandboxUnavailable({ reason: `try ${n}/${MAX_TRIES}: ${e.reason}` }))
-      }
-      tries.delete(key)
-      return Effect.succeed(zero(`sandbox failed ${MAX_TRIES} times: ${e.reason}`, "scorer_error"))
-    }),
+  )
+  return run.pipe(
+    // SPEC §7.2: a paused host looks like slow code, so a timeout is run once more.
+    Effect.flatMap((first) => (first.exitCode === TIMEOUT_EXIT ? run : Effect.succeed(first))),
+    Effect.flatMap(({ stdout, stderr, exitCode }) =>
+      Effect.as(
+        tries.clear(key),
+        ((): PromptScore => {
+          if (exitCode === TIMEOUT_EXIT) return zero(`timed out after ${timeoutMs / 1000}s`)
+          return exitCode === 0 && stdout.includes(marker)
+            ? { kind: "prompt", score: 1, details: "all tests passed" }
+            : zero(classifyFailure(stdout, stderr, exitCode))
+        })(),
+      ),
+    ),
+    Effect.catchTag("SandboxFailed", (e) =>
+      Effect.gen(function* () {
+        const n = (yield* tries.get(key)) + 1
+        if (n < MAX_TRIES) {
+          yield* tries.set(key, n)
+          return yield* new SandboxUnavailable({ reason: `try ${n}/${MAX_TRIES}: ${e.reason}` })
+        }
+        yield* tries.clear(key)
+        return zero(`sandbox failed ${MAX_TRIES} times: ${e.reason}`, "scorer_error")
+      }),
+    ),
   )
 }

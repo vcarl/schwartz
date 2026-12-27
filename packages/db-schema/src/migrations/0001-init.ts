@@ -184,8 +184,16 @@ CREATE TRIGGER append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON usage_records
   FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
 `
 
+/** The verifier's failed sandbox tries per answer, kept across restarts (SPEC §5.2 boundary 3). */
+const VERIFIER_DDL = `
+CREATE TABLE scorer_tries (
+  key digest PRIMARY KEY,
+  tries integer NOT NULL CHECK (tries > 0)
+);
+`
+
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   // The driver takes one statement per query; a DO block is one statement.
-  yield* sql.unsafe(`DO $migration$ BEGIN ${DDL} END $migration$`)
+  yield* sql.unsafe(`DO $migration$ BEGIN ${DDL} ${VERIFIER_DDL} END $migration$`)
 })

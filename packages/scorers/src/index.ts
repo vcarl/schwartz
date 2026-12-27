@@ -1,11 +1,12 @@
 import { digestOf } from "@schwartz/contracts"
 import type { ScorerConfig } from "@schwartz/contracts/job-file"
 import { Effect } from "effect"
-import { scoreCodeExec } from "./code-exec.ts"
+import { scoreCodeExec, type TryStore } from "./code-exec.ts"
 import { scoreExactMatch } from "./exact-match.ts"
 import { SANDBOX_IMAGE, type SandboxUnavailable } from "./sandbox.ts"
 import type { PromptScore } from "./score-result.ts"
 
+export type { TryStore } from "./code-exec.ts"
 export { scoreExactMatch } from "./exact-match.ts"
 export { removeLeftovers, SANDBOX_IMAGE, SandboxUnavailable } from "./sandbox.ts"
 export type { PromptScore } from "./score-result.ts"
@@ -14,7 +15,7 @@ export type { PromptScore } from "./score-result.ts"
  * SPEC §7.1: bump this whenever any scorer's behavior changes. `rules.test.ts` pins the digest
  * of a fixed config, so a change without a bump fails the build.
  */
-export const SCORING_RULES_VERSION = 3
+export const SCORING_RULES_VERSION = 4
 
 /** SPEC §7.1: digest of {scorer config, scoring rules version, sandbox image digest}. */
 export const scorerDigest = (config: ScorerConfig): string =>
@@ -32,8 +33,10 @@ export const scorerDigest = (config: ScorerConfig): string =>
 export const score = (
   output: string,
   config: ScorerConfig,
+  tries?: TryStore,
 ): Effect.Effect<PromptScore, SandboxUnavailable> => {
-  if (config.kind === "code-exec") return scoreCodeExec(output, config.testCode, config.timeoutMs)
+  if (config.kind === "code-exec")
+    return scoreCodeExec(output, config.testCode, config.timeoutMs, tries)
   if (config.extract !== undefined)
     return scoreExactMatch(output, {
       expected: config.expected,
