@@ -146,7 +146,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 4.2 Operator identity proofing
 
-- Signup requires an invite code from the owner and a passkey.
+- Signup requires an invite code from the owner and a passkey. An invite is 128 random bits, works once, lasts 7 days and carries a role: `operator`, or `owner` for an invite made on the coordinator's command line.
 - Before a first enrollment the operator completes one identity check with the proofing provider (Stripe Identity). The coordinator stores the provider's verification id, the outcome, the time, and `identityHash = HMAC(networkSecret, normalized legal name ‖ date of birth ‖ document country)`. It stores no document image, number or address.
 - An account whose `identityHash` matches another live or revoked operator is refused and logged.
 - The operator chooses a public handle (no `@`, unique). Only the handle is published; the verified legal identity stays private and is what revocation acts on. Operators are pseudonymous to the public.
@@ -157,10 +157,11 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 - **Machine keys** are P-256 and never leave the hardware:
   - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4).
   - **Linux:** a TPM 2.0 resident key where a TPM exists, else a key file readable only by the daemon's user. The network cannot tell these apart in v1, so every Linux worker is **unattested**: admitted at that tier with the 10% recheck floor (§4.9).
+  - **Windows:** a Windows machine runs the Linux worker under WSL2 and enrolls as a Linux worker. There is no native Windows worker.
 - **Attestation tier** is a recorded, published property of each worker: `apple` or `none`. It is a trust label: it sets the recheck floor (4.10) and can be required by a model spec or job.
 - **Enrollment (headless-safe pairing).** Pairing always starts in the operator's signed-in session; the machine never presents a code for someone else to approve.
-  1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line.
-  2. On the machine (over SSH for a headless box, or in the Mac app), the operator runs the worker with that token. The worker creates its machine key, probes hardware, and posts an enrollment request signed by the machine key: token, public key, hardware profile, platform, worker build digest, and on macOS an App Attest attestation over the request's digest.
+  1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line, which also carries the coordinator's URL and public key; the worker saves both, so nothing else needs configuring.
+  2. On the machine (over SSH for a headless box, or in the Mac app), the operator runs the worker with that token. The worker creates its machine key, probes hardware, and posts an enrollment request signed by the machine key, then waits for the outcome: token, public key, hardware profile, platform, worker build digest, and on macOS an App Attest attestation over the request's digest.
   3. The coordinator consumes the token (one try; a second request with it voids the enrollment), verifies the signature and attestation, and pushes the pending worker to the console over its live stream.
   4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the IP's coarse location.
   5. The operator confirms the words match with a passkey assertion. Only then is the worker enrolled and logged. A mismatch or a 10-minute lapse discards it.
@@ -337,7 +338,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 2. **Expansion.** The coordinator expands `release × active model specs × challenges` into jobs, each with the release's sample count and coordinator-chosen seeds, and adds canaries.
 3. **Matching.** A worker polls. The coordinator picks a queued job whose model spec the worker advertises as held, whose runtime build the worker has, whose memory fits, and whose attestation requirement the worker meets, preferring operators and regions under-represented for that cell.
 4. **Ticket.** The coordinator records the lease and returns a signed ticket. A Mac worker asserts over it.
-5. **Inputs.** The worker fetches input blobs by digest from the artifact store and verifies each hash. If the weights are not on disk, it downloads them from the source named in the model spec and verifies their digest before loading.
+5. **Inputs.** The worker fetches input blobs by digest from the artifact store and verifies each hash. If the weights are not on disk, it downloads them from a source named in the model spec (an HTTPS URL and size per weights file) and verifies their digest before loading. A download resumes after an interruption, checks free disk space first, and only covers specs the operator chose.
 6. **Execution.** The worker boots the runtime build, verifies the chat template digest, runs every input × sample, heartbeating, appending executions to an open result it can resume after a crash under the same ticket.
 7. **Seal and submit.** It seals the result (content-addressed), builds and signs the envelope, asks for a presigned URL, uploads, and calls finalize.
 8. **Intake.** The coordinator runs §5.3 and returns a signed receipt; the receipt is logged.
@@ -525,7 +526,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 
 - **Cell** = (model spec, challenge, release). **One eval job is one cell**: every item of the challenge × the release's sample count, plus canaries.
 - A **complete result** holds every item and sample of its cell. An incomplete result never counts; failures inside a complete result (errors, malformed output, timeouts) are score 0, never filtered out.
-- The **eval verifier** grades every execution under the release's scorer digest at its current eval version. Format flaws earn 0.75. No LLM judge. Code-executing scorers run in the grading sandbox.
+- The **eval verifier** grades every execution under the release's scorer digest at its current eval version. Format flaws earn 0.75. No LLM judge. Code-executing scorers run in the grading sandbox. A run that exceeds its time limit is run once more before it is graded, because a paused host looks the same as slow code. Grading one result yields to others after 60 seconds and continues later, so no result can hold up the rest.
 - **Errata**: a scorer erratum makes the verifier re-grade all stored results under the new scorer digest and rebuild snapshots; no job is re-dispatched. An input erratum invalidates the affected cells' results for the new eval version and re-queues those jobs.
 - **Grading never trusts the worker.** Workers have no scorer code and no expected answers, and the result schema has no score field.
 
@@ -546,7 +547,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 4. They press *Add machine*, run the shown command on the machine (the Mac app accepts the token by link), and wait.
 5. The console shows the pending machine: six fingerprint words, hardware summary, platform, attestation tier. The machine's terminal or app window shows six words. They compare and confirm with their passkey.
 6. The worker runs its calibration job. On success it becomes `probation` and listed; the console shows its advertisement and which model specs it can serve and lacks weights for, with the download size of each. The worker downloads weights for specs the operator ticks, verifying digests.
-7. The worker starts polling. The operator can set availability windows or drain it from the console or the app.
+7. The worker starts polling. The operator can set availability windows or drain it from the console or the app. A drained worker finishes its current ticket and gets no new one until it is resumed.
 
 ### 8.2 Dispatch
 
