@@ -12,14 +12,27 @@
  * layer wraps execution separately.
  */
 
-const FENCE_RE = /```(?:python|py)?\s*\n([\s\S]*?)```/
+const FENCE_OPEN = /(?:python|py)?\s*\n/y
+
+/**
+ * The prototype's regex, /```(?:python|py)?\s*\n([\s\S]*?)```/, but linear: that one rescans the
+ * whole rest of the output from every opening fence (1 MiB of "```\n" took 54 s). The first
+ * fence that can open also finds the nearest closer; with none, no later fence can have one.
+ */
+const fencedBlock = (output: string): string | undefined => {
+  for (let at = output.indexOf("```"); at >= 0; at = output.indexOf("```", at + 1)) {
+    FENCE_OPEN.lastIndex = at + 3
+    if (!FENCE_OPEN.test(output)) continue
+    const close = output.indexOf("```", FENCE_OPEN.lastIndex)
+    return close < 0 ? undefined : output.slice(FENCE_OPEN.lastIndex, close)
+  }
+  return undefined
+}
 const PROSE_STOP_RE = /^[A-Z][a-z].*[.:]$/
 
 export const extractCode = (output: string): string => {
-  const fenceMatch = FENCE_RE.exec(output)
-  if (fenceMatch && fenceMatch[1] !== undefined) {
-    return fenceMatch[1].trim()
-  }
+  const fenced = fencedBlock(output)
+  if (fenced !== undefined) return fenced.trim()
 
   const trimmed = output.trim()
   const lines = trimmed.split(/\r?\n/)
