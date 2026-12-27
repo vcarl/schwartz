@@ -8,9 +8,12 @@ packages:
 # One version of each shared dependency for the whole repo.
 # Every effect / @effect/* dependency must come from here (checked by tools/boundaries).
 catalog:
-  effect: ^4.2.1
-  "@effect/vitest": ^4.2.1
+  effect: ^4.2.2
+  "@effect/platform-node": ^4.2.1
+  "@effect/sql-pg": ^4.2.1
+  "@effect/vitest": ^4.2.2
   "@types/node": ^26.6.12
+  aws4fetch: ^1.0.20
   typescript: ^7.1.2
   vitest: ^5.1.2
   yaml: ^2.9.1

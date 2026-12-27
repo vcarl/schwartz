@@ -1,0 +1,101 @@
+/** Bounded building blocks for every wire schema. All of them decode to themselves. */
+import { Schema } from "effect"
+
+/** Upper bounds on what one hostile message can make a reader hold (SPEC §5.2). */
+export const LIMITS = {
+  /** Any JSON request or response body. */
+  bodyBytes: 4 * 1024 * 1024,
+  /** One input blob or model spec. */
+  blobBytes: 1024 * 1024,
+  resultBytes: 128 * 1024 * 1024,
+  /** One line of a result body. */
+  resultLineBytes: 32 * 1024 * 1024,
+  inputs: 2_000,
+  samples: 100,
+  executions: 10_000,
+  tokens: 131_072,
+  /** UTF-16 units in each of a model's output fields. */
+  output: 1024 * 1024,
+} as const
+
+const matching = (re: RegExp, description: string) =>
+  Schema.String.check(Schema.isPattern(re, { description }))
+
+/** SHA-256, lowercase hex (SPEC §6). */
+export const Digest = matching(/^[0-9a-f]{64}$/, "SHA-256 hex")
+export type Digest = typeof Digest.Type
+
+/** Digest of a public key's SPKI bytes (SPEC §6.4). A node's id is its first coordinator key's id. */
+export const KeyId = Digest
+export type KeyId = Digest
+
+export const Uuid = matching(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  "lowercase UUID",
+)
+
+/** First 12 hex characters of the machine key id. */
+export const WorkerId = matching(/^[0-9a-f]{12}$/, "worker id")
+
+// The last character of unpadded base64url carries leftover bits. Requiring them to be zero
+// leaves exactly one spelling per value.
+/** P-256 SPKI, base64url (91 bytes). */
+export const PublicKey = matching(/^[A-Za-z0-9_-]{121}[AQgw]$/, "P-256 SPKI, base64url")
+/** Raw r||s, base64url (64 bytes). */
+export const Signature = matching(/^[A-Za-z0-9_-]{85}[AQgw]$/, "P-256 signature, base64url")
+/** 256 random bits, base64url (SPEC §6.1). */
+export const Nonce = matching(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/, "256 bits, base64url")
+
+export const Handle = matching(/^[a-z0-9][a-z0-9-]{1,31}$/, "operator handle")
+export const ReleaseId = matching(/^\d{4}\.\d{1,3}(\.\d{1,3})?(-rc\d{1,3})?$/, "release id")
+
+/** Exactly what `Date#toISOString` writes, so each instant has one spelling. */
+export const Timestamp = matching(
+  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/,
+  "ISO-8601 UTC with milliseconds",
+).check(
+  Schema.makeFilter((s) => {
+    const ms = Date.parse(s)
+    return !Number.isNaN(ms) && new Date(ms).toISOString() === s
+  }),
+)
+
+/** One line of printable text. */
+export const Label = (max: number) =>
+  Schema.String.check(
+    Schema.isBetweenLength(1, max),
+    Schema.isPattern(/^\P{Cc}*$/u),
+    Schema.makeFilter((s) => s.isWellFormed()),
+  )
+
+/** Free text that Postgres can hold: no NUL, no lone surrogates. */
+export const Text = (max: number) =>
+  Schema.String.check(
+    Schema.isMaxLength(max),
+    Schema.makeFilter((s) => s.isWellFormed() && !s.includes("\0")),
+  )
+
+export const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+export const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
+export const NonNegative = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
+
+/** Below 2^31: some runtimes read 2^32 - 1 as "pick a seed yourself". */
+export const Seed = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2 ** 31 - 1 }))
+
+export const ListOf = <S extends Schema.Constraint>(item: S, max: number) =>
+  Schema.Array(item).check(Schema.isMaxLength(max))
+
+/** A bounded list of digests with no repeats. */
+export const DigestList = (max: number) =>
+  Schema.Array(Digest).check(
+    Schema.isBetweenLength(1, max),
+    Schema.makeFilter((xs) => new Set(xs).size === xs.length || "Expected no repeated digest"),
+  )
+
+/** The only requester v1 permits (SPEC §6.1). */
+export const Requester = Schema.Literal("owner")
+
+export const AttestationTier = Schema.Literals(["apple", "none"])
+/** Rechecks are out of scope until they have a verifier; `eval` is the only workload yet. */
+export const Workload = Schema.Literal("eval")
+export const Platform = Schema.Literals(["macos", "linux"])

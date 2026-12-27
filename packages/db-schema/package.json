@@ -5,13 +5,18 @@
   "description": "Tables, migrations, row codecs (SPEC \u00a79.1).",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "@effect/sql-pg": "catalog:",
+    "@schwartz/contracts": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

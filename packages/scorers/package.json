@@ -12,6 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@schwartz/contracts": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

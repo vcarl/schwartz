@@ -12,6 +12,10 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "@schwartz/artifact-store": "workspace:*",
+    "@schwartz/contracts": "workspace:*",
+    "@schwartz/db-schema": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

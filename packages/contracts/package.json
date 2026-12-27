@@ -5,7 +5,9 @@
   "description": "Schemas for every wire object and the HttpApi definition (SPEC \u00a76).",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./job-file": "./src/job-file.ts",
+    "./fixtures": "./src/fixtures.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
