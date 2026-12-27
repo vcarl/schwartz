@@ -114,7 +114,7 @@ export const handleAssignment = (
     const run = Effect.gen(function* () {
       const inputs = yield* fetchInputs(coordinator, assignment)
       const body = yield* execute(assignment, inputs, machine, ticketDigest, progress)
-      const sealed = yield* seal(body, machine)
+      const sealed = yield* seal(body, machine, assignment)
       const deadline = Date.parse(ticket.expiresAt)
       // An upload URL that fails (it may have expired) is replaced by asking for a new one.
       yield* retried(

@@ -172,11 +172,17 @@ const failed = (message: string, started: number) => ({
 export const seal = (
   body: ResultBody,
   machine: Machine,
+  { ticket, modelSpec }: Assignment,
 ): Effect.Effect<{ readonly bytes: Uint8Array; readonly digest: string }, Refuse> =>
   Effect.gen(function* () {
     const sealed = encodeResult(body)
-    const decoded = yield* decodeResult(sealed.bytes).pipe(
-      Effect.mapError(() => new Refuse({ reason: "result does not decode" })),
+    const decoded = yield* decodeResult(sealed.bytes, {
+      executions: ticket.inputs.length * ticket.samples,
+      maxTokens: modelSpec.maxTokens,
+    }).pipe(
+      Effect.mapError(
+        () => new Refuse({ reason: "result does not decode or is over the ticket's size" }),
+      ),
     )
     const problems = privacyProblems(decoded, machine.privateNames)
     if (problems.length > 0)
