@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { PgClient } from "@effect/sql-pg"
 import { expect, layer } from "@effect/vitest"
@@ -21,7 +22,7 @@ import {
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
 import { scorerDigest } from "@schwartz/scorers"
 import { ConfigProvider, Effect, Layer } from "effect"
-import { drain, gradeNext } from "../src/grade.ts"
+import { drain } from "../src/grade.ts"
 
 const endpoint = `http://127.0.0.1:${process.env["SCHWARTZ_S3_PORT"] ?? "58081"}`
 const env = {
@@ -130,6 +131,8 @@ const seed = (mutate: (e: Execution, i: number) => Execution = (e) => e) =>
 
 let nextLogIndex = 0
 
+const sweep = drain(new Map(), Number.POSITIVE_INFINITY)
+
 const grades = (ticketId: string) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
@@ -148,14 +151,14 @@ layer(
   it.effect("grades every execution once, and a second run adds nothing", () =>
     Effect.gen(function* () {
       const { ticketId } = yield* seed()
-      expect(yield* drain).toBe(1)
+      expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
       const first = yield* grades(ticketId)
       expect(first.map((g) => g.score).sort()).toEqual([0, 0, 1, 1])
       expect(new Set(first.map((g) => g.scorerDigest)).size).toBe(2)
       expect(first.map((g) => g.scorerDigest)).toContain(
         scorerDigest(fakeJobFile.items[0]?.scorer as never),
       )
-      expect(yield* drain).toBe(0)
+      expect(yield* sweep).toEqual({ graded: 0, failed: 0 })
       expect(yield* grades(ticketId)).toEqual(first)
     }),
   )
@@ -165,23 +168,49 @@ layer(
       const { ticketId } = yield* seed((e, i) =>
         i === 0 ? { ...e, finishReason: "error", error: "boom" } : e,
       )
-      yield* drain
+      yield* sweep
       const all = yield* grades(ticketId)
       expect(all.filter((g) => g.score === 1)).toHaveLength(1)
       expect(all.some((g) => g.detail?.startsWith("execution error"))).toBe(true)
     }),
   )
 
-  it.effect("refuses stored bytes that do not hash to the receipt, and grades nothing", () =>
+  it.effect("a damaged result is skipped, the next one is graded, and the process says so", () =>
     Effect.gen(function* () {
       const store = yield* ArtifactStore
-      const { ticketId, digest } = yield* seed()
-      const original = yield* store.get(keys.result(digest), 1_000_000)
-      yield* store.put(keys.result(digest), new TextEncoder().encode("tampered\n"))
-      expect((yield* Effect.exit(gradeNext))._tag).toBe("Failure")
-      expect(yield* grades(ticketId)).toEqual([])
-      yield* store.put(keys.result(digest), original)
-      expect(yield* drain).toBe(1)
+      const sql = yield* PgClient.PgClient
+      // Queued first, so it is the one the verifier meets first.
+      const bad = yield* seed()
+      const good = yield* seed()
+      const original = yield* store.get(keys.result(bad.digest), 1_000_000)
+      yield* store.put(keys.result(bad.digest), new TextEncoder().encode("tampered\n"))
+      expect(yield* sweep).toEqual({ graded: 1, failed: 1 })
+      expect(yield* grades(bad.ticketId)).toEqual([])
+      expect(yield* grades(good.ticketId)).toHaveLength(4)
+
+      const name = (yield* sql<{ name: string }>`SELECT current_database() AS name`)[0]?.name
+      const env2 = {
+        ...process.env,
+        ...env,
+        S3_ENDPOINT: endpoint,
+        DATABASE_URL: `postgres://schwartz:schwartz@127.0.0.1:${process.env["SCHWARTZ_PG_PORT"] ?? "55432"}/${name}`,
+      }
+      const run = () =>
+        Effect.promise(
+          () =>
+            new Promise<{ code: number; out: string }>((resolve) =>
+              execFile(
+                "node",
+                [new URL("../src/main.ts", import.meta.url).pathname, "run", "--once"],
+                { env: env2 },
+                (e, out) => resolve({ code: typeof e?.code === "number" ? e.code : 0, out }),
+              ),
+            ),
+        )
+      expect(yield* run()).toEqual({ code: 1, out: '{"graded":0,"failed":1}\n' })
+      yield* store.put(keys.result(bad.digest), original)
+      expect(yield* run()).toEqual({ code: 0, out: '{"graded":1,"failed":0}\n' })
+      expect(yield* grades(bad.ticketId)).toHaveLength(4)
     }),
   )
 })

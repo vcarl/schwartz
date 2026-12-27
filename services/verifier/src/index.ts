@@ -1,1 +1,1 @@
-export { drain, gradeNext } from "./grade.ts"
+export { drain, gradeNext, Ungradable } from "./grade.ts"
