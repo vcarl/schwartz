@@ -516,6 +516,28 @@ importers:
         specifier: 'catalog:'
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(yaml@2.9.1))
 
+  tools/e2e:
+    dependencies:
+      '@schwartz/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@schwartz/db-schema':
+        specifier: workspace:*
+        version: link:../../packages/db-schema
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.2
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.12
+      typescript:
+        specifier: 'catalog:'
+        version: 7.1.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(yaml@2.9.1))
+
 packages:
 
   '@biomejs/biome@2.6.11':

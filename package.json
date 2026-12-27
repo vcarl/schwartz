@@ -14,7 +14,8 @@
     "boundaries": "node tools/boundaries/src/main.ts",
     "typecheck": "nx run-many -t typecheck",
     "test": "nx run-many -t test",
-    "e2e": "nx run-many -t e2e"
+    "e2e": "nx run-many -t e2e",
+    "demo": "node tools/e2e/src/demo.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
