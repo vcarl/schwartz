@@ -55,6 +55,11 @@ export const FORBIDDEN_REACH: ReadonlyArray<{
     forbidden: ["@schwartz/db-schema"],
     reason: "Postgres is owned by the coordinator and never exposed (SPEC §5.1, §5.2)",
   },
+  {
+    from: ["@schwartz/worker", "@schwartz/worker-core", "@schwartz/site", "@schwartz/console"],
+    forbidden: ["@schwartz/artifact-store"],
+    reason: "only services hold store credentials; workers use presigned URLs (SPEC §5.2, §9.3)",
+  },
 ]
 
 const isEffect = (dep: string): boolean => dep === "effect" || dep.startsWith("@effect/")

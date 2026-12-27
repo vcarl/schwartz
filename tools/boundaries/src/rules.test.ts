@@ -17,6 +17,7 @@ const base: ReadonlyArray<Project> = [
   project("packages/contracts", "@schwartz/contracts"),
   project("packages/scorers", "@schwartz/scorers", { "@schwartz/contracts": "workspace:*" }),
   project("packages/db-schema", "@schwartz/db-schema"),
+  project("packages/artifact-store", "@schwartz/artifact-store"),
   project("packages/worker-core", "@schwartz/worker-core", {
     "@schwartz/contracts": "workspace:*",
   }),
@@ -78,6 +79,23 @@ describe("boundaries", () => {
     expect(
       rules(workspace(replace("@schwartz/worker-core", { "@schwartz/db-schema": "workspace:*" }))),
     ).toEqual(["@schwartz/worker:forbidden-reach", "@schwartz/worker-core:forbidden-reach"])
+  })
+
+  it("refuses code that ships elsewhere reaching the artifact store", () => {
+    const dep = { "@schwartz/artifact-store": "workspace:*" }
+    const elsewhere = [
+      project("apps/site", "@schwartz/site", dep),
+      project("apps/console", "@schwartz/console", dep),
+    ]
+    expect(
+      rules(workspace([...replace("@schwartz/worker-core", dep), ...elsewhere])).sort(),
+    ).toEqual([
+      "@schwartz/console:forbidden-reach",
+      "@schwartz/site:forbidden-reach",
+      "@schwartz/worker-core:forbidden-reach",
+      "@schwartz/worker:forbidden-reach",
+    ])
+    expect(rules(workspace(replace("@schwartz/coordinator", dep)))).toEqual([])
   })
 
   it("requires effect dependencies to come from an Effect 4 catalog entry", () => {
