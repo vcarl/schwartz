@@ -1,5 +1,5 @@
 /** Pure helpers behind the pages, kept apart so vitest can run them without a browser. */
-import type { UsageSummary, WorkerSummary } from "@schwartz/contracts/console"
+import type { Session, UsageSummary, WorkerSummary } from "@schwartz/contracts/console"
 
 const reason = (e: { readonly reason?: unknown }) => String(e.reason)
 
@@ -30,7 +30,7 @@ export const describeError = (e: unknown): string => {
         return "Your session ended. Sign in again."
       case "Forbidden":
         return reason(tagged) === "owner-only"
-          ? "Only the owner may do that."
+          ? "Only the owner may do that; the owner paused this machine."
           : "The request came from the wrong origin."
       case "NotFound":
         return "That does not exist any more, or it is not yours."
@@ -94,3 +94,7 @@ export const ticketsByOutcome = (rows: ReadonlyArray<UsageSummary>): Array<[stri
   for (const r of rows) sums.set(r.outcome, (sums.get(r.outcome) ?? 0) + r.tickets)
   return [...sums]
 }
+
+/** An operator may not resume a worker that someone else, the owner, drained. */
+export const canResume = (w: Pick<WorkerSummary, "drainedBy">, session: Session): boolean =>
+  session.role === "owner" || w.drainedBy === session.handle

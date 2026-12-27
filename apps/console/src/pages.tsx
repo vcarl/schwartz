@@ -7,7 +7,7 @@ import type {
 } from "@schwartz/contracts/console"
 import { useState } from "react"
 import { call } from "./api.ts"
-import { ago, inviteLink, remaining, ticketsByOutcome, workerState } from "./logic.ts"
+import { ago, canResume, inviteLink, remaining, ticketsByOutcome, workerState } from "./logic.ts"
 import { getAssertion } from "./passkey.ts"
 import { announce, Destructive, Page, Problem, useAction, useNow, useView } from "./ui.tsx"
 
@@ -132,8 +132,9 @@ const AddMachine = () => {
   )
 }
 
-const WorkerRow = ({ w, owner, now }: { w: WorkerSummary; owner: boolean; now: number }) => {
+const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; now: number }) => {
   const { error, busy, run } = useAction()
+  const owner = session.role === "owner"
   const state = workerState(w)
   const t = w.currentTicket
   const id = w.workerId
@@ -252,7 +253,7 @@ export const Machines = ({ session }: { session: Session }) => {
             </thead>
             <tbody>
               {workers.data.map((w) => (
-                <WorkerRow key={w.workerId} w={w} owner={owner} now={now} />
+                <WorkerRow key={w.workerId} w={w} session={session} now={now} />
               ))}
             </tbody>
           </table>
@@ -287,7 +288,7 @@ const TicketTable = ({
         <tr key={t.ticketId}>
           <th scope="row">{t.ticketId.slice(0, 8)}</th>
           <td>
-            {t.workerId} ({t.operatorHandle})
+            {t.workerId} <small>{t.hardwareClass}</small> ({t.operatorHandle})
           </td>
           <td>{t.model.name ?? "unknown model"}</td>
           <td>{t.state}</td>
