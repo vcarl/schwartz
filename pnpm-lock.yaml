@@ -468,6 +468,9 @@ importers:
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.2.2(effect@4.2.2)(redis@6.4.0)
+      '@effect/sql-pg':
+        specifier: 'catalog:'
+        version: 4.2.2(effect@4.2.2)
       '@schwartz/artifact-store':
         specifier: workspace:*
         version: link:../../packages/artifact-store
