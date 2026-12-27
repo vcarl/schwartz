@@ -23,6 +23,8 @@ export class Runtime extends Context.Service<
   {
     readonly ref: RuntimeRef
     readonly workerBuild: string
+    /** Digests of the model specs this worker holds; the advertisement lists them (SPEC §5.4). */
+    readonly modelSpecs: ReadonlyArray<string>
     /** Health gate, template check and weights hash for `spec`; what it found goes in the header. */
     readonly load: (spec: ModelSpec) => Effect.Effect<
       {

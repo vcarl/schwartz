@@ -85,14 +85,17 @@ export const enrollmentRequest = (m: Machine, workerBuild: string): EnrollmentRe
     signedAt: now(),
   })
 
-export const advertisement = (m: Machine, runtimeBuild: string): Advertisement =>
+export const advertisement = (
+  m: Machine,
+  runtimeBuild: string,
+  modelSpecs: ReadonlyArray<string>,
+): Advertisement =>
   signObject(m.pair, {
     kind: "advertisement" as const,
     workerId: m.workerId,
     hardwareClass: m.hardwareClass,
     runtimeBuilds: [runtimeBuild],
-    // The fake runtime can run any model spec, so it names none.
-    modelSpecs: [],
+    modelSpecs,
     region: "ZZ",
     availability: { status: "online" as const },
     maxMemoryForJobs: m.hardwareProfile.memoryBytes,

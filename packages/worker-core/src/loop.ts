@@ -73,6 +73,7 @@ export const handleAssignment = (
       config.coordinatorPublicKey,
       runtime.ref.artifactDigest,
       runtime.ref.family,
+      runtime.modelSpecs,
     ).pipe(Effect.result)
     if (verified._tag === "Failure" && verified.failure instanceof Untrusted)
       return dropped(verified.failure.reason)
@@ -140,6 +141,7 @@ export const runOnce = (config: WorkerConfig) =>
       config.machine,
       config.coordinatorUrl,
       runtime.ref.artifactDigest,
+      runtime.modelSpecs,
     )
     const assignment = yield* pollOnce(coordinator)
     return assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
@@ -153,6 +155,7 @@ export const runForever = (config: WorkerConfig) =>
       config.machine,
       config.coordinatorUrl,
       runtime.ref.artifactDigest,
+      runtime.modelSpecs,
     )
     while (true) {
       const assignment = yield* pollOnce(coordinator)

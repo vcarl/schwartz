@@ -25,6 +25,7 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
   machine: Machine,
   baseUrl: string,
   runtimeBuild: string,
+  modelSpecs: ReadonlyArray<string>,
 ) {
   const { worker } = yield* HttpApiClient.make(SchwartzApi, { baseUrl })
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk)
@@ -34,7 +35,7 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
   return {
     poll: Effect.suspend(() =>
       worker.poll({
-        payload: sign("poll", { advertisement: advertisement(machine, runtimeBuild) }),
+        payload: sign("poll", { advertisement: advertisement(machine, runtimeBuild, modelSpecs) }),
       }),
     ).pipe(
       maxBodySize,

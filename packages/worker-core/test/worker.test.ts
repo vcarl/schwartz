@@ -69,6 +69,19 @@ it.each([
   expect(stub.kinds()).toEqual(["poll"])
 })
 
+it("advertises the model specs it holds and releases a ticket for another", async () => {
+  const held = digestOf(fakeModelSpec)
+  const ok = run()
+  await Effect.runPromise(ok.program)
+  expect(ok.stub.requests[0]?.body).toMatchObject({ advertisement: { modelSpecs: [held] } })
+
+  const other = run({ tamper: (t) => ({ ...t, modelSpecDigest: "cd".repeat(32) }) })
+  expect(await Effect.runPromise(other.program)).toMatchObject({
+    outcome: "released",
+    reason: "model spec not held",
+  })
+})
+
 it("releases a ticket whose input does not hash to its digest", async () => {
   const { stub, program } = run({ tamperInput: true })
   expect(await Effect.runPromise(program)).toMatchObject({

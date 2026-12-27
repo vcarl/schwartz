@@ -32,6 +32,7 @@ export const verifyAssignment = (
   coordinatorPublicKey: string,
   runtimeBuild: string,
   runtimeFamily: string,
+  heldModelSpecs: ReadonlyArray<string>,
 ): Effect.Effect<void, Untrusted | Refuse> =>
   Effect.gen(function* () {
     const untrusted = (ok: boolean, reason: string) =>
@@ -50,6 +51,7 @@ export const verifyAssignment = (
     )
     yield* untrusted(Date.parse(ticket.expiresAt) > Date.now(), "ticket expired")
     yield* refuse(digestOf(modelSpec) === ticket.modelSpecDigest, "model spec digest mismatch")
+    yield* refuse(heldModelSpecs.includes(ticket.modelSpecDigest), "model spec not held")
     yield* refuse(ticket.runtimeBuild === runtimeBuild, "runtime build not held")
     yield* refuse(
       modelSpec.runtimeFamily === runtimeFamily && modelSpec.runtimeBuilds.includes(runtimeBuild),

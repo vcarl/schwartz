@@ -1,5 +1,11 @@
 /** The M0 runtime: no model runs. The only file allowed to import the fixtures. */
-import { FAKE_RUNTIME, FAKE_WORKER_BUILD, fakeCompletion } from "@schwartz/contracts/fixtures"
+import { digestOf } from "@schwartz/contracts"
+import {
+  FAKE_RUNTIME,
+  FAKE_WORKER_BUILD,
+  fakeCompletion,
+  fakeModelSpec,
+} from "@schwartz/contracts/fixtures"
 import { Effect, Layer } from "effect"
 import { Runtime } from "./runtime.ts"
 
@@ -16,6 +22,7 @@ export const fakeRuntimeLayer = (options: FakeRuntimeOptions): Layer.Layer<Runti
     return {
       ref: FAKE_RUNTIME,
       workerBuild: FAKE_WORKER_BUILD,
+      modelSpecs: [digestOf(fakeModelSpec)],
       load: (spec) =>
         Effect.succeed({
           weightsDigests: spec.weightsDigests,
