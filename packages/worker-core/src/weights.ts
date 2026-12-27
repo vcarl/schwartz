@@ -34,11 +34,15 @@ export const hashFile = async (path: string): Promise<string> => {
 
 /**
  * A runtime build's artifact digest: the digest of `[{path, sha256}, ...]` sorted by path (SPEC §4.5).
- * A symlink counts as a file with its target's content, and its target must be inside the build.
+ * `within` limits it to these directories. A symlink counts as a file with its target's content, and its target must be inside the build.
  */
-export const buildDigest = async (dir: string): Promise<string> => {
+export const buildDigest = async (
+  dir: string,
+  within: ReadonlyArray<string> = ["."],
+): Promise<string> => {
   const root = realpathSync(dir)
-  const paths = readdirSync(root, { recursive: true, withFileTypes: true })
+  const paths = within
+    .flatMap((sub) => readdirSync(join(root, sub), { recursive: true, withFileTypes: true }))
     .filter((entry) => !entry.isDirectory())
     .map((entry) => join(entry.parentPath, entry.name).slice(root.length + 1))
     .map((path) => path.split(sep).join("/"))

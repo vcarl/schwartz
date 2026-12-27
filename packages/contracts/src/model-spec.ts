@@ -43,7 +43,8 @@ export type InputBlob = typeof InputBlob.Type
 /**
  * The exact chat-completion bytes a worker sends to its runtime, and their digest. The worker
  * records the digest; intake check 6 rebuilds it. Every field is explicit so that no runtime
- * default can change what runs.
+ * default can change what runs. Not streamed: a llama.cpp stream leaves out the logprobs of tokens
+ * without text, such as the end of turn and reasoning tags, and a recheck needs them all (SPEC §4.9).
  */
 export const buildRequest = (
   spec: ModelSpec,
@@ -62,8 +63,7 @@ export const buildRequest = (
     seed,
     logprobs: true,
     top_logprobs: 5,
-    stream: true,
-    stream_options: { include_usage: true },
+    stream: false,
   })
   return { bytes, digest: digestBytes(bytes) }
 }

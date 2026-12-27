@@ -31,8 +31,6 @@ const USAGE =
 
 const args = process.argv.slice(2)
 const command = args.join(" ")
-const machine = (create: boolean) =>
-  loadMachine(env("WORKER_HOME"), env("COORDINATOR_PUBLIC_KEY"), create)
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
 
 /** `RUNTIME=fake` (the default) or `llamacpp`. */
@@ -65,12 +63,16 @@ const onFiles = async (): Promise<unknown> => {
 }
 
 const withRuntime = Effect.gen(function* () {
-  if (command === "init") {
-    const rt = yield* Runtime
-    return out(enrollmentRequest(machine(true), rt.workerBuild))
-  }
+  const rt = yield* Runtime
+  const machine = loadMachine(
+    env("WORKER_HOME"),
+    env("COORDINATOR_PUBLIC_KEY"),
+    command === "init",
+    rt.ref.backend,
+  )
+  if (command === "init") return out(enrollmentRequest(machine, rt.workerBuild))
   const config = {
-    machine: machine(false),
+    machine,
     home: env("WORKER_HOME"),
     coordinatorUrl: env("COORDINATOR_URL"),
     coordinatorPublicKey: env("COORDINATOR_PUBLIC_KEY"),

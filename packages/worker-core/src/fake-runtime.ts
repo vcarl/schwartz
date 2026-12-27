@@ -14,9 +14,6 @@ export interface FakeRuntimeOptions {
   readonly delayMs: number
 }
 
-/** No worker image exists to take a digest of yet (SPEC §5.5), so every worker reports this one. */
-export const UNPUBLISHED_WORKER_BUILD = FAKE_WORKER_BUILD
-
 export const fakeRuntimeLayer = (options: FakeRuntimeOptions): Layer.Layer<Runtime> =>
   Layer.sync(Runtime)(() => {
     return {
