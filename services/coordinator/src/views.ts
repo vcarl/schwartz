@@ -16,14 +16,15 @@ import {
   type ConsoleEvent,
   CurrentOperator,
   type JobSummary,
+  type Role,
   type TicketSummary,
   UsageSummary,
   type WorkerSummary,
 } from "@schwartz/contracts/console"
 import { JobState, TicketState } from "@schwartz/db-schema"
-import { Context, Effect, Layer, PubSub, Queue, Schedule, Schema, Stream } from "effect"
+import { type Cause, Context, Effect, Layer, Queue, Schedule, Schema, Stream } from "effect"
 import { SqlClient } from "effect/sql"
-import { sessionIsLive } from "./access.ts"
+import { liveSessions, sessionSha } from "./access.ts"
 import { iso, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -240,30 +241,65 @@ export const usage = Effect.gen(function* () {
 })
 
 type View = ConsoleEvent["view"]
-interface Change {
-  readonly view: View
+const OPERATOR_VIEWS: ReadonlyArray<View> = ["enrollments", "workers", "tickets"]
+const OWNER_VIEWS: ReadonlyArray<View> = [...OPERATOR_VIEWS, "jobs", "usage"]
+const viewsOf = (role: Role) => (role === "owner" ? OWNER_VIEWS : OPERATOR_VIEWS)
+
+/** Beyond this, a session's oldest stream is closed. */
+const STREAMS_PER_SESSION = 3
+/** Events waiting for a reader. One this far behind is closed, and catches up by reconnecting. */
+const BACKLOG = 64
+
+type Events = Queue.Queue<ConsoleEvent, Cause.Done>
+interface Watcher {
   readonly operatorId: string
+  readonly role: Role
+  /** Oldest first. */
+  readonly streams: Set<Events>
 }
 
+/** A change is `view:operator`. Nobody else's pairing concerns the owner either. */
+const concerns = ({ operatorId, role }: Watcher, view: View, change: string) =>
+  change === `${view}:${operatorId}` ||
+  (role === "owner" && view !== "enrollments" && change.startsWith(`${view}:`))
+
 /**
- * What changed, as Postgres announces it (the triggers in migration 1). Null means that anything
- * may have: the line to Postgres was down until now.
+ * The open event streams, by session, and the one fiber that feeds them what Postgres announces
+ * (the triggers in migration 1).
  */
-export class Changes extends Context.Service<Changes, PubSub.PubSub<Change | null>>()(
-  "@schwartz/coordinator/Changes",
+export class Watchers extends Context.Service<Watchers, Map<string, Watcher>>()(
+  "@schwartz/coordinator/Watchers",
 ) {
   static readonly layer = Layer.effect(
-    Changes,
+    Watchers,
     Effect.gen(function* () {
       const pg = yield* PgClient.PgClient
-      // A session that reads too slowly loses the oldest; it holds no more than this.
-      const changes = yield* PubSub.sliding<Change | null>(1_024)
+      const watchers = new Map<string, Watcher>()
+
+      /** Null means that anything may have changed. One query says which sessions still stand. */
+      const tell = Effect.fnUntraced(function* (changes: ReadonlyArray<string> | null) {
+        const news = [...watchers].flatMap(([sha, watcher]) => {
+          const views = viewsOf(watcher.role).filter(
+            (view) => changes === null || changes.some((c) => concerns(watcher, view, c)),
+          )
+          return views.length === 0 ? [] : [{ sha, watcher, views }]
+        })
+        if (news.length === 0) return
+        const live = yield* liveSessions(news.map((n) => n.sha))
+        for (const { sha, watcher, views } of news)
+          for (const events of watcher.streams)
+            if (!live.has(sha) || !views.every((view) => Queue.offerUnsafe(events, { view })))
+              Queue.endUnsafe(events)
+      })
+
       yield* Effect.gen(function* () {
         const announced = yield* pg.listen("console")
-        yield* PubSub.publish(changes, null)
+        yield* tell(null)
         while (true) {
-          const [view, operatorId = ""] = (yield* Queue.take(announced)).payload.split(":")
-          yield* PubSub.publish(changes, { view: view as View, operatorId })
+          const changes = yield* Queue.takeAll(announced)
+          yield* tell(changes.map((c) => c.payload))
+          // What comes meanwhile is told together.
+          yield* Effect.sleep("250 millis")
         }
       }).pipe(
         Effect.scoped,
@@ -271,38 +307,33 @@ export class Changes extends Context.Service<Changes, PubSub.PubSub<Change | nul
         Effect.retry(Schedule.spaced("1 second")),
         Effect.forkScoped,
       )
-      return changes
+      return watchers
     }),
   )
 }
 
-const OPERATOR_VIEWS: ReadonlyArray<View> = ["enrollments", "workers", "tickets"]
-const OWNER_VIEWS: ReadonlyArray<View> = [...OPERATOR_VIEWS, "jobs", "usage"]
-
 /** Every view once, then each one as it changes, until the session ends (SPEC §9.2). */
 export const events = Effect.gen(function* () {
   const { role, operatorId } = yield* CurrentOperator
-  const changes = yield* Changes
-  const context = yield* Effect.context<SqlClient.SqlClient>()
-  const isLive = (yield* sessionIsLive).pipe(
-    Effect.catchCause((cause) => Effect.as(Effect.logWarning("ending a stream", cause), false)),
-  )
-  const views = role === "owner" ? OWNER_VIEWS : OPERATOR_VIEWS
-  /** Nobody else's pairing concerns the owner either. */
-  const concerns = ({ view, operatorId: whose }: Change) =>
-    whose === operatorId || (role === "owner" && view !== "enrollments")
-  return Stream.unwrap(
-    Effect.map(PubSub.subscribe(changes), (subscription) =>
-      Stream.fromSubscription(subscription).pipe(
-        Stream.map((change) => (change === null ? views : concerns(change) ? [change.view] : [])),
-        Stream.flattenIterable,
-        Stream.groupedWithin(1_000, "250 millis"),
-        Stream.takeWhileEffect(() => isLive),
-        Stream.map((changed) => [...new Set(changed)]),
-        (changed) => Stream.concat(Stream.make(views), changed),
-        Stream.flattenIterable,
-        Stream.map((view): ConsoleEvent => ({ view })),
-      ),
-    ),
-  ).pipe(Stream.provideContext(context))
+  const watchers = yield* Watchers
+  const sha = yield* sessionSha
+  const open = Effect.gen(function* () {
+    const events: Events = yield* Queue.dropping<ConsoleEvent, Cause.Done>(BACKLOG)
+    for (const view of viewsOf(role)) Queue.offerUnsafe(events, { view })
+    const watcher = watchers.get(sha) ?? { operatorId, role, streams: new Set() }
+    watchers.set(sha, watcher)
+    watcher.streams.add(events)
+    for (const oldest of [...watcher.streams].slice(0, -STREAMS_PER_SESSION)) {
+      watcher.streams.delete(oldest)
+      Queue.endUnsafe(oldest)
+    }
+    return events
+  })
+  const close = (events: Events) =>
+    Effect.sync(() => {
+      const watcher = watchers.get(sha)
+      watcher?.streams.delete(events)
+      if (watcher?.streams.size === 0) watchers.delete(sha)
+    })
+  return Stream.unwrap(Effect.map(Effect.acquireRelease(open, close), Stream.fromQueue))
 })

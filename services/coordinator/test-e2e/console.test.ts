@@ -20,6 +20,7 @@ import { type Browser, newBrowser, newPasskey } from "./authenticator.ts"
 import {
   client,
   type Env,
+  execCli,
   iso,
   jobFor,
   newModel,
@@ -60,6 +61,9 @@ beforeAll(async () => {
   mkdirSync(consoleDir)
   writeFileSync(join(consoleDir, "index.html"), "<!doctype html><title>console</title>")
   writeFileSync(join(consoleDir, "app.js"), "export {}")
+  writeFileSync(join(consoleDir, ".env"), "hidden=1")
+  mkdirSync(join(consoleDir, ".git"))
+  writeFileSync(join(consoleDir, ".git", "config"), "hidden=1")
   writeFileSync(join(directory, "secret.txt"), "outside the build")
   env = {
     ...process.env,
@@ -67,7 +71,7 @@ beforeAll(async () => {
     DATABASE_URL: await Effect.runPromise(Scope.provide(makeTestDatabase, scope)),
     COORDINATOR_KEY_FILE: join(directory, "coordinator.pem"),
     CONSOLE_DIR: consoleDir,
-    PUBLIC_URL: "http://coordinator.example:8080",
+    PUBLIC_URL: "https://coordinator.example:8080",
     TRUSTED_PROXY: "127.0.0.1",
   }
   const key = await cli<{ keyId: string; publicKey: string }>("keygen")
@@ -301,8 +305,131 @@ describe("what every request must show", () => {
     expect((await fetch(`${base}/app.js`)).headers.get("content-type")).toContain("javascript")
     for (const path of ["/..%2fsecret.txt", "/%2e%2e/secret.txt", "/secret.txt"])
       expect(await (await fetch(base + path)).text(), path).not.toContain("outside")
+    for (const path of ["/.env", "/%2eenv", "/.git/config", "/%2Egit%2fconfig", "/x/../.env"]) {
+      const hidden = await fetch(base + path, { headers: { accept: "text/html" } })
+      expect(hidden.status, path).toBe(404)
+      expect(await hidden.text(), path).toBe("")
+    }
     const api = await fetch(`${base}/v1/console/session`)
     expect(api.headers.get("cache-control")).toBe("no-store")
+  })
+})
+
+describe("settings (SPEC §5.2)", () => {
+  const https = { ORIGIN: "https://node.example", TRUSTED_PROXY: "none" }
+  const refusal = (over: Env) =>
+    execCli({ ...env, ...https, ...over }, "serve").then(
+      () => "it stopped by itself",
+      (e: { stderr: string }) => e.stderr,
+    )
+  const starts = async (over: Env) => {
+    const started = await serve({ ...env, ...https, ...over })
+    started.server.kill("SIGTERM")
+  }
+
+  it("behind https, starts only when told of its proxy, and says why", async () => {
+    for (const TRUSTED_PROXY of [undefined, "proxy.example", "127.0.0.1:80", "yes"]) {
+      const why = await refusal({ TRUSTED_PROXY })
+      expect(why, TRUSTED_PROXY).toContain("shares one rate limit")
+      expect(why, TRUSTED_PROXY).toContain("TRUSTED_PROXY must be")
+    }
+    for (const TRUSTED_PROXY of ["none", "10.0.0.2", "::1"]) await starts({ TRUSTED_PROXY })
+  })
+
+  it("sends workers only to https, localhost, or where ALLOW_HTTP=1 allows", async () => {
+    const http = { PUBLIC_URL: "http://10.0.0.5:8080" }
+    expect(await refusal(http)).toContain("PUBLIC_URL must be https")
+    expect(await refusal({ ...http, ALLOW_HTTP: "yes" })).toContain("PUBLIC_URL must be https")
+    for (const S3_PUBLIC_ENDPOINT of ["http://s3.example", "http://localhost.example", "ftp://s3"])
+      expect(await refusal({ S3_PUBLIC_ENDPOINT })).toContain("S3_PUBLIC_ENDPOINT must be https")
+    // Without it, workers are sent to S3_ENDPOINT.
+    expect(await refusal({ S3_ENDPOINT: "http://minio:9000" })).toContain(
+      "S3_PUBLIC_ENDPOINT must be https",
+    )
+    await starts({ PUBLIC_URL: undefined, S3_PUBLIC_ENDPOINT: "http://localhost:9000" })
+    await starts({ ...http, S3_PUBLIC_ENDPOINT: "http://s3.example", ALLOW_HTTP: "1" })
+  })
+})
+
+describe("account recovery (SPEC §4.3)", () => {
+  const recover = (handle: string) =>
+    runCli<Invite>({ ...env, ORIGIN: origin() }, "invite", "--for", handle)
+
+  it("a reset shuts out the old passkey, and an invite lets a new one in", async () => {
+    const lost = await user("loser", "owner")
+    const bystander = await user("unaffected")
+    const worker = await paired(lost)
+    const [unspent, open] = [await tokenOf(lost), await begin(lost)]
+    const { invite } = (await lost.post("invites")).body
+    const older = await recover("loser")
+
+    const { removed } = await cli<{ removed: object }>("account", "reset", "loser")
+    expect(removed).toEqual({
+      passkeys: 1,
+      sessions: 1,
+      enrollmentTokens: 1,
+      pendingMachines: 1,
+      invites: 2,
+    })
+    expect((await lost.get("session")).status).toBe(401)
+    const { options } = (await lost.post("sign-in/options")).body
+    const response = lost.passkey.get(options)
+    expect((await lost.post("sign-in", { response })).body).toMatchObject({
+      reason: "unknown-passkey",
+    })
+    expect(await enroll(newWorker(node, newModel()), unspent)).toMatchObject({
+      reason: "bad-token",
+    })
+    expect(await statusOf(open.worker)).toMatchObject({ reason: "discarded" })
+    for (const token of [invite, older.token])
+      expect((await signUp(browser(), token, "loser")).reply.status).toBe(403)
+    expect((await poll(worker)).body).toEqual({ assignment: null })
+    expect((await bystander.get("session")).status).toBe(200)
+
+    const { token, role } = await recover("loser")
+    expect(role).toBe("owner")
+    const fresh = browser()
+    expect((await signUp(fresh, token, "someone-else")).reply.body).toMatchObject({
+      reason: "other-handle",
+    })
+    const { reply, passkey } = await signUp(fresh, token, "loser")
+    expect(reply).toMatchObject({ status: 200, body: { handle: "loser", role: "owner" } })
+    expect((await fresh.get("workers")).body).toContainEqual(
+      expect.objectContaining({ workerId: worker.workerId, operatorHandle: "loser" }),
+    )
+    expect((await signUp(browser(), token, "loser")).reply.status).toBe(403)
+    // A second passkey beside the first, which the browser is told about.
+    const more = await fresh.post("sign-up/options", {
+      invite: (await recover("loser")).token,
+      handle: "loser",
+    })
+    expect(more.body.options.excludeCredentials).toMatchObject([
+      { id: passkey.create(more.body.options).id },
+    ])
+    const admitted = await query(
+      `SELECT 1 FROM log_entries WHERE entry->'payload' = '{"handle":"loser"}'`,
+    )
+    expect(admitted).toHaveLength(1)
+  })
+
+  it("lets in an operator who was made by enrolling a machine by hand", async () => {
+    const worker = newWorker(node, newModel())
+    await cli("enroll", file(worker.enrollmentRequest(iso())), "--operator", "by-hand")
+    expect((await signUp(browser(), await invited(), "by-hand")).reply.body).toMatchObject({
+      reason: "handle-taken",
+    })
+    const b = browser()
+    const { reply } = await signUp(b, (await recover("by-hand")).token, "by-hand")
+    expect(reply.body).toEqual({ handle: "by-hand", role: "operator" })
+    expect((await b.get("workers")).body).toMatchObject([{ workerId: worker.workerId }])
+  })
+
+  it("needs an account that exists, and one kind of invite", async () => {
+    await expect(cli("account", "reset", "nobody")).rejects.toThrow()
+    await expect(recover("nobody")).rejects.toThrow()
+    const at = { ...env, ORIGIN: origin() }
+    await expect(runCli(at, "invite")).rejects.toThrow()
+    await expect(runCli(at, "invite", "--role", "owner", "--for", "unaffected")).rejects.toThrow()
   })
 })
 
@@ -312,7 +439,7 @@ describe("pairing (SPEC §4.3)", () => {
     const { command } = (await u.post("enrollment-tokens")).body
     expect(command).toMatch(
       new RegExp(
-        `^schwartz-worker enroll --coordinator=http://coordinator.example:8080 --coordinator-key=${publicKey} --token=[\\w-]{22}$`,
+        `^schwartz-worker enroll --coordinator=https://coordinator.example:8080 --coordinator-key=${publicKey} --token=[\\w-]{22}$`,
       ),
     )
     const worker = newWorker(node, newModel())
@@ -661,5 +788,47 @@ describe("workers and work", () => {
       "bystander",
     )
     await quiet.finished
+  })
+
+  it("keeps three streams per session, closing the oldest", async () => {
+    const [u, other] = [await user("many-tabs"), await user("one-tab")]
+    const [first, second, ...kept] = [
+      await listen(u),
+      await listen(u),
+      await listen(u),
+      await listen(u),
+      await listen(u),
+    ]
+    const others = await listen(other)
+    await first?.finished
+    await second?.finished
+    for (const stream of [...kept, others]) await stream.news()
+    await tokenOf(u).then((token) => enroll(newWorker(node, newModel()), token))
+    for (const stream of kept) expect(await stream.news()).toEqual(["enrollments"])
+    expect(await others.news()).toEqual([])
+  })
+
+  it("asks about sessions once per change, however many streams are open", async () => {
+    const users = await Promise.all(["w-a", "w-b", "w-c", "w-d"].map((h) => user(h, "owner")))
+    for (const u of users) for (let i = 0; i < 3; i++) await listen(u)
+    const worker = await paired(users[0] as User)
+    const transactions = async () => {
+      // The server's connections report their numbers within a second or so of falling idle.
+      await new Promise((r) => setTimeout(r, 2_500))
+      const [row] = await query(
+        "SELECT xact_commit::int AS n FROM pg_stat_database WHERE datname = current_database()",
+      )
+      return Number(row?.["n"])
+    }
+    const start = await transactions()
+    const idle = (await transactions()) - start
+    const before = await transactions()
+    for (let i = 0; i < 10; i++) {
+      await query(`UPDATE workers SET last_seen_at = now() WHERE id = '${worker.workerId}'`)
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    const busy = (await transactions()) - before
+    // 10 changes, 12 streams: one query each time, and this test's own; 120 more would be one each.
+    expect(busy - idle * 3).toBeLessThan(80)
   })
 })

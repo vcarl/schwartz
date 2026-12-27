@@ -4,6 +4,82 @@ A mesh of operator-run machines that run inference workloads, starting with LLM 
 
 To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md).
 
+## Run a node
+
+A node is the coordinator, the verifier, Postgres and an S3-compatible store. The coordinator serves the console and the workers' API over plain HTTP on one local port. An HTTPS proxy goes in front of it.
+
+### Settings
+
+The coordinator (`node services/coordinator/src/main.ts <command>`) and the verifier (`node services/verifier/src/main.ts run`) read these from the environment:
+
+| Setting | Used by | Meaning |
+|---|---|---|
+| `DATABASE_URL` | both | Postgres, `postgres://user:password@host/database` |
+| `S3_ENDPOINT` | both | The store, as these services reach it |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | both | The bucket, which `migrate` creates if it is missing, and its credentials |
+| `S3_PUBLIC_ENDPOINT` | coordinator | The store as workers reach it. Default: `S3_ENDPOINT`. Must be https, except on localhost. |
+| `COORDINATOR_KEY_FILE` | coordinator | The node's signing key, which `keygen` creates. Back it up: it is the node's identity. |
+| `ORIGIN` | coordinator | The console's address, such as `https://node.example.org`. Passkeys are bound to its host name, so changing that locks everyone out. Default: `http://localhost:<PORT>`. Must be https, except on `localhost`. |
+| `PUBLIC_URL` | coordinator | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
+| `TRUSTED_PROXY` | coordinator | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
+| `CONSOLE_DIR` | coordinator | The console's build, `apps/console/dist`. Without it only the API is served. |
+| `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
+| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
+| `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
+
+### First start
+
+```sh
+pnpm --filter @schwartz/console build
+node services/coordinator/src/main.ts keygen
+node services/coordinator/src/main.ts migrate
+node services/coordinator/src/main.ts serve
+node services/coordinator/src/main.ts invite --role owner    # in another terminal; open the link it prints
+```
+
+Operators get their invites from the console. If somebody loses a passkey, or it is stolen:
+
+```sh
+node services/coordinator/src/main.ts account reset <handle>   # removes passkeys and sessions, keeps machines
+node services/coordinator/src/main.ts invite --for <handle>    # a link that adds a new passkey to the account
+```
+
+### Behind a proxy
+
+The proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. [Caddy](https://caddyserver.com) does all three as it comes, and gets the certificates:
+
+```
+node.example.org {
+	reverse_proxy 127.0.0.1:8080
+}
+s3.example.org {
+	reverse_proxy 127.0.0.1:9000
+}
+```
+
+```sh
+ORIGIN=https://node.example.org
+S3_PUBLIC_ENDPOINT=https://s3.example.org
+TRUSTED_PROXY=127.0.0.1
+PORT=8080
+```
+
+### On a private network
+
+With [Tailscale](https://tailscale.com/kb/1242/tailscale-serve), `tailscale serve` is the simple way to get HTTPS without opening anything to the internet. Every worker and every browser must be on the same tailnet, with HTTPS certificates enabled for it.
+
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:8080
+tailscale serve --bg --https=8443 http://127.0.0.1:9000
+```
+
+```sh
+ORIGIN=https://<machine>.<tailnet>.ts.net
+S3_PUBLIC_ENDPOINT=https://<machine>.<tailnet>.ts.net:8443
+TRUSTED_PROXY=127.0.0.1
+PORT=8080
+```
+
 ## Development
 
 Requires the Node version in `.node-version` and pnpm (version pinned in `package.json`).

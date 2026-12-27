@@ -227,6 +227,8 @@ export class Conflict extends Schema.TaggedError<Conflict>()(
   {
     reason: Schema.Literals([
       "handle-taken",
+      /** The invite adds a passkey to an account that has another handle. */
+      "other-handle",
       "passkey-registered",
       /** This machine key already belongs to a worker. */
       "already-enrolled",
@@ -270,7 +272,10 @@ const Open = HttpApiGroup.make("access")
       success: Options,
       error: [InviteRefused, Conflict, RateLimited],
     }),
-    /** Creates the account under the handle its options were asked for, and signs it in. */
+    /**
+     * Creates the account under the handle its options were asked for, and signs it in. An invite
+     * for an existing account adds the passkey to that account instead (SPEC §4.3).
+     */
     HttpApiEndpoint.post("signUp", "/sign-up", {
       payload: Schema.Struct({ invite: Token, response: WebAuthnJson }),
       success: Session,

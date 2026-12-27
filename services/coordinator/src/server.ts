@@ -32,7 +32,7 @@ import {
   sweep,
   ticketFor,
 } from "./tickets.ts"
-import { Changes } from "./views.ts"
+import { Watchers } from "./views.ts"
 
 /** The worker whose enrolled, unrevoked key signed this request, for this node, now. */
 const authenticate = Effect.fnUntraced(function* (request: {
@@ -153,7 +153,7 @@ export const layerServer = Layer.merge(
   ),
   Sweeper,
 ).pipe(
-  Layer.provide([Intake.layer, RateLimit.layer, Changes.layer, Site.layer]),
+  Layer.provide([Intake.layer, RateLimit.layer, Watchers.layer, Site.layer]),
   Layer.provideMerge(
     NodeHttpServer.layerConfig(() => createServer(), {
       host: Config.NonEmptyString("HOST").pipe(Config.withDefault("127.0.0.1")),

@@ -48,6 +48,7 @@ export const InviteRow = Schema.Struct({
   tokenSha: Schema.String,
   role: Role,
   createdBy: Schema.NullOr(Schema.String),
+  forOperator: Schema.NullOr(Schema.String),
   createdAt: Time,
   expiresAt: Time,
   usedBy: Schema.NullOr(Schema.String),

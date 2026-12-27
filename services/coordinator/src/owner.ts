@@ -23,7 +23,7 @@ import {
   UsageRecordRow,
   WorkerRow,
 } from "@schwartz/db-schema"
-import { Effect, FileSystem, Schema } from "effect"
+import { Effect, FileSystem, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
 import { admitWorker, machineOf } from "./enrollment.ts"
 import { appendLog, requireLoggedKey } from "./log.ts"
@@ -75,8 +75,13 @@ export const enroll = Effect.fnUntraced(function* (path: string, handleInput: st
   )
 })
 
+const INVITE_MS = 7 * 24 * 3600 * 1_000
+
 /** An invite is shown once, here; only its digest is kept (SPEC §4.2). */
-export const createInvite = Effect.fnUntraced(function* (role: Role, createdBy: string | null) {
+export const createInvite = Effect.fnUntraced(function* (
+  role: Role,
+  from: { readonly createdBy?: string; readonly forOperator?: string } = {},
+) {
   const sql = yield* SqlClient.SqlClient
   const invite = newToken()
   const at = yield* now
@@ -84,13 +89,13 @@ export const createInvite = Effect.fnUntraced(function* (role: Role, createdBy: 
   yield* sql`INSERT INTO invites ${sql.insert({
     tokenSha: shaOf(invite),
     role,
-    createdBy,
+    createdBy: from.createdBy ?? null,
+    forOperator: from.forOperator ?? null,
     createdAt: iso(at),
     expiresAt,
   })}`
   return { invite, expiresAt }
 })
-const INVITE_MS = 7 * 24 * 3600 * 1_000
 
 /** The key is refused from now on. A ticket it holds runs out by itself. */
 export const revoke = Effect.fnUntraced(function* (workerId: string) {
@@ -110,11 +115,65 @@ export const revoke = Effect.fnUntraced(function* (workerId: string) {
   )
 })
 
-/** For the command line, the only place an owner can be invited. */
-export const inviteWithLink = Effect.fnUntraced(function* (role: Role) {
+const accountOf = Effect.fnUntraced(function* (handle: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [account] = yield* rowsOf(OperatorRow)(
+    sql`SELECT * FROM operators WHERE handle = ${handle} FOR UPDATE`,
+  )
+  return account ?? (yield* new OwnerError({ message: `no account ${handle}` }))
+})
+
+/**
+ * For the command line, the only place an owner can be invited. Give `role` for a new account, or
+ * `handle` to add a passkey to that one (SPEC §4.3).
+ */
+export const inviteWithLink = Effect.fnUntraced(function* (
+  newRole: Option.Option<Role>,
+  handle: Option.Option<string>,
+) {
+  if (Option.isSome(newRole) === Option.isSome(handle))
+    return yield* new OwnerError({ message: "give either --role or --for" })
   const { origin } = yield* configuredOrigin
-  const { invite: token, expiresAt } = yield* createInvite(role, null)
-  return { token, link: `${origin}/#/sign-up/${token}`, expiresAt, role }
+  const account = Option.isSome(handle) ? yield* accountOf(handle.value) : null
+  const role = account?.role ?? Option.getOrThrow(newRole)
+  const { invite: token, expiresAt } = yield* createInvite(
+    role,
+    account === null ? {} : { forOperator: account.id },
+  )
+  const link = `${origin}/#/sign-up/${token}`
+  return { token, link, expiresAt, role, ...(account === null ? {} : { handle: account.handle }) }
+})
+
+/**
+ * Shuts everyone out of an account, for a lost or stolen passkey (SPEC §4.3): its passkeys and
+ * sessions, and whatever they could have left open. Its machines stay enrolled.
+ */
+export const resetAccount = Effect.fnUntraced(function* (handle: string) {
+  const sql = yield* SqlClient.SqlClient
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const { id } = yield* accountOf(handle)
+      // Passkeys first: a sign-in that holds one ends before its session is looked for.
+      const passkeys = yield* sql`DELETE FROM passkeys WHERE operator_id = ${id} RETURNING 1`
+      const sessions = yield* sql`DELETE FROM sessions WHERE operator_id = ${id} RETURNING 1`
+      const tokens = yield* sql`DELETE FROM enrollment_tokens
+        WHERE operator_id = ${id} AND used_at IS NULL RETURNING 1`
+      const pending = yield* sql`UPDATE enrollments SET state = 'discarded'
+        WHERE operator_id = ${id} AND state = 'pending' RETURNING 1`
+      const invites = yield* sql`DELETE FROM invites
+        WHERE (created_by = ${id} OR for_operator = ${id}) AND used_by IS NULL RETURNING 1`
+      return {
+        handle,
+        removed: {
+          passkeys: passkeys.length,
+          sessions: sessions.length,
+          enrollmentTokens: tokens.length,
+          pendingMachines: pending.length,
+          invites: invites.length,
+        },
+      }
+    }),
+  )
 })
 
 /** Adds a runtime build to the manifest. Adding it again changes nothing. */

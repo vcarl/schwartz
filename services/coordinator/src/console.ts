@@ -8,7 +8,13 @@ import {
 } from "@schwartz/contracts/console"
 import { WorkerRow } from "@schwartz/db-schema"
 import { Config, Effect, Layer, Option, Schema } from "effect"
-import { HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
+import {
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerRespondable,
+  HttpServerResponse,
+  HttpStaticServer,
+} from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { SqlClient, SqlError } from "effect/sql"
 import {
@@ -173,7 +179,7 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (handlers) =>
     .handle("usage", () => answer(Effect.andThen(ownerOnly, usage)))
     .handle("createInvite", () =>
       ownerOnly.pipe(
-        Effect.flatMap((me) => createInvite("operator", me.operatorId)),
+        Effect.flatMap((me) => createInvite("operator", { createdBy: me.operatorId })),
         answer,
       ),
     )
@@ -206,14 +212,31 @@ const SecurityHeaders = HttpRouter.middleware(
   { global: true },
 )
 
-/** The build in `CONSOLE_DIR`, if that is set. Its own routes all lead to index.html. */
-const Static = Layer.unwrap(
-  Effect.map(Config.option(Config.NonEmptyString("CONSOLE_DIR")), (directory) =>
-    Option.match(directory, {
-      onNone: () => Layer.empty,
-      onSome: (root) => HttpStaticServer.layer({ root, spa: true, cacheControl: "no-cache" }),
-    }),
-  ),
+/** Whether any part of a path starts with a dot, as `.env` and `.git` do, however it is spelled. */
+const isHidden = (url: string) => {
+  try {
+    return /(?:^|[\\/])\./.test(decodeURIComponent(url.split("?")[0] ?? ""))
+  } catch {
+    return true
+  }
+}
+
+/** The build in `CONSOLE_DIR`, if that is set, without its dotfiles. Its own routes lead to index.html. */
+const Static = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    const directory = yield* Config.option(Config.NonEmptyString("CONSOLE_DIR"))
+    if (Option.isNone(directory)) return
+    const files = yield* HttpStaticServer.make({
+      root: directory.value,
+      spa: true,
+      cacheControl: "no-cache",
+    })
+    yield* router.add("GET", "/*", (request) =>
+      isHidden(request.url)
+        ? Effect.succeed(HttpServerResponse.empty({ status: 404 }))
+        : Effect.catch(files, HttpServerRespondable.toResponse),
+    )
+  }),
 )
 
 export const layerConsole = Layer.mergeAll(
