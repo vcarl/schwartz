@@ -21,18 +21,24 @@ const u64 = (n: number) => {
 }
 const text = (s: string) => Buffer.concat([u64(Buffer.byteLength(s)), Buffer.from(s)])
 
-/** A real GGUF header with no tensors. */
-export const standInGguf = (template = STAND_IN_TEMPLATE): Buffer =>
+/** A real GGUF header with no tensors. `split` makes it one file of a set, counted from 0. */
+export const standInGguf = (
+  template = STAND_IN_TEMPLATE,
+  split?: { readonly no: number; readonly count: number },
+): Buffer =>
   Buffer.concat([
     Buffer.from("GGUF"),
     u32(3),
     u64(0),
-    u64(4),
+    u64(split === undefined ? 4 : 6),
     ...[text("general.architecture"), u32(8), text("stand-in")],
     ...[text("stand-in.context_length"), u32(4), u32(4096)],
     ...[text("tokenizer.ggml.tokens"), u32(9), u32(8), u64(2), text("a"), text("b")],
     // Real files end the template with a newline that llama-server does not report.
     ...[text("tokenizer.chat_template"), u32(8), text(`${template}\n`)],
+    ...(split === undefined
+      ? []
+      : [text("split.no"), u32(4), u32(split.no), text("split.count"), u32(4), u32(split.count)]),
   ])
 
 export interface StandIn {

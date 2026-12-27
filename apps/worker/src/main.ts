@@ -1,21 +1,38 @@
 /** Worker CLI (SPEC §9.3); see `USAGE`. JSON on stdout, logs on stderr. */
 import { statSync } from "node:fs"
-import { resolve } from "node:path"
+import { basename, resolve } from "node:path"
 import { NodeRuntime } from "@effect/platform-node"
 import {
   addModelSpec,
   addWeights,
   buildDigest,
+  doctor,
+  dropModelSpec,
+  enroll,
   enrollmentRequest,
   fakeRuntimeLayer,
+  formatReport,
+  ggufSet,
+  HardwareChanged,
   hashFile,
+  knownModelSpecs,
   llamacppRuntimeLayer,
   loadMachine,
   maxBodySize,
+  missingWeights,
+  type NodeAddress,
+  offeredModels,
+  parsePairing,
+  pick,
+  pullWeights,
   Runtime,
   readGgufHeader,
+  readNode,
+  retireKey,
   runForever,
   runOnce,
+  saveModelSpec,
+  saveNode,
 } from "@schwartz/worker-core"
 import { Cause, Effect, Exit, Layer, Logger } from "effect"
 import { FetchHttpClient } from "effect/http"
@@ -27,76 +44,279 @@ const env = (name: string): string => {
 }
 const number = (name: string, fallback: number): number => Number(process.env[name] ?? fallback)
 
-const USAGE =
-  "usage: worker init | run [--once] | weights add <file> | model add <modelspec.json> | inspect <file.gguf | runtime directory>"
+const USAGE = `usage: schwartz-worker <command>
+  enroll --coordinator=... --coordinator-key=... --token=...   the command the console shows
+  doctor                                                       check everything a job needs
+  run [--once]                                                 work until stopped
+  init                                                         print a request the owner enrolls by hand
+  model list                                                   the models this machine could run
+  model choose <name or digest>...                             pick models; the worker downloads them
+  model drop <name or digest>...                               forget models and delete their weights
+  weights pull [<name or digest>...]                           download chosen models now
+  weights add <file> | model add <modelspec.json>              use files already on this machine
+  inspect <file.gguf | runtime directory>                      print digests for a model spec`
 
 /** Absolute, because the runtime starts in its own build directory. */
 const path = (name: string) => resolve(env(name))
 
 const args = process.argv.slice(2)
-const command = args.join(" ")
+const command = args[0] === "enroll" ? "enroll" : args.join(" ")
+/** For the person at the terminal; stdout is JSON. */
+const say = (text: string) => void process.stderr.write(`${text}\n`)
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
 
-/** `RUNTIME=fake` (the default) or `llamacpp`. */
+/** `RUNTIME=fake` (the default), which is null here, or `llamacpp`. */
+const runtimeFiles = () => {
+  const name = process.env["RUNTIME"] || "fake"
+  if (name === "fake") return null
+  if (name === "llamacpp")
+    return { dir: path("RUNTIME_DIR"), server: process.env["LLAMA_SERVER"] || "llama-server" }
+  throw new Error("RUNTIME must be fake or llamacpp")
+}
 const runtime = Layer.unwrap(
   Effect.sync(() => {
-    const name = process.env["RUNTIME"] || "fake"
-    if (name === "fake") return fakeRuntimeLayer({ delayMs: number("FAKE_RUNTIME_DELAY_MS", 0) })
-    if (name === "llamacpp")
-      return llamacppRuntimeLayer({
-        home: path("WORKER_HOME"),
-        runtimeDir: path("RUNTIME_DIR"),
-        server: process.env["LLAMA_SERVER"] || "llama-server",
-      })
-    throw new Error("RUNTIME must be fake or llamacpp")
+    const files = runtimeFiles()
+    return files === null
+      ? fakeRuntimeLayer({ delayMs: number("FAKE_RUNTIME_DELAY_MS", 0) })
+      : llamacppRuntimeLayer({
+          home: path("WORKER_HOME"),
+          runtimeDir: files.dir,
+          server: files.server,
+        })
   }),
 )
+
+/** What a model spec needs to know about a GGUF, or a set of them named by the first. */
+const inspectWeights = async (first: string) => {
+  const files = ggufSet(first)
+  const weights: Array<{ digest: string; size: number; name: string }> = []
+  for (const file of files)
+    weights.push({
+      digest: await hashFile(file),
+      size: statSync(file).size,
+      name: basename(file),
+    })
+  return {
+    ...readGgufHeader(first),
+    weightsDigest: weights[0]?.digest,
+    weightsDigests: weights.map((w) => w.digest),
+    weights,
+  }
+}
 
 /** Commands on files. They need no runtime, and the last one no WORKER_HOME either. */
 const onFiles = async (): Promise<unknown> => {
   const [noun, verb, file] = args
-  if (noun === "weights" && verb === "add" && file !== undefined && args.length === 3)
-    return { weightsDigest: await addWeights(path("WORKER_HOME"), file) }
+  if (noun === "weights" && verb === "add" && file !== undefined && args.length === 3) {
+    const weightsDigests: Array<string> = []
+    for (const each of ggufSet(file))
+      weightsDigests.push(await addWeights(path("WORKER_HOME"), each))
+    return { weightsDigest: weightsDigests[0], weightsDigests }
+  }
   if (noun === "model" && verb === "add" && file !== undefined && args.length === 3)
     return { modelSpecDigest: await addModelSpec(path("WORKER_HOME"), file) }
   if (noun === "inspect" && verb !== undefined && args.length === 2)
     return statSync(verb).isDirectory()
       ? { runtimeBuild: await buildDigest(verb) }
-      : { ...readGgufHeader(verb), weightsDigest: await hashFile(verb) }
+      : inspectWeights(verb)
   throw new Error(USAGE)
 }
 
-const withRuntime = Effect.gen(function* () {
-  const rt = yield* Runtime
-  const machine = loadMachine(
-    path("WORKER_HOME"),
-    env("COORDINATOR_PUBLIC_KEY"),
-    command === "init",
-    rt.ref.backend,
+const savedNode = (): NodeAddress => {
+  const node = readNode(path("WORKER_HOME"))
+  if (node === null)
+    throw new Error(
+      "this machine has not joined a node; press Add machine in the console and run the command it shows",
+    )
+  return node
+}
+
+/** Prints the report. False if anything would keep this machine from working. */
+const examine = (node: NodeAddress | null, joining: boolean) =>
+  doctor({ home: path("WORKER_HOME"), runtime: runtimeFiles(), node, joining }).pipe(
+    Effect.map((checks) => {
+      say(formatReport(checks))
+      return { checks, passed: checks.every((c) => c.status !== "failure") }
+    }),
   )
+
+const doctorHere = Effect.gen(function* () {
+  const { checks, passed } = yield* examine(readNode(path("WORKER_HOME")), false)
+  if (!passed) process.exitCode = 1
+  return out({ passed, checks })
+})
+
+/** Doctor runs first (SPEC §5.6), so that a machine that cannot work does not use up its token. */
+const enrollHere = Effect.gen(function* () {
+  const pairing = parsePairing(args.slice(1))
+  if (pairing === null)
+    throw new Error("the command is incomplete; copy all of it from the console's Add machine page")
+  if (!(yield* examine(pairing, true)).passed)
+    throw new Error(
+      "\nThis machine cannot join yet. Fix the failures above, then run the same command again: the token has not been used, and is good for 10 minutes from when the console showed it.",
+    )
+  yield* joinNode(pairing).pipe(Effect.provide(runtime))
+})
+
+const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly token: string }) {
+  const home = path("WORKER_HOME")
+  const { ref, workerBuild } = yield* Runtime
+  const load = () => loadMachine(home, pairing.coordinatorPublicKey, true, ref.backend)
+  const attempt = (machine: ReturnType<typeof load>) =>
+    enroll({ ...pairing, machine, workerBuild, pollMs: 3_000, say })
+  const machine = yield* Effect.sync(() => {
+    try {
+      return load()
+    } catch (e) {
+      if (!(e instanceof HardwareChanged)) throw e
+      say("The hardware changed since this machine was enrolled, so it joins as a new machine.")
+      retireKey(home)
+      return load()
+    }
+  })
+  let result = yield* attempt(machine)
+  if (result.outcome === "failed" && result.reason === "revoked-key") {
+    say("This machine's old key was revoked, so it joins as a new machine.")
+    retireKey(home)
+    result = yield* attempt(load())
+  }
+  if (result.outcome === "enrolled") {
+    const { coordinatorUrl, coordinatorPublicKey } = pairing
+    saveNode(home, { coordinatorUrl, coordinatorPublicKey })
+    say(`\nThis machine is enrolled as worker ${result.workerId}.`)
+  } else {
+    say(`\n${result.advice}`)
+    process.exitCode = 1
+  }
+  return out(result)
+})
+
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`
+
+/** What was chosen, for picking by name. */
+const chosen = () =>
+  [...knownModelSpecs(path("WORKER_HOME"))].map(([digest, spec]) => ({
+    digest,
+    name: spec.name,
+    spec,
+  }))
+
+/** `model list` and `model choose`: what the node offers this machine. */
+const chooseModels = (wanted: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const node = savedNode()
+    const home = path("WORKER_HOME")
+    const { ref } = yield* Runtime
+    const machine = loadMachine(home, node.coordinatorPublicKey, false, ref.backend)
+    const { gpus, memoryBytes } = machine.hardwareProfile
+    const memory = gpus.reduce((sum, gpu) => sum + gpu.memoryBytes, 0) || memoryBytes
+    const offered = yield* offeredModels(machine, node.coordinatorUrl, ref.artifactDigest)
+    const offers = offered.map(({ digest, modelSpec, totalBytes }) => ({
+      digest,
+      name: modelSpec.name,
+      modelSpec,
+      totalBytes,
+    }))
+    const picked = wanted.map((w) => pick(offers, w))
+    for (const offer of picked) {
+      saveModelSpec(home, offer.modelSpec)
+      if (offer.totalBytes !== null && offer.totalBytes > memory)
+        say(
+          `${offer.name} is ${gib(offer.totalBytes)}, more than this machine's ${gib(memory)}: it will probably fail to load.`,
+        )
+    }
+    const mine = new Set(chosen().map((c) => c.digest))
+    const missing = missingWeights(home)
+    const models = offers.map(({ digest, name, modelSpec, totalBytes }) => ({
+      digest,
+      name,
+      totalBytes,
+      chosen: mine.has(digest),
+      onDisk: mine.has(digest) && !modelSpec.weightsDigests.some((w) => missing.has(w)),
+    }))
+    if (models.length === 0) say("The node has no model for this machine's runtime build.")
+    for (const m of models)
+      say(
+        `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.totalBytes === null ? "no download" : gib(m.totalBytes).padStart(11)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
+      )
+    if (picked.length > 0)
+      say(
+        "\nThe running worker downloads chosen models. To do it now: schwartz-worker weights pull",
+      )
+    return out({ models })
+  }).pipe(Effect.provide(runtime))
+
+const pullHere = (wanted: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const home = path("WORKER_HOME")
+    const only = wanted.length === 0 ? null : new Set(wanted.map((w) => pick(chosen(), w).digest))
+    const missing = [...missingWeights(home, only)]
+    for (const [digest, source] of missing)
+      if (source === null)
+        say(
+          `weights ${digest.slice(0, 12)}: the model names no source; use \`schwartz-worker weights add <file>\``,
+        )
+    const sources = missing.flatMap(([, source]) => (source === null ? [] : [source]))
+    yield* pullWeights(sources, { home, say }).pipe(
+      Effect.catch((e) => Effect.die(new Error(e.message))),
+    )
+    if (sources.length < missing.length) process.exitCode = 1
+    return out({ downloaded: sources.map((s) => s.digest) })
+  })
+
+const dropModels = (wanted: ReadonlyArray<string>) =>
+  Effect.sync(() => {
+    const dropped = wanted.map((w) => pick(chosen(), w).digest)
+    for (const digest of dropped) dropModelSpec(path("WORKER_HOME"), digest)
+    return out({ dropped })
+  })
+
+const withRuntime = Effect.gen(function* () {
+  const node = savedNode()
+  const rt = yield* Runtime
+  const home = path("WORKER_HOME")
+  const machine = loadMachine(home, node.coordinatorPublicKey, command === "init", rt.ref.backend)
   if (command === "init") return out(enrollmentRequest(machine, rt.workerBuild))
   const config = {
+    ...node,
     machine,
-    home: path("WORKER_HOME"),
-    coordinatorUrl: env("COORDINATOR_URL"),
-    coordinatorPublicKey: env("COORDINATOR_PUBLIC_KEY"),
+    home,
     pollSeconds: number("POLL_SECONDS", 30),
     crashAfter: number("CRASH_AFTER", 0),
   }
   if (command === "run --once") return out((yield* runOnce(config)) ?? { outcome: "none" })
   return yield* runForever(config)
-}).pipe(Effect.provide(runtime), Effect.provide(FetchHttpClient.layer), maxBodySize)
+}).pipe(Effect.provide(runtime))
 
-const program = (
-  ["init", "run", "run --once"].includes(command)
-    ? withRuntime
-    : Effect.promise(onFiles).pipe(Effect.map(out))
-).pipe(Effect.provideService(Logger.LogToStderr, true))
+const program = Effect.suspend(() => {
+  if (command === "enroll") return enrollHere
+  if (command === "doctor") return doctorHere
+  const [noun, verb, ...rest] = args
+  if (command === "model list") return chooseModels([])
+  if (noun === "model" && verb === "choose" && rest.length > 0) return chooseModels(rest)
+  if (noun === "model" && verb === "drop" && rest.length > 0) return dropModels(rest)
+  if (noun === "weights" && verb === "pull") return pullHere(rest)
+  if (["init", "run", "run --once"].includes(command)) return withRuntime
+  return Effect.promise(onFiles).pipe(Effect.map(out))
+}).pipe(
+  Effect.provide(FetchHttpClient.layer),
+  maxBodySize,
+  // What we throw on purpose is a sentence for the operator; anything else keeps its stack.
+  Effect.catchDefect((e) => {
+    if (!(e instanceof Error) || e.constructor !== Error) return Effect.die(e)
+    say(e.message)
+    process.exitCode = 1
+    return Effect.void
+  }),
+  Effect.provideService(Logger.LogToStderr, true),
+)
 
 // SIGTERM interrupts the program, which releases a held ticket first; that is a clean exit.
 NodeRuntime.runMain(program, {
   teardown: (exit, onExit) =>
     onExit(
-      Exit.isSuccess(exit) || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) ? 0 : 1,
+      Exit.isSuccess(exit) || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+        ? Number(process.exitCode ?? 0)
+        : 1,
     ),
 })

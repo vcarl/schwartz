@@ -1,5 +1,5 @@
 /** The machine key, what the machine reports about itself, and the signed requests it makes. */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import { join } from "node:path"
 import {
@@ -15,20 +15,11 @@ import {
   signObject,
   workerIdOf,
 } from "@schwartz/contracts"
+import { hardwareClassOf, probeHardware } from "./hardware.ts"
 
 const KEY_FILE = "machine-key.pem"
 const HARDWARE_FILE = "hardware-id"
 const CLASS_FILE = "hardware-class"
-const GIB = 2 ** 30
-
-/** SPEC §4.3: chip, memory, cores and OS version, nothing that names the host or its owner. */
-export const probeHardware = (): HardwareProfile => ({
-  chip: (os.cpus()[0]?.model.trim() || "unknown").slice(0, 128),
-  cpuCores: os.availableParallelism(),
-  memoryBytes: os.totalmem(),
-  gpus: [],
-  os: `${os.type()} ${os.release()}`.slice(0, 64),
-})
 
 export interface Machine {
   readonly pair: KeyPair
@@ -40,6 +31,25 @@ export interface Machine {
   readonly hardwareClass: string
   /** Names only this host knows; a result holding one is not sealed. */
   readonly privateNames: ReadonlyArray<string>
+}
+
+export const hasMachineKey = (home: string): boolean => existsSync(join(home, KEY_FILE))
+
+/** Empty in a container whose user has no name. */
+const userName = (): string => {
+  try {
+    return os.userInfo().username
+  } catch {
+    return ""
+  }
+}
+
+export class HardwareChanged extends Error {
+  constructor() {
+    super(
+      "the hardware or the runtime's backend changed since this machine was enrolled; press Add machine in the console and run the command it shows (or use a new WORKER_HOME)",
+    )
+  }
 }
 
 /** `create` makes the key if the home has none; otherwise a missing key is an error. */
@@ -57,10 +67,9 @@ export const loadMachine = (
     writeFileSync(path, exportPrivateKey(generateKeyPair()), { mode: 0o600, flag: "wx" })
   }
   const pair = importPrivateKey(readFileSync(path, "utf8"))
-  const hardwareProfile = probeHardware()
+  const hardwareProfile = probeHardware(backend)
   const hardwareId = hardwareIdOf(hardwareProfile)
-  const memory = `${Math.round(hardwareProfile.memoryBytes / GIB)} GiB`
-  const hardwareClass = `${hardwareProfile.chip.slice(0, 80)}, ${memory}, ${backend}`
+  const hardwareClass = hardwareClassOf(hardwareProfile, backend)
   // SPEC §4.3: results carry the hardware id the machine enrolled with, and usage records its class.
   // What was saved is never replaced: the coordinator keeps this key's enrollment as it was.
   const enrolled = [
@@ -72,9 +81,7 @@ export const loadMachine = (
       existsSync(path) ? readFileSync(path, "utf8") !== now : !create,
     )
   )
-    throw new Error(
-      "the hardware or the runtime's backend changed since this WORKER_HOME was enrolled; set a new WORKER_HOME, run `init` there with the same RUNTIME and enroll that",
-    )
+    throw new HardwareChanged()
   if (create) for (const [path, now] of enrolled) if (!existsSync(path)) writeFileSync(path, now)
   return {
     pair,
@@ -83,17 +90,35 @@ export const loadMachine = (
     hardwareProfile,
     hardwareId,
     hardwareClass,
-    privateNames: [os.hostname(), os.userInfo().username, os.homedir()],
+    privateNames: [os.hostname(), userName(), os.homedir()],
   }
 }
 
 const now = () => new Date().toISOString()
 
-export const enrollmentRequest = (m: Machine, workerBuild: string): EnrollmentRequest =>
+/**
+ * Sets the machine key aside, so that `loadMachine` makes a new one: for a machine whose hardware
+ * changed or whose key was revoked, which enrolls again as a new worker (SPEC §4.3).
+ */
+export const retireKey = (home: string): void => {
+  const path = join(home, KEY_FILE)
+  if (existsSync(path)) {
+    const { keyId } = importPrivateKey(readFileSync(path, "utf8"))
+    renameSync(path, join(home, `machine-key.${workerIdOf(keyId)}.old.pem`))
+  }
+  for (const file of [HARDWARE_FILE, CLASS_FILE]) rmSync(join(home, file), { force: true })
+}
+
+/** `token` is null in a request the owner enrolls by hand. */
+export const enrollmentRequest = (
+  m: Machine,
+  workerBuild: string,
+  token: string | null = null,
+): EnrollmentRequest =>
   signObject(m.pair, {
     kind: "enrollment-request" as const,
     node: m.node,
-    token: null,
+    token,
     machinePublicKey: m.pair.publicKey,
     machineKeyId: m.pair.keyId,
     platform: process.platform === "darwin" ? ("macos" as const) : ("linux" as const),
@@ -117,7 +142,10 @@ export const advertisement = (
     modelSpecs,
     region: "ZZ",
     availability: { status: "online" as const },
-    maxMemoryForJobs: m.hardwareProfile.memoryBytes,
+    // A model has to fit in the GPUs, where there are any.
+    maxMemoryForJobs:
+      m.hardwareProfile.gpus.reduce((sum, gpu) => sum + gpu.memoryBytes, 0) ||
+      m.hardwareProfile.memoryBytes,
     signedAt: now(),
   })
 

@@ -17,6 +17,7 @@ import {
   hashFile,
   heldModelSpecs,
   modelSpecPath,
+  presentWeights,
   weightsPath,
 } from "./weights.ts"
 
@@ -79,16 +80,16 @@ const BACKENDS: Readonly<Record<string, string>> = {
   SYCL: "sycl",
 }
 
-/** The first GPU device's backend, else `cpu`. Mesa's llvmpipe is a CPU rasterizer. */
-export const listedBackend = (list: string): string => {
-  for (const line of list.split("\n")) {
+/** The GPUs in `--list-devices`. Mesa's llvmpipe is a CPU rasterizer. */
+export const listedDevices = (
+  list: string,
+): ReadonlyArray<{ readonly backend: string; readonly name: string }> =>
+  list.split("\n").flatMap((line) => {
     const [, device = "", name = ""] =
       /^\s+([A-Za-z]+?)\d*: (.*) \(\d+ MiB, \d+ MiB free\)/.exec(line) ?? []
     const backend = BACKENDS[device]
-    if (backend !== undefined && !/llvmpipe|lavapipe/i.test(name)) return backend
-  }
-  return "cpu"
-}
+    return backend === undefined || /llvmpipe|lavapipe/i.test(name) ? [] : [{ backend, name }]
+  })
 
 /** One request to the local server. No client timeout: a long prompt answers after minutes. */
 const send = (
@@ -210,7 +211,8 @@ const workerSourceDigest = () =>
     "packages/worker-core/src",
   ])
 
-const describe = async (runtimeDir: string, server: string) => {
+/** Hashes a build and starts it twice, without a model, to learn its version and its devices. */
+export const describeRuntime = async (runtimeDir: string, server: string) => {
   const root = realpathSync(runtimeDir)
   const command = join(root, server)
   if (!realpathSync(command).startsWith(root + sep))
@@ -219,16 +221,17 @@ const describe = async (runtimeDir: string, server: string) => {
   // As the server will run: some builds find their backends from the working directory.
   const as = { cwd: root, env: cleanEnv() }
   const version = await run(command, ["--version"], as)
-  const devices = await run(command, ["--list-devices"], as)
+  const { stdout } = await run(command, ["--list-devices"], as)
+  const devices = listedDevices(stdout)
   const ref: RuntimeRef = {
     family: FAMILY,
     version: (/^version: (.+)$/m.exec(version.stdout + version.stderr)?.[1] ?? "unknown")
       .trim()
       .slice(0, 64),
-    backend: listedBackend(devices.stdout),
+    backend: devices[0]?.backend ?? "cpu",
     artifactDigest,
   }
-  return { root, command, ref, workerBuild: await workerSourceDigest() }
+  return { root, command, ref, devices: devices.map((d) => d.name) }
 }
 
 /** Resident memory in bytes, or null. The runtime holds its weights and cache for its whole life. */
@@ -243,8 +246,8 @@ const residentBytes = (pid: number) =>
 interface Loaded {
   readonly weightsDigests: ReadonlyArray<string>
   readonly chatTemplateDigest: string
-  /** The weights file as it was when hashed. */
-  readonly weights: { readonly path: string; readonly stamp: string }
+  /** Each weights file as it was when hashed. */
+  readonly weights: ReadonlyArray<{ readonly path: string; readonly stamp: string }>
 }
 
 /** How long a spec is not advertised after this many failures to load in a row (SPEC §5.6). */
@@ -255,9 +258,10 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
   Layer.effect(Runtime)(
     Effect.gen(function* () {
       const layerScope = yield* Scope.Scope
-      const { root, command, ref, workerBuild } = yield* Effect.promise(() =>
-        describe(options.runtimeDir, options.server),
+      const { root, command, ref } = yield* Effect.promise(() =>
+        describeRuntime(options.runtimeDir, options.server),
       )
+      const workerBuild = yield* Effect.promise(workerSourceDigest)
       /** The spec of the last `load`, for a restart. */
       let wanted: ModelSpec | undefined
       let current:
@@ -298,7 +302,8 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
           )
         })
 
-      const intact = ({ weights }: Loaded) => fileStamp(weights.path) === weights.stamp
+      const intact = ({ weights }: Pick<Loaded, "weights">) =>
+        weights.every(({ path, stamp }) => fileStamp(path) === stamp)
       const weightsUnchanged = () => !changed && (current === undefined || intact(current.loaded))
       /** Whether the spec and its weights are still as they were at this call. */
       const filesOf = (spec: ModelSpec, specDigest: string) => {
@@ -328,27 +333,38 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         })
         if (build !== ref.artifactDigest)
           return yield* mismatch("the runtime build changed on disk; restart the worker")
-        const [wantedWeights, ...others] = spec.weightsDigests
-        if (wantedWeights === undefined || others.length > 0)
-          return yield* failed("weights in several files are not supported")
-        const weights = weightsPath(options.home, wantedWeights)
-        const stamp = fileStamp(weights)
-        const weightsDigest = yield* Effect.tryPromise({
-          try: () => hashFile(weights),
-          catch: () => failed("the weights cannot be read"),
+        const weights: Array<Loaded["weights"][number]> = []
+        const weightsDigests: Array<string> = []
+        for (const wantedDigest of spec.weightsDigests) {
+          const path = weightsPath(options.home, wantedDigest)
+          weights.push({ path, stamp: fileStamp(path) })
+          const digest = yield* Effect.tryPromise({
+            try: (signal) => hashFile(path, signal),
+            catch: () => failed("the weights cannot be read"),
+          })
+          if (digest !== wantedDigest)
+            return yield* mismatch("the weights do not match their digest")
+          weightsDigests.push(digest)
+        }
+        const model = yield* Effect.try({
+          try: () =>
+            presentWeights(
+              options.home,
+              digestOf(spec),
+              weights.map((w) => w.path),
+            ),
+          catch: () => mismatch("the weights are not one complete set of GGUF files"),
         })
-        if (weightsDigest !== wantedWeights)
-          return yield* mismatch("the weights do not match their digest")
 
         const server = yield* startServer(
           command,
-          (port) => flags(weights, spec.contextSize, port),
+          (port) => flags(model, spec.contextSize, port),
           root,
           options.graceMs ?? 10_000,
         ).pipe(Scope.provide(scope))
         const ready = Effect.gen(function* () {
           yield* healthy(server.port).pipe(within(BOOT_MS, "the runtime did not become healthy"))
-          if (fileStamp(weights) !== stamp)
+          if (!intact({ weights }))
             return yield* failed("the weights changed while they were loaded")
           const chatTemplateDigest = yield* checkTemplate(server.port, spec.contextSize).pipe(
             within(PROBE_MS, "the template check did not finish"),
@@ -371,9 +387,9 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         return {
           server,
           loaded: {
-            weightsDigests: [weightsDigest],
+            weightsDigests,
             chatTemplateDigest,
-            weights: { path: weights, stamp },
+            weights,
           },
         }
       })
