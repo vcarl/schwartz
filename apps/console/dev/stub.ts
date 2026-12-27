@@ -286,7 +286,7 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
     )
     .handle("createInvite", () =>
       Effect.sync(() => ({
-        invite: `owner${hex(16)}AAAAA`.slice(0, 21) + "A",
+        invite: `owner${hex(16)}A`,
         expiresAt: iso(86_400_000),
       })),
     )
