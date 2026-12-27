@@ -141,7 +141,11 @@ const WorkerRow = ({ w, owner, now }: { w: WorkerSummary; owner: boolean; now: n
     run(done, () => call(f))
   return (
     <tr>
-      <th scope="row">{id}</th>
+      <th scope="row">
+        {id}
+        <br />
+        <small>{w.hardwareClass}</small>
+      </th>
       {owner && <td>{w.operatorHandle}</td>}
       <td>{state}</td>
       <td>{ago(w.lastSeenAt, now)}</td>
@@ -190,7 +194,7 @@ const WorkerRow = ({ w, owner, now }: { w: WorkerSummary; owner: boolean; now: n
             <Destructive
               label="Revoke"
               name={`Revoke worker ${id}`}
-              consequence="This permanently removes the machine from the network; it cannot be undone. Your passkey is needed."
+              consequence={`This permanently removes ${w.hardwareClass} (${id}) from the network; it cannot be undone. Your passkey is needed.`}
               confirm="Revoke it"
               disabled={busy}
               onConfirm={() =>
