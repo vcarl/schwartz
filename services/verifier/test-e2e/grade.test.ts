@@ -175,6 +175,22 @@ layer(
     }),
   )
 
+  it.effect("control characters and huge outputs in a wrong answer are escaped, not fatal", () =>
+    Effect.gen(function* () {
+      const { ticketId } = yield* seed((e) => ({
+        ...e,
+        output: `a\u0000b${"x".repeat(5_000)}`,
+        rawOutput: "",
+      }))
+      expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
+      const all = yield* grades(ticketId)
+      expect(all).toHaveLength(4)
+      expect(all.every((g) => g.score === 0)).toBe(true)
+      expect(all[0]?.detail).toContain("a\\x00b")
+      expect(all.every((g) => (g.detail?.length ?? 0) <= 1_003)).toBe(true)
+    }),
+  )
+
   it.effect("a damaged result is skipped, the next one is graded, and the process says so", () =>
     Effect.gen(function* () {
       const store = yield* ArtifactStore
