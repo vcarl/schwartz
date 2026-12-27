@@ -3,23 +3,23 @@
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
   buildRequest,
-  type DecodedResult,
   decodeCanonical,
-  decodeResult,
   digestOf,
   type Envelope,
+  type Execution,
+  executionPrivacyProblems,
   hardwareIdOf,
+  headerPrivacyProblems,
   INTAKE_CHECKS,
   InputBlob,
   type IntakeCheck,
   LIMITS,
   MAX_CLOCK_SKEW_MS,
   type ModelSpec,
-  privacyProblems,
   type Receipt,
   RequestRefused,
-  type ResultBody,
   type ResultBounds,
+  readResult,
   resultBytesLimit,
   signObject,
   type Ticket,
@@ -31,7 +31,15 @@ import { SqlClient } from "effect/sql"
 import { appendLog, lockLog } from "./log.ts"
 import { CoordinatorKey, iso, now } from "./node.ts"
 import { nonEmpty, rowsOf } from "./sql.ts"
-import { endTicket, lockLiveTicket, lockWorker, modelSpecOf } from "./tickets.ts"
+import {
+  type ExecutionSummary,
+  endTicket,
+  lockLiveTicket,
+  lockWorker,
+  modelSpecOf,
+  type ResultSummary,
+  summarize,
+} from "./tickets.ts"
 
 interface Failure {
   readonly check: IntakeCheck
@@ -52,7 +60,7 @@ export interface Expected {
 
 /** Check 4: the body is the one the envelope names, and it answers this ticket. */
 const bodyProblem = (
-  result: DecodedResult,
+  result: ResultSummary,
   envelope: Envelope,
   { ticket, ticketDigest, hardwareId }: Expected,
 ): string | undefined => {
@@ -71,7 +79,10 @@ const bodyProblem = (
 }
 
 /** Check 5. A ticket only ever names a runtime build that is on the manifest. */
-const runtimeProblem = ({ header }: ResultBody, { ticket, spec }: Expected): string | undefined => {
+const runtimeProblem = (
+  { header }: ResultSummary,
+  { ticket, spec }: Expected,
+): string | undefined => {
   if (header.runtime.artifactDigest !== ticket.runtimeBuild)
     return "the runtime is not the ticket's runtime build"
   if (header.runtime.family !== spec.runtimeFamily)
@@ -84,51 +95,51 @@ const runtimeProblem = ({ header }: ResultBody, { ticket, spec }: Expected): str
 }
 
 /** Check 6: every (input, sample) once, with the ticket's seed and the request we would send. */
-const executionsProblem = Effect.fnUntraced(function* (
-  { executions }: ResultBody,
-  { ticket, spec, inputs }: Expected,
-): Effect.fn.Return<string | undefined> {
+const executionsCheck = ({ ticket, spec, inputs }: Expected) => {
   const seeds = new Map(ticket.inputs.map((digest, i) => [digest, ticket.seeds[i]]))
   const seen = new Set<string>()
-  for (const [i, e] of executions.entries()) {
-    const input = inputs.get(e.inputDigest)
-    const seed = seeds.get(e.inputDigest)?.[e.sample]
-    if (input === undefined || seed === undefined)
-      return `execution ${i} is for an input or sample the ticket does not have`
-    const cell = `${e.inputDigest} ${e.sample}`
-    if (seen.has(cell)) return `execution ${i} repeats an input and sample`
-    seen.add(cell)
-    if (e.seed !== seed) return `execution ${i} does not have the ticket's seed`
-    if (e.requestDigest !== buildRequest(spec, input, seed).digest)
-      return `execution ${i} does not have the expected request digest`
-    // An input may be a megabyte: let other requests run between them.
-    yield* Effect.yieldNow
+  return {
+    problemWith: (e: Execution, i: number): string | undefined => {
+      const input = inputs.get(e.inputDigest)
+      const seed = seeds.get(e.inputDigest)?.[e.sample]
+      if (input === undefined || seed === undefined)
+        return `execution ${i} is for an input or sample the ticket does not have`
+      const cell = `${e.inputDigest} ${e.sample}`
+      if (seen.has(cell)) return `execution ${i} repeats an input and sample`
+      seen.add(cell)
+      if (e.seed !== seed) return `execution ${i} does not have the ticket's seed`
+      if (e.requestDigest !== buildRequest(spec, input, seed).digest)
+        return `execution ${i} does not have the expected request digest`
+      return undefined
+    },
+    /** Once every execution has passed. */
+    missing: (): string | undefined => {
+      const wanted = ticket.inputs.length * ticket.samples
+      return seen.size === wanted ? undefined : `${wanted - seen.size} executions are missing`
+    },
   }
-  const wanted = ticket.inputs.length * ticket.samples
-  return seen.size === wanted ? undefined : `${wanted - seen.size} executions are missing`
-})
+}
 
-/**
- * Check 8. The worker's clock may be off by as much as its requests may (SPEC §6.8). The runtime
- * must have reported tokens and speeds wherever there was something to measure.
- */
-const timingProblem = (
-  { header, executions }: ResultBody,
-  { ticket, at }: Expected,
-): string | undefined => {
+/** Check 8. The worker's clock may be off by as much as its requests may (SPEC §6.8). */
+const timingProblem = ({ header }: ResultSummary, { ticket, at }: Expected): string | undefined => {
   const started = Date.parse(header.startedAt)
   const finished = Date.parse(header.finishedAt)
   if (started > finished) return "finishedAt is before startedAt"
   if (started < Date.parse(ticket.issuedAt) - MAX_CLOCK_SKEW_MS)
     return "startedAt is before the lease"
   if (finished > at + MAX_CLOCK_SKEW_MS) return "finishedAt is in the future"
-  for (const [i, { finishReason, rawOutput, timing, tokens }] of executions.entries()) {
-    if (finishReason === "error") continue
-    if (rawOutput !== "" && tokens.ids.length === 0)
-      return `execution ${i} has output but no tokens`
-    if (tokens.ids.length > 1 && Object.values(timing).includes(null))
-      return `execution ${i} has no timing`
-  }
+  return undefined
+}
+
+/** Check 8: tokens and speeds wherever the runtime had something to measure. */
+const telemetryProblem = (
+  { finishReason, rawOutput, timing, tokens }: Execution,
+  i: number,
+): string | undefined => {
+  if (finishReason === "error") return undefined
+  if (rawOutput !== "" && tokens.ids.length === 0) return `execution ${i} has output but no tokens`
+  if (tokens.ids.length > 1 && Object.values(timing).includes(null))
+    return `execution ${i} has no timing`
   return undefined
 }
 
@@ -137,30 +148,47 @@ export const boundsOf = (ticket: Ticket, spec: ModelSpec): ResultBounds => ({
   maxTokens: spec.maxTokens,
 })
 
-/** Checks 4 to 8 on the uploaded bytes. `result` is set once check 4 shows it is this ticket's. */
+/**
+ * Checks 4 to 8 on the uploaded bytes, keeping only a summary of each execution. The checks on
+ * executions run as they are read, but count in the order of SPEC §5.3: a body that turns out
+ * broken at its last line fails check 4, whatever its first line did.
+ * `result` is set once check 4 shows it is this ticket's.
+ */
 export const examine = Effect.fnUntraced(function* (
   bytes: Uint8Array,
   envelope: Envelope,
   expected: Expected,
-): Effect.fn.Return<{ readonly failure: Failure | null; readonly result: DecodedResult | null }> {
-  const decoded = yield* decodeResult(bytes, boundsOf(expected.ticket, expected.spec)).pipe(
-    Effect.catch((e) => Effect.succeed({ reason: e.message })),
-  )
-  if ("reason" in decoded)
-    return { failure: { check: "body", reason: decoded.reason }, result: null }
-  const mismatch = bodyProblem(decoded, envelope, expected)
+): Effect.fn.Return<{ readonly failure: Failure | null; readonly result: ResultSummary | null }> {
+  const executions: Array<ExecutionSummary> = []
+  const check6 = executionsCheck(expected)
+  let executionsProblem: string | undefined
+  const privacy: Array<string> = []
+  let telemetry: string | undefined
+  const read = yield* readResult(
+    bytes,
+    boundsOf(expected.ticket, expected.spec),
+    ({ execution, digest, index }) =>
+      Effect.sync(() => {
+        executions.push(summarize(execution, digest))
+        executionsProblem ??= check6.problemWith(execution, index)
+        if (privacy.length < 10) privacy.push(...executionPrivacyProblems(execution, index))
+        telemetry ??= telemetryProblem(execution, index)
+      }),
+  ).pipe(Effect.catch((e) => Effect.succeed({ reason: e.message })))
+  if ("reason" in read) return { failure: { check: "body", reason: read.reason }, result: null }
+
+  const result: ResultSummary = { header: read.header, digest: read.digest, executions }
+  const mismatch = bodyProblem(result, envelope, expected)
   if (mismatch !== undefined) return { failure: { check: "body", reason: mismatch }, result: null }
-  const checks = [
-    ["runtime", Effect.sync(() => runtimeProblem(decoded, expected))],
-    ["executions", executionsProblem(decoded, expected)],
-    ["privacy", Effect.sync(() => privacyProblems(decoded).slice(0, 10).join("; ") || undefined)],
-    ["timing", Effect.sync(() => timingProblem(decoded, expected))],
+  const problems = [
+    ["runtime", runtimeProblem(result, expected)],
+    ["executions", executionsProblem ?? check6.missing()],
+    ["privacy", [...headerPrivacyProblems(read.header), ...privacy].join("; ") || undefined],
+    ["timing", timingProblem(result, expected) ?? telemetry],
   ] as const
-  for (const [check, problem] of checks) {
-    const reason = yield* problem
-    if (reason !== undefined) return { failure: { check, reason }, result: decoded }
-  }
-  return { failure: null, result: decoded }
+  for (const [check, reason] of problems)
+    if (reason !== undefined) return { failure: { check, reason }, result }
+  return { failure: null, result }
 })
 
 /** Reads the upload once, and keeps the bytes it checked if they pass (SPEC §5.2). */
@@ -204,7 +232,7 @@ const examineUpload = Effect.fnUntraced(function* (
 
 /**
  * Where submissions run. One at a time for the whole node, from its download to its receipt, since
- * a decoded body can take hundreds of megabytes; and at most one running or waiting per worker.
+ * a body and one decoded execution can take hundreds of megabytes; and at most one running or waiting per worker.
  * They run in fibers of their own: a worker that hangs up stops nothing, so its ticket still ends.
  * ponytail: decode in worker threads, several at once, when submissions queue up.
  */
@@ -233,12 +261,12 @@ const issuedReceipt = Effect.fnUntraced(function* (workerId: string, envelope: E
 })
 
 /** Check 9 (SPEC §4.6). Exact, because acceptances hold the log lock and so never overlap. */
-const replayed = Effect.fnUntraced(function* (result: DecodedResult) {
+const replayed = Effect.fnUntraced(function* (result: ResultSummary) {
   const sql = yield* SqlClient.SqlClient
   const used = yield* sql`
     SELECT 1 FROM receipts WHERE verdict = 'accepted' AND result_digest = ${result.digest}
     UNION ALL
-    SELECT 1 FROM executions WHERE digest IN ${sql.in(result.executionDigests)}
+    SELECT 1 FROM executions WHERE digest IN ${sql.in(result.executions.map((e) => e.digest))}
     LIMIT 1`
   return used.length > 0
 })
@@ -331,8 +359,8 @@ const rule = Effect.fnUntraced(function* (worker: WorkerRow, envelope: Envelope)
       if (failure === null && result !== null)
         yield* sql`INSERT INTO executions ${sql.insert(
           nonEmpty(
-            result.executions.map((e, i) => ({
-              digest: result.executionDigests[i],
+            result.executions.map((e) => ({
+              digest: e.digest,
               ticketId: row.id,
               inputDigest: e.inputDigest,
               sample: e.sample,

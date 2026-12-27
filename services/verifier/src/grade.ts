@@ -1,7 +1,13 @@
 /** Grading (SPEC §5.1, §7.2): the verifier reads stored results and writes append-only grades. */
 
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
-import { decodeResult, digestBytes, LIMITS } from "@schwartz/contracts"
+import {
+  ANY_TICKET,
+  digestBytes,
+  LIMITS,
+  type ReadExecution,
+  readResult,
+} from "@schwartz/contracts"
 import { JobItemRow } from "@schwartz/db-schema"
 import { score, scorerDigest } from "@schwartz/scorers"
 import { Data, Effect, Schema } from "effect"
@@ -61,10 +67,6 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
     )
     if (digestBytes(bytes) !== resultDigest)
       return yield* bad("stored bytes hash to something else")
-    const result = yield* decodeResult(bytes).pipe(
-      Effect.mapError((e) => bad(`undecodable: ${e.message}`)),
-    )
-
     const items = new Map<string, JobItemRow>()
     for (const row of yield* sql`SELECT * FROM job_items WHERE job_id = ${jobId}`) {
       const item = yield* decodeItem(row).pipe(Effect.mapError(() => bad("unreadable job item")))
@@ -77,11 +79,10 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
     )
 
     const rows: Array<Record<string, unknown>> = []
-    for (const [i, execution] of result.executions.entries()) {
-      const digest = result.executionDigests[i] as string
+    const grade = Effect.fnUntraced(function* ({ execution, digest, index }: ReadExecution) {
       const item = items.get(execution.inputDigest)
       if (!known.has(digest) || item === undefined)
-        return yield* bad(`execution ${i} is not in the replay index or has no item`)
+        return yield* bad(`execution ${index} is not in the replay index or has no item`)
       // An execution with an error scores 0 (SPEC §7.2); never reaches a scorer.
       const graded =
         execution.error !== null
@@ -98,7 +99,11 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
         ),
         gradedAt: new Date(),
       })
-    }
+    })
+    // One execution in memory at a time: a result can be too large to decode whole.
+    yield* readResult(bytes, ANY_TICKET, grade).pipe(
+      Effect.catchTag("DecodeError", (e) => Effect.fail(bad(`undecodable: ${e.message}`))),
+    )
     yield* Effect.forEach(
       rows,
       (row) => sql`INSERT INTO grades ${sql.insert(row)} ON CONFLICT DO NOTHING`,

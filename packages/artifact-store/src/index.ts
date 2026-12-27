@@ -109,7 +109,9 @@ const make = Effect.gen(function* () {
           if (size > maxBytes) return new ObjectTooLarge({ key, maxBytes })
           chunks.push(chunk)
         }
-        return new Uint8Array(Buffer.concat(chunks))
+        // A plain view, not a copy: results are large.
+        const whole = Buffer.concat(chunks)
+        return new Uint8Array(whole.buffer, whole.byteOffset, whole.length)
       }).pipe(
         Effect.flatMap((found) =>
           found instanceof Uint8Array ? Effect.succeed(found) : Effect.fail(found),

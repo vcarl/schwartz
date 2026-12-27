@@ -4,7 +4,14 @@ import { mkdtempSync } from "node:fs"
 import { connect, createServer, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { digestOf, encodeResult, LIMITS, type ModelSpec, type Ticket } from "@schwartz/contracts"
+import {
+  digestOf,
+  type Execution,
+  encodeResult,
+  LIMITS,
+  type ModelSpec,
+  type Ticket,
+} from "@schwartz/contracts"
 import { FAKE_RUNTIME } from "@schwartz/contracts/fixtures"
 import { makeTestDatabase } from "@schwartz/db-schema/testing"
 import { Effect, Exit, Scope } from "effect"
@@ -74,7 +81,7 @@ beforeAll(async () => {
   node = (await cli<{ keyId: string }>("keygen")).keyId
   await cli("migrate")
   await cli("runtime", "add", FAKE_RUNTIME.artifactDigest)
-  ;({ server, base } = await serve(env))
+  ;({ server, base } = await serve({ ...env, NODE_OPTIONS: "--max-old-space-size=1024" }))
 })
 afterAll(async () => {
   server?.kill("SIGTERM")
@@ -82,11 +89,11 @@ afterAll(async () => {
   proxy.close()
 })
 
-const leased = async (model: ModelSpec = newModel()) => {
+const leased = async (model: ModelSpec = newModel(), samples = 2) => {
   const worker = newWorker(node, model)
   await cli("model", "add", file(model))
   await cli("enroll", file(worker.enrollmentRequest(iso())), "--operator", "alice")
-  const { jobId } = await cli<{ jobId: string }>("job", "add", file(jobFor(model)))
+  const { jobId } = await cli<{ jobId: string }>("job", "add", file(jobFor(model, { samples })))
   const ticket: Ticket = (await poll(worker)).body.assignment.ticket
   const beat = () => send(worker, "heartbeat", { ticketDigest: digestOf(ticket), progress: 0 })
   return { model, worker, ticket, jobId, beat }
@@ -104,54 +111,72 @@ const submit = async ({ worker, ticket, model }: Awaited<ReturnType<typeof lease
 }
 
 const big = () => ({ ...newModel(), maxTokens: LIMITS.tokens, contextSize: LIMITS.tokens })
-/** As many values as a big model's ticket allows, in a body that passes every check. */
-const slowest = ({ worker, ticket, model }: Awaited<ReturnType<typeof leased>>) => {
+type Tokens = Execution["tokens"]
+const n = LIMITS.tokens
+/** The most values per byte: what costs a decoder most. */
+const cheapest: Tokens = {
+  ids: Array(n).fill(0),
+  logprobs: Array(n).fill(0),
+  top: Array(n).fill(Array(5).fill([0, 0])),
+}
+/** What a real runtime reports: every number in full. */
+const id = () => Math.floor(Math.random() * 150_000)
+const logprob = () => -20 * Math.random()
+const real: Tokens = {
+  ids: Array.from({ length: n }, id),
+  logprobs: Array.from({ length: n }, logprob),
+  top: Array.from({ length: n }, () => Array.from({ length: 5 }, () => [id(), logprob()] as const)),
+}
+/** A body that passes every check, with these tokens in each execution. */
+const filled = ({ worker, ticket, model }: Awaited<ReturnType<typeof leased>>, tokens: Tokens) => {
   const legal = run(ticket, model, iso())
-  const n = LIMITS.tokens
-  const alternatives = Array(5).fill([0, 0])
-  const full = {
-    ...legal,
-    executions: legal.executions.map((e) => ({
-      ...e,
-      tokens: {
-        ids: Array(n).fill(0),
-        logprobs: Array(n).fill(0),
-        top: Array(n).fill(alternatives),
-      },
-    })),
-  }
-  return { ...encodeResult(full), envelope: worker.envelope(ticket, full) }
+  const body = { ...legal, executions: legal.executions.map((e) => ({ ...e, tokens })) }
+  return { ...encodeResult(body), envelope: worker.envelope(ticket, body) }
 }
 
-it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)", async () => {
-  const [other, junk, dense] = [await leased(), await leased(big()), await leased(big())]
+const MiB = 2 ** 20
 
-  // Tiny values up to the size limit: gigabytes, if they were ever parsed.
-  const honest = run(junk.ticket, junk.model, iso())
-  const [header] = Buffer.from(encodeResult(honest).bytes).toString().split("\n")
-  const start = `${header}\n{"tokens":[`
-  const pairs = Math.floor((LIMITS.resultBytes - start.length - 5) / 3)
-  const hostile = Buffer.from(`${start}${"[],".repeat(pairs)}[]]}\n`)
-  const junkEnvelope = junk.worker.envelope(junk.ticket, honest)
-
-  const { bytes, digest, envelope: denseEnvelope } = slowest(dense)
-
-  // Everyone's lease is short here, and preparing this took a while.
+it("takes the largest and the most hostile bodies in 1 GiB of heap, and answers others (SPEC §5.2)", async () => {
+  const other = await leased()
+  const [junk, costly, large] = [
+    await leased(big()),
+    await leased(big(), 14),
+    await leased(big(), 3),
+  ]
+  // Everyone's lease is short here, and preparing this takes a while.
   const beating = setInterval(() => {
-    void junk.beat()
-    void dense.beat()
+    for (const l of [other, junk, costly, large]) void l.beat()
   }, 1_000)
   try {
-    await Promise.all([
-      upload(junk.worker, junk.ticket, junkEnvelope.resultDigest, hostile),
-      upload(dense.worker, dense.ticket, digest, Buffer.from(bytes)),
-    ])
+    // Tiny values that would cost gigabytes if they were ever parsed.
+    const honest = filled(junk, cheapest)
+    const header = honest.bytes.subarray(0, honest.bytes.indexOf(0x0a) + 1)
+    const tiny = `{"tokens":[${"[],".repeat((60 * MiB) / 3)}[]]}\n`
+    await upload(
+      junk.worker,
+      junk.ticket,
+      honest.envelope.resultDigest,
+      Buffer.concat([header, Buffer.from(tiny)]),
+    )
+    // Everything a decoder can be made to do, up to the limit, and wasted at the last byte.
+    const wasted = filled(costly, cheapest)
+    expect(wasted.bytes.length).toBeGreaterThan(120 * MiB)
+    wasted.bytes[wasted.bytes.length - 2] = 0x20
+    await upload(costly.worker, costly.ticket, wasted.digest, Buffer.from(wasted.bytes))
+    const full = filled(large, real)
+    expect(full.bytes.length).toBeGreaterThan(100 * MiB)
+    await upload(large.worker, large.ticket, full.digest, Buffer.from(full.bytes))
+
     let running = true
-    const attacks = Promise.all(
-      Array.from({ length: 12 }, () => [
-        send(junk.worker, "finalize", { envelope: junkEnvelope }),
-        send(dense.worker, "finalize", { envelope: denseEnvelope }),
-      ]).flat(),
+    const submissions = [
+      [junk, honest],
+      [costly, wasted],
+      [large, full],
+    ] as const
+    const answers = Promise.all(
+      submissions.flatMap(([{ worker }, { envelope }]) =>
+        Array.from({ length: 4 }, () => send(worker, "finalize", { envelope })),
+      ),
     ).finally(() => {
       running = false
     })
@@ -160,26 +185,24 @@ it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)"
       const asked = performance.now()
       expect((await other.beat()).status).toBe(200)
       longest = Math.max(longest, performance.now() - asked)
-      await wait(0.05)
+      await wait(0.02)
     }
-    expect(longest).toBeLessThan(2_000)
-    const answers = await attacks
-    for (const [i, { status, body }] of answers.entries())
-      expect({ status, verdict: body?.verdict }).toEqual({
-        status: 200,
-        verdict: i % 2 === 0 ? "rejected" : "accepted",
-      })
-    expect(answers[0]?.body).toMatchObject({ reason: "execution 0: too many values" })
+    const bodies = (await answers).map((a) => a.body)
+    const all = (part: object) => Array(4).fill(expect.objectContaining(part))
+    expect(bodies.slice(0, 4)).toEqual(all({ reason: "execution 0: too many values" }))
+    expect(bodies.slice(4, 8)).toEqual(all({ reason: "execution 27: not JSON" }))
+    expect(bodies.slice(8)).toEqual(all({ verdict: "accepted" }))
+    expect(longest).toBeLessThan(1_000)
   } finally {
     clearInterval(beating)
   }
   expect(server?.exitCode).toBeNull()
-})
+}, 180_000)
 
 it("a worker that hangs up on finalize still ends its ticket, after one body", async () => {
   const attacker = await leased(big())
   const honest = await leased()
-  const body = slowest(attacker)
+  const body = filled(attacker, cheapest)
   const keep = setInterval(() => void honest.beat(), 1_000)
   try {
     await attacker.beat()
