@@ -22,7 +22,14 @@ import {
   wordsPrinted,
   wordsShown,
 } from "../src/browser.ts"
-import { type Proc, type Scenario, spawnCommand, startScenario, waitFor } from "../src/harness.ts"
+import {
+  containerHostIp,
+  type Proc,
+  type Scenario,
+  spawnCommand,
+  startScenario,
+  waitFor,
+} from "../src/harness.ts"
 import { docker, guideBlock, guideSpans, serveOverHttps, writeContext } from "../src/join-guide.ts"
 import { jobState, tickets, waitForPolls, workerRows } from "../src/queries.ts"
 
@@ -122,7 +129,9 @@ describe("Linux on CPU", () => {
 
     // The stand-in replaces llama.cpp in the image the install built; its CA lets the worker trust the weights server.
     const standIn = await installStandIn(scratch)
-    https = await serveOverHttps(join(scratch, "tls"), { "/stand-in.gguf": standInGguf() })
+    https = await serveOverHttps(join(scratch, "tls"), await containerHostIp(), {
+      "/stand-in.gguf": standInGguf(),
+    })
     const context = join(scratch, "layer")
     await writeContext(context, {
       Dockerfile:
@@ -149,7 +158,7 @@ describe("Linux on CPU", () => {
         {
           digest: digestBytes(standInGguf()),
           size: standInGguf().length,
-          url: `https://host.docker.internal:${https.port}/stand-in.gguf`,
+          url: `https://${await containerHostIp()}:${https.port}/stand-in.gguf`,
         },
       ],
     }

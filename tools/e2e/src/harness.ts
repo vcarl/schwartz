@@ -6,6 +6,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
+import { createConnection, createServer as createTcpServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -58,6 +59,46 @@ const connect = (database: string) =>
       ),
     ),
   )
+
+/**
+ * The address at which a container reaches this host: what Docker itself says `host-gateway` is,
+ * which is the bridge's gateway on native Linux and the VM's host address on Docker Desktop. A name
+ * such as host.docker.internal exists only on the latter.
+ */
+let hostIp: Promise<string> | undefined
+export const containerHostIp = (): Promise<string> =>
+  (hostIp ??= run("docker", [
+    ...["run", "--rm", "--add-host", "probe.invalid:host-gateway", "--entrypoint", "grep"],
+    ...["docker:cli", "probe.invalid", "/etc/hosts"],
+  ]).then(({ stdout }) => {
+    const ip = stdout.trim().split(/\s+/)[0]
+    if (ip === undefined || ip === "") throw new Error(`no host-gateway address in: ${stdout}`)
+    return ip
+  }))
+
+/** Forwards `0.0.0.0:<port>` to `127.0.0.1:<to>`, for a service that the stack binds to loopback only. */
+const forward = async (to: number): Promise<{ port: number; close: () => Promise<void> }> => {
+  const sockets = new Set<import("node:net").Socket>()
+  const server = createTcpServer((client) => {
+    const upstream = createConnection(to, "127.0.0.1")
+    for (const socket of [client, upstream]) {
+      sockets.add(socket)
+      socket.on("close", () => sockets.delete(socket))
+      socket.on("error", () => socket.destroy())
+    }
+    client.pipe(upstream)
+    upstream.pipe(client)
+  })
+  await new Promise<void>((r) => server.listen(0, "0.0.0.0", r))
+  const address = server.address()
+  return {
+    port: typeof address === "object" && address !== null ? address.port : 0,
+    close: async () => {
+      for (const socket of sockets) socket.destroy()
+      await new Promise((r) => server.close(r))
+    },
+  }
+}
 
 const freePort = () =>
   new Promise<number>((resolve, reject) => {
@@ -128,7 +169,7 @@ export interface ScenarioOptions {
   readonly kit?: RuntimeKit
   /** Serve the console build (`apps/console/dist`) at the coordinator's root. */
   readonly console?: boolean
-  /** Listen on every interface, and tell workers to come as `host.docker.internal`. */
+  /** Listen on every interface, and tell workers to come at the host's address as containers see it. */
   readonly reachableFromContainers?: boolean
   readonly acceptSeconds?: number
   readonly leaseSeconds?: number
@@ -209,6 +250,12 @@ export const startScenario = async (
     // A fixed port: the node's address (ORIGIN) has to be known before it is listening, since the
     // `invite` command prints links that start with it.
     const port = await freePort()
+    const containerHost = options.reachableFromContainers ? await containerHostIp() : ""
+    // The stack's S3 is on loopback; containers reach it through this forwarder, for this scenario only.
+    const s3Forward = options.reachableFromContainers
+      ? await forward(Number(process.env["SCHWARTZ_S3_PORT"] ?? "58083"))
+      : undefined
+    if (s3Forward !== undefined) stops.push(() => s3Forward.close())
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       DATABASE_URL: pgUrl(database),
@@ -223,8 +270,8 @@ export const startScenario = async (
       ...(options.reachableFromContainers
         ? {
             ALLOW_HTTP: "1",
-            PUBLIC_URL: `http://host.docker.internal:${port}`,
-            S3_PUBLIC_ENDPOINT: `http://host.docker.internal:${process.env["SCHWARTZ_S3_PORT"] ?? "58083"}`,
+            PUBLIC_URL: `http://${containerHost}:${port}`,
+            S3_PUBLIC_ENDPOINT: `http://${containerHost}:${s3Forward?.port}`,
           }
         : {}),
       ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),

@@ -39,9 +39,10 @@ export const guideSpans = async (label: string): Promise<Array<string>> => {
   return [...line.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? "")
 }
 
-/** A self-signed certificate for `host.docker.internal`, and a server that answers one file. */
+/** A self-signed certificate for `host` (an IP address), and a server that answers some files. */
 export const serveOverHttps = async (
   dir: string,
+  host: string,
   files: Readonly<Record<string, Uint8Array>>,
 ): Promise<{ port: number; certFile: string; server: Server }> => {
   await mkdir(dir, { recursive: true })
@@ -49,8 +50,8 @@ export const serveOverHttps = async (
   const certFile = join(dir, "cert.pem")
   await run("openssl", [
     ...["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"],
-    ...["-keyout", key, "-out", certFile, "-days", "1", "-subj", "/CN=host.docker.internal"],
-    ...["-addext", "subjectAltName=DNS:host.docker.internal"],
+    ...["-keyout", key, "-out", certFile, "-days", "1", "-subj", `/CN=${host}`],
+    ...["-addext", `subjectAltName=IP:${host}`],
   ])
   const server = createHttps(
     { key: await readFile(key), cert: await readFile(certFile) },
