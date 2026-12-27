@@ -12,6 +12,7 @@ import {
   INTAKE_CHECKS,
   type KeyPair,
   LIMITS,
+  type ModelSpec,
   SchwartzApi,
   signObject,
   TicketNotLive,
@@ -37,14 +38,21 @@ export interface Options {
   readonly finalizeHangs?: number
   /** Statuses for the first input GETs, in order. */
   readonly inputStatuses?: ReadonlyArray<number>
+  /** The model spec the ticket names, in place of the fake one. */
+  readonly modelSpec?: ModelSpec
+  /** The poll assigns nothing. */
+  readonly idle?: () => boolean
 }
 
 export const makeStub = (options: Options = {}) => {
+  const modelSpec = options.modelSpec ?? fakeModelSpec
   const coordinator = generateKeyPair()
   const home = mkdtempSync(join(tmpdir(), "worker-test-"))
   const machine = loadMachine(home, coordinator.publicKey, true)
   const config: WorkerConfig = {
     machine,
+    home,
+    crashAfter: 0,
     coordinatorUrl: "http://stub.test",
     coordinatorPublicKey: coordinator.publicKey,
     pollSeconds: 1,
@@ -64,8 +72,8 @@ export const makeStub = (options: Options = {}) => {
     ticketId: randomUUID(),
     jobId: randomUUID(),
     workload: "eval" as const,
-    modelSpecDigest: digestOf(fakeModelSpec),
-    runtimeBuild: FAKE_RUNTIME.artifactDigest,
+    modelSpecDigest: digestOf(modelSpec),
+    runtimeBuild: options.modelSpec?.runtimeBuilds[0] ?? FAKE_RUNTIME.artifactDigest,
     inputs: inputs.map((i) => i.digest),
     samples: 2,
     seeds: [
@@ -85,7 +93,7 @@ export const makeStub = (options: Options = {}) => {
     coordinatorKeyId: coordinator.keyId,
   }
   const ticket = signObject(options.signWith ?? coordinator, options.tamper?.(unsigned) ?? unsigned)
-  const assignment = { ticket, modelSpec: fakeModelSpec, inputs } as unknown as Assignment
+  const assignment = { ticket, modelSpec, inputs } as unknown as Assignment
 
   /** Every request the worker signed, in order. */
   const requests: Array<{ readonly kind: string; readonly body: Record<string, unknown> }> = []
@@ -107,7 +115,7 @@ export const makeStub = (options: Options = {}) => {
     handlers
       .handle("poll", ({ payload }) => {
         requests.push({ kind: "poll", body: payload })
-        return Effect.succeed({ assignment })
+        return Effect.succeed({ assignment: options.idle?.() ? null : assignment })
       })
       .handle("heartbeat", ({ payload }) => {
         requests.push({ kind: "heartbeat", body: payload })
