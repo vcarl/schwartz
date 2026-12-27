@@ -1,6 +1,6 @@
 /** The llama.cpp runtime: one supervised `llama-server`, kept warm between jobs (SPEC §5.6). */
 import { execFile } from "node:child_process"
-import { realpathSync } from "node:fs"
+import { readFileSync, realpathSync } from "node:fs"
 import { request as httpRequest, type IncomingMessage } from "node:http"
 import { join, sep } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -234,14 +234,19 @@ export const describeRuntime = async (runtimeDir: string, server: string) => {
   return { root, command, ref, devices: devices.map((d) => d.name) }
 }
 
-/** Resident memory in bytes, or null. The runtime holds its weights and cache for its whole life. */
+/** The most memory a process has held, in bytes, or null. Linux keeps the peak itself. */
 const residentBytes = (pid: number) =>
-  Effect.promise(() =>
-    run("ps", ["-o", "rss=", "-p", String(pid)]).then(
-      ({ stdout }) => Number.parseInt(stdout, 10) * 1024 || null,
-      () => null,
-    ),
-  )
+  Effect.promise(async () => {
+    try {
+      const kib =
+        process.platform === "linux"
+          ? /^VmHWM:\s+(\d+) kB$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]
+          : (await run("ps", ["-o", "rss=", "-p", String(pid)])).stdout.trim()
+      return Number(kib) * 1024 || null
+    } catch {
+      return null
+    }
+  })
 
 interface Loaded {
   readonly weightsDigests: ReadonlyArray<string>
