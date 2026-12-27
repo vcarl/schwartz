@@ -7,9 +7,9 @@ const config = { kind: "exact-match", expected: "tangerine" } as const
 describe("scoring rules version (SPEC §7.1)", () => {
   // Golden: if this fails you changed a digest input or a scorer's behavior; bump the version.
   it("pins the scorer digest to the rules version", () => {
-    expect(SCORING_RULES_VERSION).toBe(1)
+    expect(SCORING_RULES_VERSION).toBe(2)
     expect(scorerDigest(config)).toBe(
-      "4885e38c6cc395b80d788e9caa31dd8309ff467ba199edd322b71f336712f24e",
+      "ee0782bca597b66561261dd9bf475ca5dec2ee2a857215a6308b373adf539b5d",
     )
   })
   it("a different config has a different digest", () => {
