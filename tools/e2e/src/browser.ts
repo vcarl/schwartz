@@ -60,8 +60,14 @@ export const owner = async (s: Scenario, browser: Browser, handle = "owner-one")
 /** The owner's Owner page makes an operator invite; returns its link's token. */
 export const operatorInvite = async ({ page }: Person): Promise<string> => {
   await page.getByRole("link", { name: "Owner" }).click()
+  const field = page.getByLabel("Invite link")
+  const before = (await field.count()) === 0 ? "" : await field.inputValue()
   await page.getByRole("button", { name: "Create invite" }).click()
-  const link = await page.getByLabel("Invite link").inputValue()
+  // A second invite replaces the first in the same field: wait for the new one.
+  const link = await waitFor("the new invite link", async () => {
+    const now = (await field.count()) === 0 ? "" : await field.inputValue()
+    return now !== "" && now !== before && now
+  })
   return link.split("/#/sign-up/")[1] ?? ""
 }
 

@@ -128,3 +128,13 @@ export const gradeDetails = (s: Scenario): Promise<ReadonlyArray<GradeDetail>> =
         detail: (r["detail"] as string | null) ?? null,
       })),
     )
+
+export const workerRows = (s: Scenario) =>
+  s
+    .query(sql.pipe(Effect.flatMap((q) => q`SELECT id, revoked_at FROM workers ORDER BY id`)))
+    .then((rows) =>
+      rows.map((r) => ({
+        id: r["id"] as string,
+        revokedAt: (r["revokedAt"] as Date | null) ?? null,
+      })),
+    )
