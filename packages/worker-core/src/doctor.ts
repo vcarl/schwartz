@@ -18,7 +18,7 @@ import { nvidiaSmi, parseGpus } from "./hardware.ts"
 import { describeRuntime } from "./llamacpp.ts"
 import { HardwareChanged, hasMachineKey, loadMachine, signRequest } from "./machine.ts"
 import type { NodeAddress } from "./settings.ts"
-import { knownModelSpecs, storageHostPath, weightsPath } from "./weights.ts"
+import { FREE_MARGIN_BYTES, knownModelSpecs, storageHostPath, weightsPath } from "./weights.ts"
 
 export interface Check {
   readonly name: string
@@ -44,8 +44,6 @@ const REQUEST_MS = 10_000
 const MAX_SKEW_MS = 30_000
 /** What a worker itself writes: open results of up to 128 MiB, sealed next to the original. */
 const MIN_FREE_BYTES = GIB
-/** Room to leave once every chosen model is downloaded. */
-export const FREE_MARGIN_BYTES = 2 * GIB
 
 /**
  * The least Linux driver for each CUDA major version, and the one its toolkit shipped with (NVIDIA's

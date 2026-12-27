@@ -13,8 +13,12 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/worker/package.json apps/worker/
 COPY packages/contracts/package.json packages/contracts/
 COPY packages/worker-core/package.json packages/worker-core/
-RUN npm install --global "$(node -p 'require("./package.json").packageManager')" \
-  && pnpm install --prod --frozen-lockfile --filter "@schwartz/worker..."
+# pnpm itself comes from a lockfile too, which holds its hash.
+COPY apps/worker/image/pnpm /pnpm
+RUN test "pnpm@$(node -p 'require("/pnpm/package.json").dependencies.pnpm')" = "$(node -p 'require("./package.json").packageManager')" \
+  && npm ci --prefix /pnpm \
+  && /pnpm/node_modules/.bin/pnpm install --prod --frozen-lockfile --filter "@schwartz/worker..." \
+  && rm -f node_modules/.modules.yaml node_modules/.pnpm-workspace-state*.json
 COPY LICENSE NOTICE ./
 COPY apps/worker/src apps/worker/src
 COPY packages/contracts/src packages/contracts/src
@@ -27,14 +31,23 @@ COPY apps/worker/image/fetch-runtime.mjs /
 RUN node /fetch-runtime.mjs /opt/runtime $RUNTIME_ARCHIVES
 
 FROM base
-# What the llama.cpp builds link against. Package managers have no use here.
-RUN apt-get update \
-  && apt-get install --yes --no-install-recommends libgomp1 libssl3t64 \
-  && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /opt/yarn-* \
+# What the llama.cpp builds link against, from Debian as it was on one day. Then out go the package
+# managers, which have no use here, and the logs, which differ with every build.
+ARG DEBIAN_SNAPSHOT=20261218T000000Z
+RUN rm -f /etc/apt/sources.list.d/* \
+  && for suite in "debian trixie" "debian-security trixie-security"; do \
+       set -- $suite; \
+       echo "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.pgp] http://snapshot.debian.org/archive/$1/$DEBIAN_SNAPSHOT $2 main"; \
+     done > /etc/apt/sources.list \
+  && apt-get -o Acquire::Retries=5 update \
+  && apt-get -o Acquire::Retries=5 install --yes --no-install-recommends libgomp1 libssl3t64 \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/cache/ldconfig/aux-cache /var/log/* \
+    /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /opt/yarn-* \
   && install -d -o node -g node -m 700 /data
 COPY --from=runtime /opt/runtime /opt/runtime
 COPY --from=app /app /app
-ENV NODE_ENV=production RUNTIME=llamacpp RUNTIME_DIR=/opt/runtime WORKER_HOME=/data
+# COPY_WEIGHTS: a link to a file mounted from the host would outlive the mount.
+ENV NODE_ENV=production RUNTIME=llamacpp RUNTIME_DIR=/opt/runtime WORKER_HOME=/data COPY_WEIGHTS=1
 VOLUME /data
 USER node
 WORKDIR /app

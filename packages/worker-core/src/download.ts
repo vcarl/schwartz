@@ -2,12 +2,13 @@
 import { existsSync, mkdirSync, renameSync, rmSync, statfsSync, statSync } from "node:fs"
 import { open as openFile } from "node:fs/promises"
 import { dirname } from "node:path"
+import { setTimeout } from "node:timers/promises"
 import type { ModelSpec } from "@schwartz/contracts"
 import { Effect } from "effect"
-import { FREE_MARGIN_BYTES } from "./doctor.ts"
 import { withdrawalMs } from "./llamacpp.ts"
 import { lockDownloads } from "./lock.ts"
-import { hashFile, knownModelSpecs, weightsPath } from "./weights.ts"
+import { isAddressRefused } from "./network.ts"
+import { FREE_MARGIN_BYTES, hashFile, knownModelSpecs, weightsPath } from "./weights.ts"
 
 const MAX_REDIRECTS = 10
 /** Nothing arriving for this long ends an attempt; the next one resumes. */
@@ -31,8 +32,8 @@ export interface DownloadOptions {
   readonly home: string
   readonly signal: AbortSignal
   readonly say: (text: string) => void
-  /** Replaced in tests, which have no HTTPS server. */
-  readonly fetch?: typeof globalThis.fetch
+  /** A `Network`'s: it checks every address and follows no redirect. */
+  readonly fetch: typeof globalThis.fetch
   readonly retryMs?: number
 }
 
@@ -51,7 +52,7 @@ export const missingWeights = (
   return missing
 }
 
-/** Follows redirects itself, since each hop must be HTTPS too. */
+/** Follows redirects itself: each hop must be HTTPS, and `fetch` checks its address. */
 const open = async (
   url: string,
   headers: Record<string, string>,
@@ -62,7 +63,12 @@ const open = async (
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     if (at.protocol !== "https:")
       throw new DownloadError(`${at.host} is not HTTPS; not downloading from it`, false)
-    const response = await fetch(at, { headers, signal, redirect: "manual" })
+    const { host } = at
+    const response = await fetch(at, { headers, signal, redirect: "manual" }).catch((e) => {
+      throw isAddressRefused(e)
+        ? new DownloadError(`${host} is not on the public internet; not downloading from it`, false)
+        : e
+    })
     const location = response.headers.get("location")
     if (response.status < 300 || response.status > 399 || location === null) return response
     await response.body?.cancel()
@@ -92,13 +98,13 @@ const attempt = async (source: Source, options: DownloadOptions): Promise<void> 
       )
 
     const stalled = new AbortController()
-    const timer = setTimeout(() => stalled.abort(), STALL_MS)
+    const timer = globalThis.setTimeout(() => stalled.abort(), STALL_MS)
     try {
       const response = await open(
         source.url,
         { "accept-encoding": "identity", ...(have > 0 ? { range: `bytes=${have}-` } : {}) },
         AbortSignal.any([signal, stalled.signal]),
-        options.fetch ?? globalThis.fetch,
+        options.fetch,
       )
       if (response.status !== 200 && response.status !== 206) {
         await response.body?.cancel()
@@ -181,8 +187,10 @@ export const downloadWeights = async (source: Source, options: DownloadOptions):
       if (partSize() > before + 2 ** 20) tries = 1
       if (!failure.retry || tries >= ATTEMPTS) throw failure
       options.say(`${failure.message}; trying again`)
-      await new Promise((resolve) => setTimeout(resolve, (options.retryMs ?? 2_000) * 2 ** tries))
-      options.signal.throwIfAborted()
+      // Ends at once when aborted: a ticket or a stop is waiting for us.
+      await setTimeout((options.retryMs ?? 2_000) * 2 ** tries, undefined, {
+        signal: options.signal,
+      })
     }
   }
 }

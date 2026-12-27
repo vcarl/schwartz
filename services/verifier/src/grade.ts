@@ -165,15 +165,21 @@ export const gradeNext = (
     })
     // After `sliceMs` this result yields: what is graded is kept, and the rest waits its turn,
     // behind every result that has waited longer (the oldest `worked` entry goes first).
+    // Re-reading what is graded already costs nothing: the deadline is checked only once a batch
+    // of new work has been done, so a huge result still moves forward on a slow host.
     const deadline = Date.now() + sliceMs
     const finished = yield* readResult(bytes, ANY_TICKET, (read) =>
       Effect.suspend(() => {
         if (graded.has(read.digest)) return Effect.void
         batch.push(read)
-        return batch.length >= CONCURRENCY ? flush : Effect.void
-      }).pipe(
-        Effect.flatMap(() => (Date.now() > deadline ? Effect.fail(new Slice()) : Effect.void)),
-      ),
+        return batch.length >= CONCURRENCY
+          ? flush.pipe(
+              Effect.flatMap(() =>
+                Date.now() > deadline ? Effect.fail(new Slice()) : Effect.void,
+              ),
+            )
+          : Effect.void
+      }),
     ).pipe(
       Effect.flatMap(() => flush),
       Effect.as(true),

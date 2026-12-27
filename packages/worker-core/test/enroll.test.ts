@@ -94,6 +94,7 @@ it("sends the token once, shows this key's six words and waits for the operator 
     outcome: "enrolled",
     workerId: stub.config.machine.workerId,
     operatorHandle: "ada",
+    already: false,
   })
   expect(stub.requests.filter((r) => r.kind === "enroll").map((r) => r.body["token"])).toEqual([
     token,
@@ -101,7 +102,7 @@ it("sends the token once, shows this key's six words and waits for the operator 
   expect(said.join("\n")).toContain(fingerprintWordsOf(stub.config.machine.pair.keyId).join("  "))
   expect(said.join("\n")).not.toContain("zoo  zoo")
   // Run again, it finds itself enrolled and does not spend a token.
-  expect(await go()).toMatchObject({ outcome: "enrolled" })
+  expect(await go()).toMatchObject({ outcome: "enrolled", already: true, operatorHandle: "ada" })
   expect(stub.kinds().filter((k) => k === "enroll")).toHaveLength(1)
 })
 

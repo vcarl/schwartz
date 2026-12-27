@@ -57,9 +57,9 @@ On Linux with NVIDIA, the `gpu` line must name your GPUs. If it does not, `docke
 3. Run it on the machine. It runs `doctor` first, then shows six words.
 4. Compare them with the six words in the console. **Confirm only if they are the same, in the same order.** If they differ, someone else used your command: discard that machine and start again.
 
-The command then says that the machine is enrolled. If it stops earlier, it says why and what to do; running it again never does harm.
+The command then says that the machine is enrolled, and to which account it belongs. If it stops earlier, it says why and what to do; running it again never does harm.
 
-A Mac that joins this way is marked *unattested*, like every Linux machine. It means the node takes your word for what the machine runs. It does not limit which jobs it gets.
+A Mac that joins this way is marked *unattested*, like every Linux machine. It means the node takes your word for what the machine runs. A job may require an attested machine; this one does not get those.
 
 ## Choose models
 
@@ -70,6 +70,8 @@ schwartz-worker weights pull                # download now, and watch the progre
 ```
 
 Choose only models that fit in memory. A stopped download continues where it was. If you skip `weights pull`, the running worker downloads chosen models while it has no job.
+
+If you already have a model's file, `schwartz-worker weights add <file>` uses it instead of downloading: linked on a Mac, copied into the worker's volume on Linux. For a model in several files, name the first.
 
 `schwartz-worker model drop <name>` forgets a model and deletes its files. Stop the worker first if it is using that model.
 
@@ -155,7 +157,9 @@ After a crash or a power cut the worker starts again, and continues the job it h
 ## What the worker can and cannot do
 
 - **It runs models, not other people's code.** A job is text for a model. What the model writes is sent back and never run on your machine.
-- **What it touches:** on Linux, a container without privileges that can write only to its own volume. On a Mac it is an ordinary program of your user, so it could read what you can; it reads its own checkout and data directory.
+- **What it touches:** on Linux, a container without privileges that can write only to its own volume, and sees a file of yours only when you name it to `weights add`, `model add` or `inspect`. On a Mac it is an ordinary program of your user, so it could read what you can; it reads its own checkout and data directory.
+- **Model files are the main risk.** The node's owner chooses which model files are offered, and llama.cpp, a large C++ program, reads them. A malicious file could exploit a bug in it. The digest proves only that you got the file the owner chose. On Linux an attack would start inside the container, which has no privileges but does have a network connection and your GPUs. On a Mac it would run with your user's rights and could read your files. Join only a node whose owner you trust that far, or give the worker a machine or a user account of its own.
+- **Where it connects:** to the node, to the node's storage and to the sources of your models, over HTTPS. If the node is on the internet, the worker refuses addresses inside your own network.
 - **What it downloads:** only models you chose, over HTTPS, each checked against the digest the node published. The node's owner picks which models are offered.
 - **What the node learns:** your IP address, the machine's processor, memory, GPUs and system version, which models it holds, how fast it is, and every answer it gives. Never your host name, user name or files: the worker refuses to send a result that contains them.
 - **What may become public:** nothing is published yet. Later, the node will publish its log of machines: your handle, and for each machine a short id and its hardware. Someone could recognize you from those together.
