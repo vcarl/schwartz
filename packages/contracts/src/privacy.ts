@@ -7,7 +7,7 @@
  * seeing the host, and honest answers mention `/home/user` or `git@github.com`, so outputs are
  * refused only for the caller's own identifiers. Intake has none, so it lets outputs through.
  */
-import type { ResultBody } from "./result.ts"
+import type { Execution, ResultBody, ResultHeader } from "./result.ts"
 
 /** `/Users/name`, `/home/name`, `C:\Users\name`. Not a URL path such as `example.org/home/x`. */
 const HOME_PATH = /(?<![\w.-])(?:[A-Za-z]:)?[\\/]{1,2}(?:Users|home)[\\/]{1,2}[^\s\\/"'<>]/i
@@ -43,29 +43,46 @@ const inWorkerText = (text: string, identifiers: ReadonlyArray<string>): string 
   return undefined
 }
 
-/**
- * Where a result holds private data, e.g. `execution 3 error: host path`. Never repeats the
- * data itself. `identifiers` are what only the caller knows: its hostname, user name and home.
- */
-export const privacyProblems = (
-  result: ResultBody,
+/** Private data in a header, e.g. `header.hardwareProfile.chip: email`. */
+export const headerPrivacyProblems = (
+  header: ResultHeader,
   identifiers: ReadonlyArray<string> = [],
 ): Array<string> => {
-  const problems: Array<string> = []
-  const report = (at: string, found: string | undefined) => {
-    if (found !== undefined) problems.push(`${at}: ${found}`)
+  const walk = (value: unknown, at: string): Array<string> => {
+    if (typeof value === "string") {
+      const found = inWorkerText(value, identifiers)
+      return found === undefined ? [] : [`${at}: ${found}`]
+    }
+    return typeof value === "object" && value !== null
+      ? Object.entries(value).flatMap(([k, v]) => walk(v, `${at}.${k}`))
+      : []
   }
-  const walk = (value: unknown, at: string): void => {
-    if (typeof value === "string") report(at, inWorkerText(value, identifiers))
-    else if (typeof value === "object" && value !== null)
-      for (const [k, v] of Object.entries(value)) walk(v, `${at}.${k}`)
-  }
-  walk(result.header, "header")
-  result.executions.forEach((e, i) => {
-    report(`execution ${i} output`, inModelText(e.output, identifiers))
-    report(`execution ${i} reasoning`, inModelText(e.reasoning ?? "", identifiers))
-    report(`execution ${i} rawOutput`, inModelText(e.rawOutput, identifiers))
-    report(`execution ${i} error`, inWorkerText(e.error ?? "", identifiers))
-  })
-  return problems
+  return walk(header, "header")
 }
+
+/** Private data in one execution, e.g. `execution 3 error: host path`. */
+export const executionPrivacyProblems = (
+  e: Execution,
+  index: number,
+  identifiers: ReadonlyArray<string> = [],
+): Array<string> =>
+  Object.entries({
+    output: inModelText(e.output, identifiers),
+    reasoning: inModelText(e.reasoning ?? "", identifiers),
+    rawOutput: inModelText(e.rawOutput, identifiers),
+    error: inWorkerText(e.error ?? "", identifiers),
+  }).flatMap(([field, found]) =>
+    found === undefined ? [] : [`execution ${index} ${field}: ${found}`],
+  )
+
+/**
+ * Where a result holds private data. Never repeats the data itself. `identifiers` are what only
+ * the caller knows: its hostname, user name and home.
+ */
+export const privacyProblems = (
+  { header, executions }: ResultBody,
+  identifiers: ReadonlyArray<string> = [],
+): Array<string> => [
+  ...headerPrivacyProblems(header, identifiers),
+  ...executions.flatMap((e, i) => executionPrivacyProblems(e, i, identifiers)),
+]

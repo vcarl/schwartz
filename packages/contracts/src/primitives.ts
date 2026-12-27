@@ -8,7 +8,7 @@ export const LIMITS = {
   /** One input blob or model spec. */
   blobBytes: 1024 * 1024,
   /** A whole result body, whatever its ticket allows. */
-  resultBytes: 32 * 1024 * 1024,
+  resultBytes: 128 * 1024 * 1024,
   inputs: 2_000,
   samples: 100,
   executions: 10_000,
