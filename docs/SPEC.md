@@ -123,8 +123,8 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 3.10 Operators' privacy
 
-- **Mechanism.** Results carry no hostname, user name, file path or email; intake refuses any that do. The public record names an operator by handle and a worker by a short id; legal identity is never published and stays with the identity provider and the coordinator's private record and keyed hash.
-- **Proves.** Published data never contains the fields above.
+- **Mechanism.** Nothing a worker writes into a result holds a hostname, user name, file path or email; intake refuses any that does. Model output may mention paths and emails, because the model never sees the machine it runs on; the worker still refuses to seal output holding its own hostname, user name or home directory. The public record names an operator by handle and a worker by a short id; legal identity is never published and stays with the identity provider and the coordinator's private record and keyed hash.
+- **Proves.** The parts of published data that workers write never contain the fields above.
 - **Doesn't prove.** That an operator cannot be identified from their handle, region and hardware together.
 
 ## 4. Trust model v1: deter and detect
@@ -179,6 +179,8 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 - The owner's CI builds each runtime per backend (llama.cpp for Metal, CUDA, ROCm, Vulkan, CPU; MLX) from a pinned source commit, with signed build provenance (GitHub artifact attestations).
 - The **runtime manifest** lists each build: runtime family, version, backend, source commit, artifact digest, provenance digest. Each entry is logged when added and when withdrawn.
+- A build is a directory. Its artifact digest is the SHA-256 of its canonical manifest: the sorted list of each file's relative path and SHA-256. A worker computes it from the files it is about to launch and refuses a build that is not the ticket's.
+- Until the owner's CI builds exist, the owner may list an unmodified upstream release by digest, with no provenance.
 - macOS: builds ship inside the Mac app. Linux: the worker image bundles its builds, and the image digest is itself on the manifest.
 - A **runtime class** is (runtime family, version, backend, weights format). It is the unit of tolerance calibration and of same-class replicas.
 
@@ -308,7 +310,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 
 1. **Worker → coordinator.** Everything a worker sends is hostile input: decoded with strict schemas, size-limited, checked against the ticket and registry. Workers have outbound HTTPS only; no inbound port.
 2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, checks the bytes it read and writes those same bytes to their content address, so a later overwrite of the upload changes nothing. Workers read inputs only through presigned GET URLs. Nothing under `incoming/` is ever served.
-3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback: a sandbox failure is a `scorer_error` grade.
+3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback. A grade is written only when the answer's code started, its whole output was received, and the container runtime confirms that it ended by itself or at one of the sandbox's own limits. A failure before the code starts is an outage: it is retried for as long as it lasts and never counts against the answer. A failure after that is retried, and becomes a `scorer_error` grade after 5 tries.
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
 6. **Owner → coordinator.** The owner is an operator with the `owner` role. Owner actions (adding model specs, releases, runtime builds, confirming revocations) are logged.
@@ -323,7 +325,7 @@ The coordinator runs these on every submitted result, in order. A submission tha
 4. The result body hashes to its digest, has canonical bytes, and its header's ticket digest, model spec digest, worker id and hardware id equal the ticket's and the registry's.
 5. The runtime digest is on the manifest; the weights digests equal the model spec's.
 6. Every requested input and sample is present exactly once; every execution's input digest and seed equal the ticket's; every `requestDigest` equals the digest of the request the coordinator rebuilds from the input blob, model spec and seed (§5.6).
-7. No host path, hostname, user name or email anywhere in the result.
+7. No host path, hostname, user name or email in the header or in any error text. Model output is not checked at intake: an honest answer may contain a path or an email.
 8. Timestamps lie within the lease; telemetry is present and well-formed.
 9. Replay: no ticket, result or execution digest already accepted.
 
@@ -354,14 +356,14 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 
 ### 5.6 Worker internals
 
-- **One job at a time.** A worker holds at most one lease. It keeps the runtime for the current model spec warm between jobs and restarts it only when the next ticket names another model spec or runtime build.
-- **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a process-level safety net that kills the process group if the daemon dies without running finalizers.
-- **Template check.** At boot the worker renders the model spec's chat template through the runtime and compares its digest with `chatTemplateDigest`; a mismatch fails the ticket with a reason before any input runs.
+- **One job at a time.** A worker holds at most one lease, and one daemon at a time uses a worker home. A model spec whose files or template are not the ones it names is no longer advertised until its files change or the daemon restarts. After any other failure to load, it is advertised again after 10 minutes, doubling with each further failure up to a day. The daemon logs both. It keeps the runtime for the current model spec warm between jobs and restarts it only when the next ticket names another model spec or runtime build.
+- **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a watchdog process that stops the runtime when the daemon dies without running finalizers, however it dies. When the runtime crashes, times out or fails to give a usable answer during an execution, the worker restarts it, runs that execution again and records nothing; after three such failures in a row it releases the ticket with a reason naming the input and the failure, so only a request the runtime refuses (HTTP 4xx) becomes an execution error.
+- **Template check.** At boot the worker renders the model spec's chat template through the runtime and compares its digest with `chatTemplateDigest`, the SHA-256 of the template without one trailing newline (Jinja ignores it, and runtimes differ on reporting it); a mismatch fails the ticket with a reason before any input runs.
 - **Request bytes.** The worker builds every request in one function and records `requestDigest` over the exact bytes sent. That function lives in `packages/contracts`, so the coordinator rebuilds the same request at intake and requires the same digest (intake check 6). The check catches a worker that builds requests wrongly; a dishonest worker can still report the right digest.
 - **Weights.** Weights live in a worker-owned cache keyed by digest. The worker hashes files when they enter the cache and again on every load (streamed, before the runtime opens them); the load-time digest is what the result header records.
 - **MLX on macOS.** The Mac app bundles a relocatable Python with a pinned MLX and `mlx-lm`, signed inside the app like the llama.cpp builds. Its digest is the bundle directory's manifest digest.
-- **Resume.** Executions append to an open result file under the ticket digest. After a crash the daemon resumes the open file if its ticket is still live, and discards it if not. Only sealed results are uploaded.
-- **Privacy.** The worker strips nothing after the fact: it never writes host paths, names or user data into a result in the first place, and refuses to seal one that contains them.
+- **Resume.** Executions append to an open result file under the ticket digest, each one flushed to disk before the next starts. After a crash the daemon polls; the coordinator returns the same ticket while its lease is live, and the daemon keeps every complete execution in the file, drops a torn last line and runs the rest. A file whose ticket is no longer live is discarded. Only sealed results are uploaded.
+- **Privacy.** The worker strips nothing after the fact: it never writes host paths, names or user data into a result in the first place, and refuses to seal one that contains them. In model output it looks only for its own home directory, hostname and user name, and skips any of them that is, or for the home directory ends in, an ordinary word (`root`, `ubuntu`, `admin`), which honest answers contain. It checks each execution as it finishes, not after the last one.
 - **Preflight.** `worker doctor` runs every check a ticket would need (runtime builds present and on the manifest, GPU and driver visible, weights cache readable, clock skew under 30 seconds, coordinator reachable) and prints one report naming every fix. Enrollment runs it first.
 
 ### 5.7 Workload interface (the agentic hook)

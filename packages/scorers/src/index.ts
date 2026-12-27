@@ -1,31 +1,53 @@
 import { digestOf } from "@schwartz/contracts"
 import type { ScorerConfig } from "@schwartz/contracts/job-file"
 import { Effect } from "effect"
+import { scoreCodeExec } from "./code-exec.ts"
+import { scoreExactMatch } from "./exact-match.ts"
+import { SANDBOX_IMAGE, type SandboxUnavailable } from "./sandbox.ts"
 import type { PromptScore } from "./score-result.ts"
 
 export { scoreExactMatch } from "./exact-match.ts"
+export { removeLeftovers, SANDBOX_IMAGE, SandboxUnavailable } from "./sandbox.ts"
 export type { PromptScore } from "./score-result.ts"
 
 /**
  * SPEC §7.1: bump this whenever any scorer's behavior changes. `rules.test.ts` pins the digest
  * of a fixed config, so a change without a bump fails the build.
  */
-export const SCORING_RULES_VERSION = 2
+export const SCORING_RULES_VERSION = 3
 
-/** SPEC §7.1: digest of {scorer config, scoring rules version, sandbox image digest}. M0 has no sandbox. */
+/** SPEC §7.1: digest of {scorer config, scoring rules version, sandbox image digest}. */
 export const scorerDigest = (config: ScorerConfig): string =>
-  digestOf({ config, scoringRulesVersion: SCORING_RULES_VERSION, sandboxImageDigest: null })
+  digestOf({
+    config,
+    scoringRulesVersion: SCORING_RULES_VERSION,
+    sandboxImageDigest: config.kind === "code-exec" ? SANDBOX_IMAGE : null,
+  })
 
 /**
- * M0's exact-match config names no pattern, so the trimmed output is compared with the trimmed
- * expected answer as is. (The ported scorer strips commas from what it extracts, which would
- * misgrade answers that contain them.)
+ * Without `extract`, the trimmed output is compared with the trimmed expected answer as is (the
+ * ported scorer strips commas from what it extracts, which would misgrade answers that contain
+ * them). Fails only with `SandboxUnavailable`: the caller must wait and retry, not grade.
  */
-export const score = (output: string, config: ScorerConfig): Effect.Effect<PromptScore> =>
-  Effect.sync(() => {
+export const score = (
+  output: string,
+  config: ScorerConfig,
+): Effect.Effect<PromptScore, SandboxUnavailable> => {
+  if (config.kind === "code-exec") return scoreCodeExec(output, config.testCode, config.timeoutMs)
+  if (config.extract !== undefined)
+    return scoreExactMatch(output, {
+      expected: config.expected,
+      extract: config.extract,
+      ...(config.ignoreCase === undefined ? {} : { ignoreCase: config.ignoreCase }),
+      ...(config.aliases === undefined ? {} : { aliases: config.aliases }),
+    })
+  return Effect.sync(() => {
     const got = output.trim()
-    const want = config.expected.trim()
-    return got === want
+    const norm =
+      config.ignoreCase === true ? (t: string) => t.trim().toLowerCase() : (t: string) => t.trim()
+    const ok = [config.expected, ...(config.aliases ?? [])].some((e) => norm(e) === norm(got))
+    return ok
       ? { kind: "prompt", score: 1, details: `correct: ${got}` }
-      : { kind: "prompt", score: 0, details: `expected ${want}, got ${got}` }
+      : { kind: "prompt", score: 0, details: `expected ${config.expected.trim()}, got ${got}` }
   })
+}

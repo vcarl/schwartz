@@ -21,6 +21,7 @@ import { SqlClient } from "effect/sql"
 import { afterAll, beforeAll, expect, it } from "vitest"
 import {
   client,
+  execCli,
   iso,
   jobFor,
   newModel,
@@ -158,6 +159,19 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
     expect(everything).not.toContain(secret)
 })
 
+it("`job add` warns when full-length answers would not fit in a result, and queues the job", async () => {
+  const add = async (samples: number, maxTokens: number) => {
+    const model = { ...newModel(), maxTokens }
+    await cli("model", "add", file(model))
+    const { stdout, stderr } = await execCli(env, "job", "add", file(jobFor(model, { samples })))
+    expect(JSON.parse(stdout)).toEqual({ jobId: expect.any(String) })
+    return stderr
+  }
+  // Two items: 2 x 6 x 65,536 x 160 bytes is 120 MiB; with 7 samples it is 140.
+  expect(await add(6, 65_536)).toBe("")
+  expect(await add(7, 65_536)).toContain("about 140 MiB, and the limit is 128 MiB")
+})
+
 it("refuses every request that is not signed by a key in good standing (SPEC §6.8)", async () => {
   const model = newModel()
   const worker = newWorker(node, model)
@@ -200,6 +214,8 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
     "model-spec-added",
     "runtime-build-added",
     "receipt",
+    "model-spec-added",
+    "model-spec-added",
     "worker-enrolled",
     "key-revoked",
   ])

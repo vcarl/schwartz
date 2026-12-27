@@ -457,7 +457,11 @@ layer(Live)("tickets and intake", (it) => {
       }),
     ],
     ["a missing execution", "executions", (b) => ({ ...b, executions: b.executions.slice(1) })],
-    ["an email", "privacy", first(() => ({ output: "write to someone@gmail.com" }))],
+    [
+      "an email in an error",
+      "privacy",
+      first(() => ({ finishReason: "error", error: "ask someone@gmail.com" })),
+    ],
     ["a start before the lease", "timing", header({ startedAt: "1969-01-01T00:00:00.000Z" })],
     ["an end in the future", "timing", header({ finishedAt: "2099-01-01T00:00:00.000Z" })],
     ["no timing", "timing", first(() => ({ timing: noTiming }))],
@@ -497,6 +501,17 @@ layer(Live)("tickets and intake", (it) => {
         expect(receipt).toMatchObject({ verdict: "rejected", failedCheck: "body" })
         yield* elapse(600)
       }
+    }),
+  )
+
+  it.effect("a body broken at its end fails check 4, whatever its first execution did", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(1, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const body = first(() => ({ requestDigest: other }))(run(ticket, model, iso(yield* now)))
+      const cut = encodeResult(body).bytes.subarray(0, -1)
+      const receipt = yield* submit(worker, ticket, body, cut)
+      expect(receipt).toMatchObject({ failedCheck: "body", reason: "last line has no newline" })
     }),
   )
 

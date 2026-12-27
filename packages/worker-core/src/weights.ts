@@ -1,0 +1,128 @@
+/** What a worker holds on disk: weights, model specs and a runtime build, all by digest (SPEC §4.5, §5.6). */
+import { createHash } from "node:crypto"
+import {
+  createReadStream,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { join, sep } from "node:path"
+import { pipeline } from "node:stream/promises"
+import {
+  canonicalBytes,
+  decodeCanonical,
+  decodeStrict,
+  digestOf,
+  LIMITS,
+  ModelSpec,
+} from "@schwartz/contracts"
+import { Effect } from "effect"
+
+export const hashFile = async (path: string): Promise<string> => {
+  const hash = createHash("sha256")
+  await pipeline(createReadStream(path, { highWaterMark: 1024 * 1024 }), hash)
+  return hash.digest("hex")
+}
+
+/**
+ * A runtime build's artifact digest: the digest of `[{path, sha256}, ...]` sorted by path (SPEC §4.5).
+ * `within` limits it to these directories. A symlink counts as a file with its target's content, and its target must be inside the build.
+ */
+export const buildDigest = async (
+  dir: string,
+  within: ReadonlyArray<string> = ["."],
+): Promise<string> => {
+  const root = realpathSync(dir)
+  const paths = within
+    .flatMap((sub) => readdirSync(join(root, sub), { recursive: true, withFileTypes: true }))
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => join(entry.parentPath, entry.name).slice(root.length + 1))
+    .map((path) => path.split(sep).join("/"))
+    .sort((a, b) => (a < b ? -1 : 1))
+  if (paths.length === 0) throw new Error("the runtime build is empty")
+  const files: Array<{ path: string; sha256: string }> = []
+  for (const path of paths) {
+    const real = realpathSync(join(root, path))
+    if (!real.startsWith(root + sep)) throw new Error(`${path} points outside the runtime build`)
+    if (!statSync(real).isFile()) throw new Error(`${path} is not a file`)
+    files.push({ path, sha256: await hashFile(real) })
+  }
+  return digestOf(files)
+}
+
+/** Tells a file from a changed one without reading it: size, modification time and inode. */
+export const fileStamp = (path: string): string => {
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+  return stat === undefined ? "missing" : `${stat.size} ${stat.mtimeNs} ${stat.ino}`
+}
+
+export const modelSpecPath = (home: string, digest: string) =>
+  join(home, "models", `${digest}.json`)
+export const weightsPath = (home: string, digest: string) => join(home, "weights", digest)
+
+/** Links a file into the cache under its digest. Nothing is copied. */
+export const addWeights = async (home: string, file: string): Promise<string> => {
+  const real = realpathSync(file)
+  const digest = await hashFile(real)
+  const target = weightsPath(home, digest)
+  mkdirSync(join(home, "weights"), { recursive: true, mode: 0o700 })
+  if (existsSync(target) && realpathSync(target) === real) return digest
+  // The link may be there and dangle, or name a file that has changed since.
+  rmSync(target, { force: true })
+  try {
+    linkSync(real, target)
+  } catch {
+    symlinkSync(real, target)
+  }
+  return digest
+}
+
+/** Tells the worker about a model spec, so that it can advertise it. */
+export const addModelSpec = async (home: string, file: string): Promise<string> => {
+  if (statSync(file).size > LIMITS.blobBytes) throw new Error("the model spec is too large")
+  const spec = await Effect.runPromise(
+    decodeStrict(ModelSpec)(JSON.parse(readFileSync(file, "utf8"))),
+  )
+  const digest = digestOf(spec)
+  const dir = join(home, "models")
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const path = modelSpecPath(home, digest)
+  writeFileSync(`${path}.tmp`, canonicalBytes(spec))
+  renameSync(`${path}.tmp`, path)
+  return digest
+}
+
+const decodeSpec = decodeCanonical(ModelSpec, LIMITS.blobBytes)
+
+/** Digests of the known specs that name this runtime build and whose weights are in the cache. */
+export const heldModelSpecs = (
+  home: string,
+  runtimeFamily: string,
+  runtimeBuild: string,
+): ReadonlyArray<string> => {
+  const dir = join(home, "models")
+  if (!existsSync(dir)) return []
+  return readdirSync(dir)
+    .filter((name) => /^[0-9a-f]{64}\.json$/.test(name))
+    .filter((name) => {
+      const spec = Effect.runSync(Effect.option(decodeSpec(readFileSync(join(dir, name)))))
+      return (
+        spec._tag === "Some" &&
+        `${digestOf(spec.value)}.json` === name &&
+        spec.value.runtimeFamily === runtimeFamily &&
+        spec.value.runtimeBuilds.includes(runtimeBuild) &&
+        // ponytail: one GGUF file per model; split weights need their original names to load.
+        spec.value.weightsDigests.length === 1 &&
+        spec.value.weightsDigests.every((digest) => existsSync(weightsPath(home, digest)))
+      )
+    })
+    .map((name) => name.slice(0, 64))
+}

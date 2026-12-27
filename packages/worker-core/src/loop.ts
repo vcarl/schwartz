@@ -1,4 +1,5 @@
 /** The ticket loop (SPEC §4.6, §5.6): poll, check, run, seal, upload, finalize. */
+import { existsSync } from "node:fs"
 import {
   type Assignment,
   digestOf,
@@ -8,15 +9,30 @@ import {
 } from "@schwartz/contracts"
 import { Data, Effect, Ref } from "effect"
 import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
+import { lockHome } from "./lock.ts"
 import type { Machine } from "./machine.ts"
+import { discardOthers, openPath, readSealed, writeSealed } from "./open-result.ts"
 import { Runtime } from "./runtime.ts"
-import { execute, fetchInputs, Refuse, seal, Untrusted, verifyAssignment } from "./ticket.ts"
+import {
+  boundsOf,
+  execute,
+  fetchInputs,
+  onDisk,
+  Refuse,
+  seal,
+  Untrusted,
+  verifyAssignment,
+} from "./ticket.ts"
 
 export interface WorkerConfig {
   readonly machine: Machine
+  /** `WORKER_HOME`, where the open result is kept (SPEC §5.6). */
+  readonly home: string
   readonly coordinatorUrl: string
   readonly coordinatorPublicKey: string
   readonly pollSeconds: number
+  /** For tests of resume: abort the process after it has run this many executions. 0 = never. */
+  readonly crashAfter: number
 }
 
 /** What happened to one ticket. */
@@ -42,13 +58,15 @@ const leased = <A, E, R>(
   ticketDigest: string,
   progress: Ref.Ref<number>,
   finalizing: Ref.Ref<boolean>,
+  resuming: boolean,
   work: Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
     const expiresAt = Date.parse(ticket.expiresAt)
     const first = yield* retried(
       coordinator.heartbeat(ticketDigest, 0),
-      Date.parse(ticket.acceptBy),
+      // A resumed ticket was accepted before the crash: only its lease and expiry still count.
+      resuming ? expiresAt : Date.parse(ticket.acceptBy),
       "first heartbeat",
     ).pipe(Effect.mapError(() => new LeaseLost()))
     const beats = (until: number, failures: number): Effect.Effect<never, LeaseLost> =>
@@ -97,7 +115,7 @@ export const handleAssignment = (
       config.coordinatorPublicKey,
       runtime.ref.artifactDigest,
       runtime.ref.family,
-      runtime.modelSpecs,
+      runtime.modelSpecs(),
     ).pipe(Effect.result)
     if (verified._tag === "Failure" && verified.failure instanceof Untrusted)
       return dropped(verified.failure.reason)
@@ -112,12 +130,23 @@ export const handleAssignment = (
       return { outcome: "released", ticketId, reason: verified.failure.reason }
     }
 
+    // Only this ticket is live, so any other open result can never be sent (SPEC §5.6).
+    const path = openPath(config.home, ticketDigest)
+    yield* Effect.sync(() => discardOthers(config.home, ticketDigest))
+    const resuming = existsSync(path)
+    const sealedEarlier = yield* readSealed(path, ticketDigest, boundsOf(assignment))
+
     const progress = yield* Ref.make(0)
     const finalizing = yield* Ref.make(false)
-    const run = Effect.gen(function* () {
+    const work = Effect.gen(function* () {
       const inputs = yield* fetchInputs(coordinator, assignment)
-      const body = yield* execute(assignment, inputs, machine, ticketDigest, progress)
+      const body = yield* execute(assignment, inputs, config, ticketDigest, progress)
       const sealed = yield* seal(body, machine, assignment)
+      yield* onDisk(() => writeSealed(path, sealed.bytes))
+      return sealed
+    })
+    const run = Effect.gen(function* () {
+      const sealed = sealedEarlier ?? (yield* work)
       const deadline = Date.parse(ticket.expiresAt)
       // An upload URL that fails (it may have expired) is replaced by asking for a new one.
       // A URL refused again and again is not about the URL: release rather than retry for hours.
@@ -141,7 +170,7 @@ export const handleAssignment = (
         kind: "result" as const,
         ticketDigest,
         resultDigest: sealed.digest,
-        executionCount: body.executions.length,
+        executionCount: ticket.inputs.length * ticket.samples,
         machineKeyId: machine.pair.keyId,
         signedAt: new Date().toISOString(),
       })
@@ -154,7 +183,15 @@ export const handleAssignment = (
       return { outcome: "receipt", ticketId, receipt } as const
     })
 
-    const result = yield* leased(coordinator, ticket, ticketDigest, progress, finalizing, run).pipe(
+    const result = yield* leased(
+      coordinator,
+      ticket,
+      ticketDigest,
+      progress,
+      finalizing,
+      resuming,
+      run,
+    ).pipe(
       Effect.catch((e): Effect.Effect<Outcome> => {
         if (e instanceof Refuse)
           return release(e.reason).pipe(
@@ -165,15 +202,23 @@ export const handleAssignment = (
           return Effect.succeed(dropped("lease lost"))
         return Effect.succeed(dropped(`${e._tag}: giving up; the lease will lapse`))
       }),
-      Effect.onInterrupt(() => release("worker shutting down")),
+      // The ticket ends here either way. Only a crash leaves its file for the next run.
+      Effect.tap(() => Effect.sync(() => discardOthers(config.home, null))),
+      Effect.onInterrupt(() =>
+        release("worker shutting down").pipe(
+          Effect.andThen(Effect.sync(() => discardOthers(config.home, null))),
+        ),
+      ),
     )
     yield* log("ticket finished", { ticketId, outcome: result.outcome })
     return result
   })
 
 /** One poll. Null when nothing is assigned or the coordinator cannot be reached. */
-const pollOnce = (coordinator: Coordinator) =>
+const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
   retried(coordinator.poll, Date.now() + 30_000, "poll").pipe(
+    // No ticket is live, so no open result can be resumed. An unanswered poll proves nothing.
+    Effect.tap((a) => Effect.sync(() => a === null && discardOthers(config.home, null))),
     Effect.tapError((e) => Effect.logWarning(`poll failed: ${e._tag}`)),
     Effect.catch(() => Effect.succeed(null)),
   )
@@ -181,6 +226,7 @@ const pollOnce = (coordinator: Coordinator) =>
 /** Polls once and handles the ticket it gets, if any. */
 export const runOnce = (config: WorkerConfig) =>
   Effect.gen(function* () {
+    yield* lockHome(config.home)
     const runtime = yield* Runtime
     const coordinator = yield* makeCoordinator(
       config.machine,
@@ -188,13 +234,14 @@ export const runOnce = (config: WorkerConfig) =>
       runtime.ref.artifactDigest,
       runtime.modelSpecs,
     )
-    const assignment = yield* pollOnce(coordinator)
+    const assignment = yield* pollOnce(config, coordinator)
     return assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
-  })
+  }).pipe(Effect.scoped)
 
 /** Polls until interrupted. SIGTERM interrupts it: a held ticket is released first. */
 export const runForever = (config: WorkerConfig) =>
   Effect.gen(function* () {
+    yield* lockHome(config.home)
     const runtime = yield* Runtime
     const coordinator = yield* makeCoordinator(
       config.machine,
@@ -203,7 +250,7 @@ export const runForever = (config: WorkerConfig) =>
       runtime.modelSpecs,
     )
     while (true) {
-      const assignment = yield* pollOnce(coordinator)
+      const assignment = yield* pollOnce(config, coordinator)
       // Only an accepted receipt may poll again at once: a released or dropped job comes straight
       // back, and would burn its attempts (SPEC §4.6).
       const done =
@@ -211,4 +258,4 @@ export const runForever = (config: WorkerConfig) =>
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
         yield* Effect.sleep(config.pollSeconds * 1000)
     }
-  })
+  }).pipe(Effect.scoped)

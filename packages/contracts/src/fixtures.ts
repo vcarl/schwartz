@@ -103,3 +103,25 @@ export const fakeCompletion = (request: Uint8Array): FakeCompletion => {
     },
   }
 }
+
+/**
+ * One code item and one exact-match item, one sample each. The fake runtime answers neither
+ * with code, so a correct verifier grades the code item 0 and the repeat item 1.
+ */
+export const fakeCodeJobFile: JobFile = {
+  ...fakeJobFile,
+  requesterReference: "fake-code-job-1",
+  samples: 1,
+  items: [
+    {
+      key: "fake-code/add",
+      input: ask("Write a Python function add(a, b) that returns their sum."),
+      scorer: { kind: "code-exec", language: "python", testCode: "assert add(2, 3) == 5\n" },
+    },
+    {
+      key: "fake-code/repeat",
+      input: ask("Repeat this word: tangerine"),
+      scorer: { kind: "exact-match", expected: "tangerine" },
+    },
+  ],
+}

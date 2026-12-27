@@ -1,7 +1,13 @@
 /** Grading (SPEC §5.1, §7.2): the verifier reads stored results and writes append-only grades. */
 
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
-import { decodeResult, digestBytes, LIMITS } from "@schwartz/contracts"
+import {
+  ANY_TICKET,
+  digestBytes,
+  LIMITS,
+  type ReadExecution,
+  readResult,
+} from "@schwartz/contracts"
 import { JobItemRow } from "@schwartz/db-schema"
 import { score, scorerDigest } from "@schwartz/scorers"
 import { Data, Effect, Schema } from "effect"
@@ -12,6 +18,18 @@ export class Ungradable extends Data.TaggedError("Ungradable")<{
   readonly resultDigest: string
   readonly reason: string
 }> {}
+
+/**
+ * The container runtime is out: this result waits for a later pass while the others go on. Not a
+ * failure of the result (SPEC §5.2 boundary 3).
+ */
+export class Outage extends Data.TaggedError("Outage")<{
+  readonly resultDigest: string
+  readonly reason: string
+}> {}
+
+/** Containers started at once for one result. */
+const CONCURRENCY = 4
 
 const decodeItem = Schema.decodeUnknownEffect(JobItemRow)
 
@@ -61,10 +79,6 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
     )
     if (digestBytes(bytes) !== resultDigest)
       return yield* bad("stored bytes hash to something else")
-    const result = yield* decodeResult(bytes).pipe(
-      Effect.mapError((e) => bad(`undecodable: ${e.message}`)),
-    )
-
     const items = new Map<string, JobItemRow>()
     for (const row of yield* sql`SELECT * FROM job_items WHERE job_id = ${jobId}`) {
       const item = yield* decodeItem(row).pipe(Effect.mapError(() => bad("unreadable job item")))
@@ -76,36 +90,57 @@ export const gradeNext = (skip: ReadonlySet<string>) =>
       }>`SELECT digest FROM executions WHERE ticket_id = ${ticketId}`).map((e) => e.digest),
     )
 
-    const rows: Array<Record<string, unknown>> = []
-    for (const [i, execution] of result.executions.entries()) {
-      const digest = result.executionDigests[i] as string
+    // Executions graded earlier (a pass cut short by an outage) are not run again.
+    const graded = new Set(
+      (yield* sql<{ executionDigest: string }>`
+        SELECT g.execution_digest FROM grades g JOIN executions e ON e.digest = g.execution_digest
+        WHERE e.ticket_id = ${ticketId}`).map((g) => g.executionDigest),
+    )
+
+    // Each grade is committed as it is made, so a long or interrupted result keeps its progress.
+    const grade = Effect.fnUntraced(function* ({ execution, digest, index }: ReadExecution) {
       const item = items.get(execution.inputDigest)
       if (!known.has(digest) || item === undefined)
-        return yield* bad(`execution ${i} is not in the replay index or has no item`)
+        return yield* bad(`execution ${index} is not in the replay index or has no item`)
       // An execution with an error scores 0 (SPEC §7.2); never reaches a scorer.
-      const graded =
+      const result =
         execution.error !== null
           ? { score: 0, details: `execution error: ${execution.error}` }
-          : yield* score(execution.output, item.scorer)
-      rows.push({
+          : yield* score(execution.output, item.scorer).pipe(
+              Effect.catchTag("SandboxUnavailable", (e) =>
+                Effect.fail(new Outage({ resultDigest, reason: e.reason })),
+              ),
+            )
+      yield* sql`INSERT INTO grades ${sql.insert({
         executionDigest: digest,
         scorerDigest: scorerDigest(item.scorer),
-        score: graded.score,
+        score: result.score,
         detail: safeDetail(
-          "failure" in graded && graded.failure
-            ? `${graded.failure}: ${graded.details}`
-            : graded.details,
+          "failure" in result && result.failure
+            ? `${result.failure}: ${result.details}`
+            : result.details,
         ),
         gradedAt: new Date(),
-      })
-    }
-    yield* Effect.forEach(
-      rows,
-      (row) => sql`INSERT INTO grades ${sql.insert(row)} ON CONFLICT DO NOTHING`,
-      { discard: true },
+      })} ON CONFLICT DO NOTHING`.pipe(
+        Effect.catchIf(causedByData, (e) => Effect.fail(bad(`grades refused: ${e.message}`))),
+      )
+    })
+    // One batch in memory at a time: a result can be too large to decode whole.
+    let batch: Array<ReadExecution> = []
+    const flush = Effect.suspend(() => {
+      const run = batch
+      batch = []
+      return Effect.forEach(run, grade, { concurrency: CONCURRENCY, discard: true })
+    })
+    yield* readResult(bytes, ANY_TICKET, (read) =>
+      Effect.suspend(() => {
+        if (graded.has(read.digest)) return Effect.void
+        batch.push(read)
+        return batch.length >= CONCURRENCY ? flush : Effect.void
+      }),
     ).pipe(
-      sql.withTransaction,
-      Effect.catchIf(causedByData, (e) => Effect.fail(bad(`grades refused: ${e.message}`))),
+      Effect.flatMap(() => flush),
+      Effect.catchTag("DecodeError", (e) => Effect.fail(bad(`undecodable: ${e.message}`))),
     )
     return true
   })
@@ -131,8 +166,11 @@ export const drain = (failures: Map<string, number>, retryAfterMs: number) =>
         continue
       }
       const e = outcome.failure
-      if (!(e instanceof Ungradable)) return yield* Effect.fail(e)
-      process.stderr.write(`ungradable result ${e.resultDigest}: ${e.reason}\n`)
+      if (!(e instanceof Ungradable) && !(e instanceof Outage)) return yield* Effect.fail(e)
+      process.stderr.write(
+        `${e instanceof Outage ? "sandbox outage, set aside" : "ungradable"} result ${e.resultDigest}: ${e.reason}\n`,
+      )
+      // An outage also counts as failed: the result is not fully graded, and `--once` says so.
       failures.set(e.resultDigest, Date.now())
       failed++
     }

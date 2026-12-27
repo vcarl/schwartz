@@ -15,6 +15,7 @@ import {
   type InputBlob,
   LIMITS,
   ModelSpec,
+  readResult,
   SchwartzApi,
   signObject,
   Ticket,
@@ -183,6 +184,34 @@ describe("result body (SPEC §6.2)", () => {
       }),
   )
 
+  it.effect("hands executions over one at a time, and refuses long lines and many keys", () =>
+    Effect.gen(function* () {
+      const bounds = { executions: 2, maxTokens: 64 }
+      const seen: Array<string> = []
+      const read = (b: Uint8Array) =>
+        readResult(b, bounds, ({ execution, digest: d, index }) =>
+          Effect.sync(() => {
+            expect(execution).toEqual(resultBody.executions[index])
+            seen.push(d)
+          }),
+        )
+      expect(yield* read(bytes)).toEqual({
+        header: resultBody.header,
+        digest: resultDigest,
+        executionCount: 2,
+      })
+      expect(seen).toEqual(resultBody.executions.map(digestOf))
+      const line = (text: string) => encode(`${lines[0]}\n${text}\n`)
+      const keyed = `{${Array.from({ length: 300 }, (_, i) => `"k${i}":0`).join(",")}}`
+      expect((yield* Effect.flip(read(line(keyed)))).message).toContain("too many values")
+      const long = `{"output":"${"a".repeat(100_000)}"}`
+      expect((yield* Effect.flip(read(line(long)))).message).toBe("execution 0: line too long")
+      // The caller's own failure stops the read.
+      const stop = readResult(bytes, bounds, () => Effect.fail("enough" as const))
+      expect(yield* Effect.flip(stop)).toBe("enough")
+    }),
+  )
+
   it.effect("refuses counts and timings no runtime could report", () =>
     Effect.gen(function* () {
       for (const [field, value] of [
@@ -219,7 +248,7 @@ describe("request building (SPEC §5.6)", () => {
   it("is pinned byte for byte", () => {
     const { bytes, digest: d } = buildRequest(fakeModelSpec, input, 42)
     expect(new TextDecoder().decode(bytes)).toBe(
-      '{"logprobs":true,"max_tokens":64,"messages":[{"content":"Answer with the answer only.","role":"system"},{"content":"hi","role":"user"}],"min_p":0,"model":"fake-model","seed":42,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"top_k":0,"top_logprobs":5,"top_p":1}',
+      '{"logprobs":true,"max_tokens":64,"messages":[{"content":"Answer with the answer only.","role":"system"},{"content":"hi","role":"user"}],"min_p":0,"model":"fake-model","seed":42,"stream":false,"temperature":0,"top_k":0,"top_logprobs":5,"top_p":1}',
     )
     expect(d).toBe(digestBytes(bytes))
     expect(buildRequest(fakeModelSpec, input, 43).digest).not.toBe(d)
@@ -231,7 +260,7 @@ describe("request building (SPEC §5.6)", () => {
       const right = fakeJobFile.items.map(
         (i) =>
           fakeCompletion(buildRequest(fakeModelSpec, i.input, 1).bytes).output ===
-          i.scorer.expected,
+          (i.scorer.kind === "exact-match" ? i.scorer.expected : undefined),
       )
       expect(right).toEqual([true, false])
     }),

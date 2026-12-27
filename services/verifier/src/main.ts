@@ -2,6 +2,7 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { ArtifactStore } from "@schwartz/artifact-store"
 import { layerDatabase } from "@schwartz/db-schema"
+import { removeLeftovers } from "@schwartz/scorers"
 import { Duration, Effect, Layer } from "effect"
 import { drain } from "./grade.ts"
 
@@ -12,6 +13,13 @@ if (command !== "run" || flags.some((f) => f !== "--once")) {
 }
 
 const RETRY_MS = 60_000
+
+// Containers of a verifier that crashed; failing to reach Docker here is the loop's business.
+const cleanup = removeLeftovers.pipe(
+  Effect.catchCause((c) =>
+    Effect.sync(() => process.stderr.write(`leftover cleanup skipped: ${String(c)}\n`)),
+  ),
+)
 
 const once = drain(new Map(), Number.POSITIVE_INFINITY).pipe(
   Effect.tap(({ graded, failed }) =>
@@ -39,7 +47,7 @@ const forever = Effect.gen(function* () {
   }
 })
 
-const program = flags.includes("--once") ? once : forever
+const program = cleanup.pipe(Effect.andThen(flags.includes("--once") ? once : forever))
 
 program.pipe(
   Effect.provide(Layer.mergeAll(layerDatabase, ArtifactStore.layer)),

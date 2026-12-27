@@ -7,12 +7,14 @@ import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { workerIdOf } from "@schwartz/contracts"
+import { digestOf, type ModelSpec, workerIdOf } from "@schwartz/contracts"
 import { FAKE_RUNTIME, fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
+import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerDatabase } from "@schwartz/db-schema"
+import { AwsClient } from "aws4fetch"
 import { ConfigProvider, Effect, Layer, ManagedRuntime } from "effect"
 import { SqlClient } from "effect/sql"
 
@@ -95,6 +97,22 @@ const spawnProc = (script: string, args: Array<string>, env: NodeJS.ProcessEnv):
   return { child, exited, stdout: () => out, stderr: () => err }
 }
 
+/** A runtime build, weights and model spec for `RUNTIME=llamacpp`: the stand-in or the real thing. */
+export interface RuntimeKit {
+  /** For the worker process: RUNTIME, RUNTIME_DIR, LLAMA_SERVER. */
+  readonly env: Readonly<Record<string, string>>
+  readonly runtimeBuild: string
+  readonly weightsFile: string
+  readonly modelSpec: ModelSpec
+}
+
+export interface ScenarioOptions {
+  /** Default: the fake runtime. */
+  readonly kit?: RuntimeKit
+  readonly acceptSeconds?: number
+  readonly leaseSeconds?: number
+}
+
 export interface WorkerHandle {
   readonly id: string
   readonly machineKeyId: string
@@ -118,18 +136,25 @@ export interface Scenario {
   file(name: string, value: unknown): Promise<string>
   /** Enrolls a worker made by `worker init` as a new operator. */
   addWorker(name: string): Promise<WorkerHandle>
-  /** Registers the runtime and model spec, and adds one fake job. */
-  addJob(reference: string): Promise<string>
+  /** Registers the runtime and model spec, and adds a job (default: `fakeJobFile`) for them. */
+  addJob(reference: string, job?: JobFile): Promise<string>
+  /** The bytes of an accepted result, from the artifact store. */
+  resultBytes(resultDigest: string): Promise<Uint8Array>
+  /** A path under the scenario's temp directory. */
+  readonly dir: string
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
   startVerifier(): Proc
 }
 
 /** A fresh database, bucket and coordinator key, with a coordinator serving on a free port. */
-export const startScenario = async (): Promise<{
+export const startScenario = async (
+  options: ScenarioOptions = {},
+): Promise<{
   scenario: Scenario
   close: () => Promise<void>
 }> => {
+  const kit = options.kit
   const dir = await mkdtemp(join(tmpdir(), "schwartz-e2e-"))
   const database = `e2e_${randomUUID().replaceAll("-", "")}`
   const admin = connect("schwartz")
@@ -157,8 +182,8 @@ export const startScenario = async (): Promise<{
       COORDINATOR_KEY_FILE: join(dir, "coordinator.key"),
       HOST: "127.0.0.1",
       PORT: "0",
-      ACCEPT_SECONDS: String(ACCEPT_SECONDS),
-      LEASE_SECONDS: String(LEASE_SECONDS),
+      ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
+      LEASE_SECONDS: String(options.leaseSeconds ?? LEASE_SECONDS),
     }
     const coordinator = (args: Array<string>) =>
       spawnProc("services/coordinator/src/main.ts", args, env)
@@ -233,13 +258,25 @@ export const startScenario = async (): Promise<{
           ...env,
           COORDINATOR_URL: proxyUrl,
           COORDINATOR_PUBLIC_KEY: publicKey,
-          WORKER_HOME: home,
+          // Relative, as an operator may well give it.
+          WORKER_HOME: relative(ROOT, home),
           POLL_SECONDS: "1",
+          ...kit?.env,
           ...extra,
         })
         const init = spawnProc("apps/worker/src/main.ts", ["init"], workerEnv())
         if ((await init.exited) !== 0) throw new Error(`worker init failed: ${init.stderr()}`)
         const request = JSON.parse(init.stdout()) as { machineKeyId: string }
+        if (kit !== undefined) {
+          const specFile = await scenario.file(`${name}-model-spec.json`, kit.modelSpec)
+          for (const args of [
+            ["weights", "add", kit.weightsFile],
+            ["model", "add", specFile],
+          ]) {
+            const add = spawnProc("apps/worker/src/main.ts", args, workerEnv())
+            if ((await add.exited) !== 0) throw new Error(`worker ${args[0]} add: ${add.stderr()}`)
+          }
+        }
         await scenario.enroll(request, `op-${name}`)
         return {
           id: workerIdOf(request.machineKeyId),
@@ -252,21 +289,37 @@ export const startScenario = async (): Promise<{
           },
         }
       },
-      addJob: async (reference) => {
+      addJob: async (reference, job = fakeJobFile) => {
+        const model = kit?.modelSpec ?? fakeModelSpec
         if (!prepared) {
           prepared = true
-          await cli("runtime", "add", FAKE_RUNTIME.artifactDigest)
-          await cli("model", "add", await scenario.file("model-spec.json", fakeModelSpec))
+          await cli("runtime", "add", kit?.runtimeBuild ?? FAKE_RUNTIME.artifactDigest)
+          await cli("model", "add", await scenario.file("model-spec.json", model))
         }
         const { jobId } = (await cli(
           "job",
           "add",
           await scenario.file(`${reference}.json`, {
-            ...fakeJobFile,
+            ...job,
+            modelSpecDigest: digestOf(model),
             requesterReference: reference,
           }),
         )) as { jobId: string }
         return jobId
+      },
+      dir,
+      resultBytes: async (resultDigest) => {
+        const aws = new AwsClient({
+          accessKeyId: "schwartz",
+          secretAccessKey: "schwartz-local",
+          service: "s3",
+          region: "auto",
+        })
+        const response = await aws.fetch(
+          `${env["S3_ENDPOINT"]}/${env["S3_BUCKET"]}/results/${resultDigest}`,
+        )
+        if (!response.ok) throw new Error(`reading result ${resultDigest}: ${response.status}`)
+        return new Uint8Array(await response.arrayBuffer())
       },
       startVerifier: () => {
         const proc = spawnProc("services/verifier/src/main.ts", ["run"], env)

@@ -1,5 +1,5 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   buildRequest,
@@ -25,7 +25,7 @@ import {
 import { RuntimeError } from "../src/runtime.ts"
 import { makeStub, type Options } from "./stub.ts"
 
-const fake = (delayMs = 0) => fakeRuntimeLayer({ delayMs, abortAfter: 0 })
+const fake = (delayMs = 0) => fakeRuntimeLayer({ delayMs })
 
 const run = (options: Options = {}, runtime: Layer.Layer<Runtime> = fake()) => {
   const stub = makeStub(options)
@@ -117,6 +117,34 @@ it("releases rather than seals a result holding a host path (SPEC §5.6)", async
   expect(outcome).toMatchObject({ outcome: "released" })
   expect(JSON.stringify(outcome)).not.toContain("bob")
   expect(stub.kinds()).toEqual(["poll", "heartbeat", "release"])
+})
+
+it("checks each execution for private data as it finishes (SPEC §5.6)", async () => {
+  let executed = 0
+  const leaky = Layer.effect(Runtime)(
+    Effect.gen(function* () {
+      const base = yield* Runtime
+      return {
+        ...base,
+        complete: (request: Uint8Array) => {
+          executed += 1
+          return base.complete(request).pipe(Effect.map((c) => ({ ...c, output: homedir() })))
+        },
+      }
+    }),
+  ).pipe(Layer.provide(fake()))
+  expect(await Effect.runPromise(run({}, leaky).program)).toMatchObject({ outcome: "released" })
+  expect(executed).toBe(1)
+})
+
+it("lets one daemon at a time use a WORKER_HOME (SPEC §5.6)", async () => {
+  const { stub, program } = run({}, fake(300))
+  const first = Effect.runPromise(program)
+  await new Promise((r) => setTimeout(r, 200))
+  await expect(Effect.runPromise(program)).rejects.toThrow(/another worker/)
+  expect(await first).toMatchObject({ outcome: "receipt" })
+  expect(stub.kinds()).not.toContain("release")
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "receipt" })
 })
 
 it("heartbeats in the background and drops the result once the lease is gone (SPEC §4.6)", async () => {
@@ -212,9 +240,9 @@ it("refuses to run on changed hardware, but not after an OS update (SPEC §4.3)"
   expect(hardwareIdOf({ ...p, os: "Linux 99.0" })).toBe(hardwareId)
   expect(hardwareIdOf({ ...p, memoryBytes: p.memoryBytes + 1 })).not.toBe(hardwareId)
   const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
-  loadMachine(home, config.coordinatorPublicKey, true)
+  loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
-  expect(() => loadMachine(home, config.coordinatorPublicKey, false)).toThrow(/enroll/)
+  expect(() => loadMachine(home, config.coordinatorPublicKey, false, "cpu")).toThrow(/enroll/)
 })
 
 it("releases at once when an input is refused, and keeps the signed query out of the logs", async () => {
@@ -257,11 +285,22 @@ it("releases a result whose upload keeps being refused, after asking for new URL
   expect(stub.kinds().filter((k) => k === "upload")).toHaveLength(3)
 })
 
+it("names the runtime's backend in the hardware class, and refuses another one (SPEC §4.3)", () => {
+  const { coordinatorPublicKey: key } = makeStub().config
+  const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
+  const enrolled = loadMachine(home, key, true, "metal")
+  expect(enrolled.hardwareClass).toMatch(/GiB, metal$/)
+  expect(loadMachine(home, key, false, "metal").hardwareClass).toBe(enrolled.hardwareClass)
+  expect(() => loadMachine(home, key, false, "cpu")).toThrow(/new WORKER_HOME/)
+})
+
 it("init never replaces a saved hardware id (SPEC §4.3)", () => {
   const { config } = makeStub()
   const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
-  loadMachine(home, config.coordinatorPublicKey, true)
+  loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
-  expect(() => loadMachine(home, config.coordinatorPublicKey, true)).toThrow(/new WORKER_HOME/)
+  expect(() => loadMachine(home, config.coordinatorPublicKey, true, "cpu")).toThrow(
+    /new WORKER_HOME/,
+  )
   expect(readFileSync(join(home, "hardware-id"), "utf8")).toBe("0".repeat(64))
 })

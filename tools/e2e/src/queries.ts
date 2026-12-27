@@ -96,3 +96,35 @@ export const only = <A>(xs: ReadonlyArray<A>): A => {
   if (first === undefined || rest.length > 0) throw new Error(`expected one, got ${xs.length}`)
   return first
 }
+
+export interface GradeDetail {
+  readonly key: string
+  readonly sample: number
+  readonly score: number
+  readonly detail: string | null
+}
+
+/** Every grade with its item key and the scorer's detail, in item and sample order. */
+export const gradeDetails = (s: Scenario): Promise<ReadonlyArray<GradeDetail>> =>
+  s
+    .query(
+      sql.pipe(
+        Effect.flatMap(
+          (q) => q`
+            SELECT i.item_key, e.sample, g.score, g.detail
+            FROM grades g
+            JOIN executions e ON e.digest = g.execution_digest
+            JOIN tickets t ON t.id = e.ticket_id
+            JOIN job_items i ON i.job_id = t.job_id AND i.input_digest = e.input_digest
+            ORDER BY i.item_key, e.sample`,
+        ),
+      ),
+    )
+    .then((rows) =>
+      rows.map((r) => ({
+        key: r["itemKey"] as string,
+        sample: r["sample"] as number,
+        score: r["score"] as number,
+        detail: (r["detail"] as string | null) ?? null,
+      })),
+    )

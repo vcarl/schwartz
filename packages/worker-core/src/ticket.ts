@@ -3,21 +3,25 @@ import {
   type Assignment,
   buildRequest,
   decodeCanonical,
-  decodeResult,
   digestBytes,
   digestOf,
   type Execution,
-  encodeResult,
+  executionPrivacyProblems,
+  headerPrivacyProblems,
   InputBlob,
   keyIdOf,
   LIMITS,
-  privacyProblems,
-  type ResultBody,
+  type ResultBounds,
+  type ResultHeader,
+  readResult,
+  resultBytesLimit,
   verifyObject,
 } from "@schwartz/contracts"
 import { Data, Effect, Ref } from "effect"
 import { type Coordinator, retried } from "./coordinator.ts"
+import type { WorkerConfig } from "./loop.ts"
 import type { Machine } from "./machine.ts"
+import { openResult } from "./open-result.ts"
 import { Runtime } from "./runtime.ts"
 
 /** The ticket is not from this coordinator or not for this worker. Drop it without a word. */
@@ -103,62 +107,118 @@ export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assign
 
 const now = () => new Date().toISOString()
 
-/** Runs every (input, sample) in order, with the ticket's seeds. `progress` counts them. */
+/** What this ticket lets its result hold. */
+export const boundsOf = ({ ticket, modelSpec }: Assignment): ResultBounds => ({
+  executions: ticket.inputs.length * ticket.samples,
+  maxTokens: modelSpec.maxTokens,
+})
+
+/** A write to the open result. A full disk releases the ticket. */
+export const onDisk = <A>(write: () => A) =>
+  Effect.try({ try: write, catch: () => new Refuse({ reason: "could not write the open result" }) })
+
+/**
+ * Runs every (input, sample) in order, with the ticket's seeds, but for those an earlier run of
+ * the same ticket left in the open result (SPEC §5.6 resume). `progress` counts them. Returns the
+ * result body; executions stay on disk until then.
+ */
 export const execute = (
   assignment: Assignment,
   inputs: ReadonlyArray<InputBlob>,
-  machine: Machine,
+  { machine, home, crashAfter }: WorkerConfig,
   ticketDigest: string,
   progress: Ref.Ref<number>,
-): Effect.Effect<ResultBody, Refuse, Runtime> =>
+): Effect.Effect<Uint8Array, Refuse, Runtime> =>
   Effect.gen(function* () {
     const { ticket, modelSpec } = assignment
     const runtime = yield* Runtime
+    const bounds = boundsOf(assignment)
+    /** The execution at a position, before it runs. */
+    const cell = (index: number) => {
+      const i = Math.floor(index / ticket.samples)
+      const sample = index % ticket.samples
+      const input = inputs[i]
+      const seed = ticket.seeds[i]?.[sample]
+      const inputDigest = ticket.inputs[i]
+      if (input === undefined || seed === undefined || inputDigest === undefined) return undefined
+      return { inputDigest, sample, seed, request: buildRequest(modelSpec, input, seed) }
+    }
+    const open = yield* openResult(home, ticketDigest, (e, index) => {
+      const c = cell(index)
+      return (
+        c !== undefined &&
+        e.inputDigest === c.inputDigest &&
+        e.sample === c.sample &&
+        e.seed === c.seed &&
+        e.requestDigest === c.request.digest
+      )
+    }).pipe(
+      Effect.catchDefect(() =>
+        Effect.fail(new Refuse({ reason: "could not open the open result" })),
+      ),
+    )
+    let count = open.count
+    yield* Ref.set(progress, count)
+
     const loaded = yield* runtime
       .load(modelSpec)
-      .pipe(Effect.mapError(() => new Refuse({ reason: "runtime failed to load the model" })))
+      .pipe(Effect.mapError((e) => new Refuse({ reason: `runtime failed to load: ${e.message}` })))
     // SPEC §5.6 template check: refuse before any input runs.
     if (loaded.chatTemplateDigest !== modelSpec.chatTemplateDigest)
       return yield* new Refuse({ reason: "chat template digest mismatch" })
-    const startedAt = now()
-    const executions: Array<Execution> = []
-    for (const [i, input] of inputs.entries()) {
-      for (let sample = 0; sample < ticket.samples; sample++) {
-        const seed = ticket.seeds[i]?.[sample] ?? 0
-        const request = buildRequest(modelSpec, input, seed)
-        const started = performance.now()
-        const done = yield* runtime
-          .complete(request.bytes)
-          .pipe(Effect.catchTag("RuntimeError", (e) => Effect.succeed(failed(e.message, started))))
-        executions.push({
-          inputDigest: ticket.inputs[i] ?? "",
-          sample,
-          seed,
-          requestDigest: request.digest,
-          ...done,
-        })
-        yield* Ref.set(progress, executions.length)
+
+    let ran = 0
+    for (let c = cell(count); c !== undefined; c = cell(count)) {
+      const started = performance.now()
+      const done = yield* runtime.complete(c.request.bytes).pipe(
+        Effect.catchTag("RuntimeError", (e) => Effect.succeed(failed(e.message, started))),
+        Effect.catchTag("RuntimeGone", (e) =>
+          Effect.fail(
+            new Refuse({ reason: `input ${c.inputDigest}, sample ${c.sample}: ${e.message}` }),
+          ),
+        ),
+      )
+      const execution: Execution = {
+        inputDigest: c.inputDigest,
+        sample: c.sample,
+        seed: c.seed,
+        requestDigest: c.request.digest,
+        ...done,
       }
+      // SPEC §5.6: now, not after hours of work that could never be sealed.
+      const leaks = executionPrivacyProblems(execution, count, machine.privateNames)
+      if (leaks.length > 0) return yield* new Refuse({ reason: privateData(leaks) })
+      const size = yield* onDisk(() => open.append(execution))
+      count += 1
+      yield* Ref.set(progress, count)
+      ran += 1
+      if (ran === crashAfter) process.abort()
+      // Intake would reject it: better to stop now than after the last execution.
+      if (size > resultBytesLimit(bounds))
+        return yield* new Refuse({ reason: "the result is over the ticket's size" })
     }
-    return {
-      header: {
-        ticketDigest,
-        jobId: ticket.jobId,
-        workload: ticket.workload,
-        modelSpecDigest: ticket.modelSpecDigest,
-        workerId: machine.workerId,
-        hardwareId: machine.hardwareId,
-        hardwareProfile: machine.hardwareProfile,
-        runtime: runtime.ref,
-        weightsDigests: loaded.weightsDigests,
-        chatTemplateDigest: loaded.chatTemplateDigest,
-        startedAt,
-        finishedAt: now(),
-        workerBuild: runtime.workerBuild,
-      },
-      executions,
+    if (!runtime.weightsUnchanged())
+      return yield* new Refuse({ reason: "the weights changed while the ticket ran" })
+    const header: ResultHeader = {
+      ticketDigest,
+      jobId: ticket.jobId,
+      workload: ticket.workload,
+      modelSpecDigest: ticket.modelSpecDigest,
+      workerId: machine.workerId,
+      hardwareId: machine.hardwareId,
+      hardwareProfile: machine.hardwareProfile,
+      runtime: runtime.ref,
+      weightsDigests: loaded.weightsDigests,
+      chatTemplateDigest: loaded.chatTemplateDigest,
+      startedAt: open.startedAt,
+      finishedAt: now(),
+      workerBuild: runtime.workerBuild,
     }
+    return yield* onDisk(() => open.body(header))
   })
+
+const privateData = (problems: ReadonlyArray<string>) =>
+  `result holds private data: ${problems.join("; ")}`
 
 /** An execution the runtime could not complete (SPEC §6.2: error iff finish reason `error`). */
 const failed = (message: string, started: number) => ({
@@ -183,24 +243,28 @@ const failed = (message: string, started: number) => ({
   peakMemoryBytes: null,
 })
 
-/** Encodes, decodes it back as intake will, and refuses a result that holds private data. */
+/** Reads the body as intake will, one execution at a time, and refuses one that holds private data. */
 export const seal = (
-  body: ResultBody,
+  bytes: Uint8Array,
   machine: Machine,
-  { ticket, modelSpec }: Assignment,
+  assignment: Assignment,
 ): Effect.Effect<{ readonly bytes: Uint8Array; readonly digest: string }, Refuse> =>
   Effect.gen(function* () {
-    const sealed = encodeResult(body)
-    const decoded = yield* decodeResult(sealed.bytes, {
-      executions: ticket.inputs.length * ticket.samples,
-      maxTokens: modelSpec.maxTokens,
-    }).pipe(
+    const problems: Array<string> = []
+    const { header, digest } = yield* readResult(
+      bytes,
+      boundsOf(assignment),
+      ({ execution, index }) =>
+        Effect.sync(() => {
+          if (problems.length < 10)
+            problems.push(...executionPrivacyProblems(execution, index, machine.privateNames))
+        }),
+    ).pipe(
       Effect.mapError(
         () => new Refuse({ reason: "result does not decode or is over the ticket's size" }),
       ),
     )
-    const problems = privacyProblems(decoded, machine.privateNames)
-    if (problems.length > 0)
-      return yield* new Refuse({ reason: `result holds private data: ${problems.join("; ")}` })
-    return sealed
+    problems.push(...headerPrivacyProblems(header, machine.privateNames))
+    if (problems.length > 0) return yield* new Refuse({ reason: privateData(problems) })
+    return { bytes, digest }
   })

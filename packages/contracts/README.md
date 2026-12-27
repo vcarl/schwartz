@@ -15,7 +15,7 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 ## Exports
 
 - **Tickets and receipts:** `Ticket`, `Receipt`, `ReleaseRef`, `RuntimeRef`, `IntakeCheck`, `INTAKE_CHECKS` (in order)
-- **Results:** `ResultHeader`, `Execution`, `Envelope`, `encodeResult`, `decodeResult`, `resultBytesLimit`, types `ResultBody`, `DecodedResult` and `ResultBounds`
+- **Results:** `ResultHeader`, `Execution`, `Envelope`, `encodeResult`, `readResult`, `decodeResult`, `resultBytesLimit`, `ANY_TICKET`, types `ResultBody`, `DecodedResult` and `ResultBounds`
 - **Enrollment:** `HardwareProfile`, `EnrollmentRequest`, `EnrollmentRecord`, `Advertisement`, `hardwareIdOf`
 - **Models and inputs:** `ModelSpec`, `InputBlob`, `buildRequest`
 - **Log:** `LogEntry`, `nextLogEntry`, `logEntryHash`, `verifyLogChain`, `GENESIS_HASH`, type `LogEvent`
@@ -23,7 +23,7 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 - **API:** `SchwartzApi` (group `worker`), `PollRequest`, `HeartbeatRequest`, `ReleaseRequest`, `UploadRequest`, `FinalizeRequest`, `Assignment`, `MAX_CLOCK_SKEW_MS`; errors `RequestRefused` (403) and `TicketNotLive` (409)
 - **Keys:** `generateKeyPair`, `importPrivateKey`, `exportPrivateKey`, `keyIdOf`, `workerIdOf`, `signObject`, `verifyObject`, type `KeyPair`
 - **Bytes:** `canonicalJson`, `canonicalBytes`, `digestOf`, `digestBytes`, `decodeStrict`, `decodeCanonical`, `DecodeError`
-- **Privacy:** `privacyProblems`
+- **Privacy:** `privacyProblems`, and its parts `headerPrivacyProblems` and `executionPrivacyProblems`
 - **Primitives:** `LIMITS`, `Digest`, `KeyId`, `Uuid`, `WorkerId`, `Timestamp`, `Label(max)`, `Text(max)` and the rest of `src/primitives.ts`
 
 ## Sign, verify, digest
@@ -53,9 +53,11 @@ result.digest // the resultDigest
 result.executionDigests[i] // replay index and grade key for result.executions[i]
 ```
 
+`decodeResult` holds every execution. For a body of any size, use `readResult(bytes, bounds, each)`: it hands each `{ execution, digest, index }` to `each` and keeps none of them. What `each` learns counts only once `readResult` succeeds. Pass `ANY_TICKET` when the ticket is not at hand.
+
 Without `bounds`, `decodeResult` allows whatever any ticket could. `resultBytesLimit(bounds)` is the largest body the coordinator takes for a ticket.
 
-`encodeResult` does not validate. A worker runs `decodeResult` on its own bytes, and `privacyProblems(result, [hostname, userName])`, before it uploads them. Intake runs both, without the names.
+`encodeResult` does not validate. A worker runs `decodeResult` on its own bytes, and `privacyProblems(result, [hostname, userName, homeDirectory])`, before it uploads them. Intake runs both, without the names.
 
 `decodeCanonical(InputBlob, LIMITS.blobBytes)(bytes)` does the same for a content-addressed JSON object. Check `digestBytes(bytes)` against the digest you asked for first.
 
