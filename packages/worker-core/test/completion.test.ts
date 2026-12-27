@@ -1,72 +1,77 @@
 import { expect, it } from "vitest"
-import { BadAnswer, Broken, readCompletion } from "../src/completion.ts"
+import { BadAnswer, parseCompletion } from "../src/completion.ts"
 
-const chunk = (choice: object | null, extra: object = {}) =>
-  `data: ${JSON.stringify({ choices: choice === null ? [] : [{ index: 0, ...choice }], ...extra })}\n\n`
-const token = (id: number, delta: object, top = 2) =>
-  chunk({
-    finish_reason: null,
-    delta,
-    logprobs: {
-      content: [
-        {
-          id,
-          token: "x",
-          bytes: [120],
-          logprob: -0.5,
-          top_logprobs: Array.from({ length: top }, (_, i) => ({ id: id + i, logprob: -0.5 - i })),
-        },
-      ],
+const token = (id: number, text: string, top = 2) => ({
+  id,
+  token: text,
+  bytes: [...Buffer.from(text)],
+  logprob: -0.5,
+  top_logprobs: Array.from({ length: top }, (_, i) => ({ id: id + i, logprob: -0.5 - i })),
+})
+const answer = (choice: object = {}) => ({
+  object: "chat.completion",
+  choices: [
+    {
+      index: 0,
+      finish_reason: "stop",
+      message: { role: "assistant", content: " né", reasoning_content: "Hm " },
+      logprobs: {
+        content: [
+          token(1, "<t>"),
+          token(7, "Hm "),
+          token(2, "</t>"),
+          token(8, " né", 8),
+          token(3, ""),
+        ],
+      },
+      ...choice,
     },
-  })
-const end = (reason = "stop") =>
-  chunk({ finish_reason: reason, delta: {} }) +
-  chunk(null, {
-    usage: {
-      prompt_tokens: 12,
-      completion_tokens: 4,
-      prompt_tokens_details: { cached_tokens: 5 },
-    },
-    timings: { prompt_per_second: 700, predicted_per_second: 42 },
-  })
+  ],
+  usage: {
+    prompt_tokens: 12,
+    completion_tokens: 6,
+    prompt_tokens_details: { cached_tokens: 5 },
+  },
+  timings: { prompt_ms: 10, prompt_per_second: 700, predicted_per_second: 42 },
+})
 
-/** The text in pieces of `size` bytes, so that characters and lines are cut anywhere. */
-async function* pieces(text: string, size = 7) {
-  const bytes = new TextEncoder().encode(text)
-  for (let i = 0; i < bytes.length; i += size) yield bytes.subarray(i, i + size)
-}
-const read = (text: string, size?: number) => readCompletion(pieces(text, size), performance.now())
-
-it("reads text, reasoning, token ids, logprobs, top 5, usage and timing from the stream", async () => {
-  const done = await read(
-    `${chunk({ finish_reason: null, delta: { role: "assistant", content: null } })}: ping\n\n${token(7, { reasoning_content: "Hm " })}${token(8, { content: " né" }, 8)}${end()}data: [DONE]\n\n`,
-  )
+it("reads text, reasoning, token ids, logprobs, top 5, usage and timing", () => {
+  const done = parseCompletion(answer(), 99)
   expect(done).toMatchObject({
     output: " né",
     reasoning: "Hm ",
-    rawOutput: "Hm  né",
+    rawOutput: "<t>Hm </t> né",
     error: null,
     finishReason: "stop",
-    tokens: { ids: [7, 8], logprobs: [-0.5, -0.5] },
+    tokens: { ids: [1, 7, 2, 8, 3], logprobs: [-0.5, -0.5, -0.5, -0.5, -0.5] },
     usage: {
       promptTokens: 12,
       cachedPromptTokens: 5,
-      completionTokens: 4,
+      completionTokens: 6,
       reasoningTokens: null,
     },
-    timing: { prefillTokensPerSecond: 700, decodeTokensPerSecond: 42 },
+    timing: {
+      timeToFirstTokenMs: 10,
+      prefillTokensPerSecond: 700,
+      decodeTokensPerSecond: 42,
+      wallTimeMs: 99,
+    },
   })
-  expect(done.tokens.top.map((t) => t.length)).toEqual([2, 5])
-  expect(done.tokens.top[0]?.[1]).toEqual([8, -1.5])
+  expect(done.tokens.top.map((t) => t.length)).toEqual([2, 2, 2, 5, 2])
+  expect(done.tokens.top[1]?.[1]).toEqual([8, -1.5])
 })
 
-it("tells a broken stream from a bad answer, and repeats nothing the runtime said", async () => {
-  await expect(read(token(7, { content: "a" }))).rejects.toBeInstanceOf(Broken)
-  await expect(read("data: {nonsense\n\n")).rejects.toBeInstanceOf(BadAnswer)
-  await expect(read(end("tool_calls"))).rejects.toBeInstanceOf(BadAnswer)
-  const failed = read(
-    'data: {"error":{"code":500,"type":"server_error","message":"/home/bob/x"}}\n\n',
-  )
-  await expect(failed).rejects.toThrow(/^the runtime failed: server_error$/)
-  await expect(read(`data: ${"x".repeat(2 ** 20 + 1)}`, 65_536)).rejects.toThrow(/over the limit/)
+it("fails an answer it cannot use, and repeats nothing the runtime said", () => {
+  for (const bad of [
+    null,
+    { error: { message: "/home/bob/x" } },
+    { ...answer(), usage: undefined },
+    { ...answer(), timings: undefined },
+    answer({ finish_reason: "tool_calls" }),
+    answer({ logprobs: { content: [{ ...token(1, "a"), id: -1 }] } }),
+    answer({ message: { content: "x".repeat(2 ** 20 + 1) } }),
+  ]) {
+    expect(() => parseCompletion(bad, 1)).toThrow(BadAnswer)
+    expect(() => parseCompletion(bad, 1)).not.toThrow(/bob/)
+  }
 })

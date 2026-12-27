@@ -48,7 +48,7 @@ export const makeStub = (options: Options = {}) => {
   const modelSpec = options.modelSpec ?? fakeModelSpec
   const coordinator = generateKeyPair()
   const home = mkdtempSync(join(tmpdir(), "worker-test-"))
-  const machine = loadMachine(home, coordinator.publicKey, true)
+  const machine = loadMachine(home, coordinator.publicKey, true, "cpu")
   const config: WorkerConfig = {
     machine,
     home,

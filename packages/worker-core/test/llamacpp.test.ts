@@ -12,6 +12,7 @@ import {
   type InputBlob,
   type ModelSpec,
 } from "@schwartz/contracts"
+import { FAKE_WORKER_BUILD } from "@schwartz/contracts/fixtures"
 import { Effect, Exit, Scope } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import {
@@ -88,7 +89,9 @@ it("runs a whole ticket and seals a result that decodes (SPEC §5.6)", async () 
     "I do not know",
     "I do not know",
   ])
-  expect(executions[0]?.tokens.ids).toHaveLength(9)
+  // Nine letters and the end of turn.
+  expect(executions[0]?.tokens.ids).toHaveLength(10)
+  expect(header.workerBuild).not.toBe(FAKE_WORKER_BUILD)
   expect(executions[0]?.peakMemoryBytes).toBeGreaterThan(0)
 })
 
@@ -149,8 +152,19 @@ it("stays warm between jobs, restarts for another spec, and restarts after a cra
       expect(yield* timed(modelSpec)).toBeLessThan(500)
       expect(yield* timed(other)).toBeGreaterThan(700)
 
-      const ok = yield* answer("[[think]] Repeat this word: plum")
-      expect(ok).toMatchObject({ reasoning: "Hmm.", finishReason: "stop" })
+      const ok = yield* answer("[[think]]\nRepeat this word: plum")
+      expect(ok).toMatchObject({
+        output: "plum",
+        reasoning: "Hmm.",
+        rawOutput: "Hmm.plum",
+        finishReason: "stop",
+      })
+      // The reasoning tags and the end of turn are there too.
+      expect(ok.tokens.ids).toHaveLength(ok.usage.completionTokens ?? 0)
+      // Not the first half of a split character: the counts show the gap.
+      const split = yield* answer("Repeat this word: 🍊")
+      expect(split).toMatchObject({ output: "🍊", usage: { completionTokens: 3 } })
+      expect(split.tokens.ids).toHaveLength(2)
       // One crash fails one execution; an answer in between starts the count again.
       expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
       expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")

@@ -212,9 +212,9 @@ it("refuses to run on changed hardware, but not after an OS update (SPEC §4.3)"
   expect(hardwareIdOf({ ...p, os: "Linux 99.0" })).toBe(hardwareId)
   expect(hardwareIdOf({ ...p, memoryBytes: p.memoryBytes + 1 })).not.toBe(hardwareId)
   const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
-  loadMachine(home, config.coordinatorPublicKey, true)
+  loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
-  expect(() => loadMachine(home, config.coordinatorPublicKey, false)).toThrow(/enroll/)
+  expect(() => loadMachine(home, config.coordinatorPublicKey, false, "cpu")).toThrow(/enroll/)
 })
 
 it("releases at once when an input is refused, and keeps the signed query out of the logs", async () => {
@@ -257,11 +257,22 @@ it("releases a result whose upload keeps being refused, after asking for new URL
   expect(stub.kinds().filter((k) => k === "upload")).toHaveLength(3)
 })
 
+it("names the runtime's backend in the hardware class, and refuses another one (SPEC §4.3)", () => {
+  const { coordinatorPublicKey: key } = makeStub().config
+  const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
+  const enrolled = loadMachine(home, key, true, "metal")
+  expect(enrolled.hardwareClass).toMatch(/GiB, metal$/)
+  expect(loadMachine(home, key, false, "metal").hardwareClass).toBe(enrolled.hardwareClass)
+  expect(() => loadMachine(home, key, false, "cpu")).toThrow(/new WORKER_HOME/)
+})
+
 it("init never replaces a saved hardware id (SPEC §4.3)", () => {
   const { config } = makeStub()
   const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
-  loadMachine(home, config.coordinatorPublicKey, true)
+  loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
-  expect(() => loadMachine(home, config.coordinatorPublicKey, true)).toThrow(/new WORKER_HOME/)
+  expect(() => loadMachine(home, config.coordinatorPublicKey, true, "cpu")).toThrow(
+    /new WORKER_HOME/,
+  )
   expect(readFileSync(join(home, "hardware-id"), "utf8")).toBe("0".repeat(64))
 })
