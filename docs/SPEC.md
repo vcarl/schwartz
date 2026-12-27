@@ -155,7 +155,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 - **Passkeys** sign the operator in, with user verification, and approve exactly three things: enrollment, revocation of their own keys, and changes to account identity. They never approve individual jobs.
 - **Machine keys** are P-256 and never leave the hardware:
-  - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4).
+  - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4). A Mac may also run the command-line worker, with a key file as on Linux; it is then **unattested**, labelled so everywhere, and treated exactly like an unattested Linux worker.
   - **Linux:** a TPM 2.0 resident key where a TPM exists, else a key file readable only by the daemon's user. The network cannot tell these apart in v1, so every Linux worker is **unattested**: admitted at that tier with the 10% recheck floor (§4.9).
   - **Windows:** a Windows machine runs the Linux worker under WSL2 and enrolls as a Linux worker. There is no native Windows worker.
 - **Attestation tier** is a recorded, published property of each worker: `apple` or `none`. It is a trust label: it sets the recheck floor (4.10) and can be required by a model spec or job.
