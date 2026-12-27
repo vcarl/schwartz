@@ -163,9 +163,12 @@ export const writeJson = (directory: string, value: unknown) => {
   return path
 }
 
+export const execCli = (env: Env, ...args: ReadonlyArray<string>) =>
+  promisify(execFile)(process.execPath, [main, ...args], { env })
+
 /** Runs one coordinator command, and parses what it prints. */
 export const runCli = async <A>(env: Env, ...args: ReadonlyArray<string>): Promise<A> => {
-  const { stdout } = await promisify(execFile)(process.execPath, [main, ...args], { env })
+  const { stdout } = await execCli(env, ...args)
   return JSON.parse(stdout)
 }
 

@@ -13,7 +13,7 @@ import {
   type Execution,
   LIMITS,
   RequestRefused,
-  type ResultBody,
+  type ResultHeader,
   signObject,
   type Ticket,
   TicketNotLive,
@@ -128,8 +128,31 @@ const countedTokens = ({ tokens, output, reasoning, rawOutput, error }: Executio
     ? null
     : tokens.ids.length
 
+/** What intake keeps of one execution. A result can be too large to hold whole. */
+export interface ExecutionSummary
+  extends Pick<Execution, "inputDigest" | "sample" | "finishReason" | "usage"> {
+  readonly digest: string
+  readonly wallTimeMs: number
+  readonly countedTokens: number | null
+}
+export interface ResultSummary {
+  readonly header: ResultHeader
+  readonly digest: string
+  readonly executions: ReadonlyArray<ExecutionSummary>
+}
+
+export const summarize = (e: Execution, digest: string): ExecutionSummary => ({
+  digest,
+  inputDigest: e.inputDigest,
+  sample: e.sample,
+  finishReason: e.finishReason,
+  usage: e.usage,
+  wallTimeMs: e.timing.wallTimeMs,
+  countedTokens: countedTokens(e),
+})
+
 /** What the worker said, and what the node measured itself. Neither is ever used for the other. */
-const quantityOf = (result: ResultBody | null) => {
+const quantityOf = (result: ResultSummary | null) => {
   if (result === null)
     return {
       executionsCompleted: null,
@@ -146,9 +169,9 @@ const quantityOf = (result: ResultBody | null) => {
       cachedInputTokens: sum(executions.map((e) => e.usage.cachedPromptTokens)),
       outputTokens: sum(executions.map((e) => e.usage.completionTokens)),
       reasoningTokens: sum(executions.map((e) => e.usage.reasoningTokens)),
-      computeSeconds: executions.reduce((ms, e) => ms + e.timing.wallTimeMs, 0) / 1_000,
+      computeSeconds: executions.reduce((ms, e) => ms + e.wallTimeMs, 0) / 1_000,
     },
-    nodeCounts: { ...NO_COUNTS, outputTokens: sum(executions.map(countedTokens)) },
+    nodeCounts: { ...NO_COUNTS, outputTokens: sum(executions.map((e) => e.countedTokens)) },
   }
 }
 
@@ -163,7 +186,7 @@ export const endTicket = Effect.fnUntraced(function* (
     readonly reason: string | null
     readonly at: number
     /** The submitted result, once it is known to be this ticket's. */
-    readonly result: ResultBody | null
+    readonly result: ResultSummary | null
   },
 ) {
   const sql = yield* SqlClient.SqlClient
