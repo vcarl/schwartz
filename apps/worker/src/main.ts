@@ -7,23 +7,30 @@ import {
   addWeights,
   buildDigest,
   doctor,
+  dropModelSpec,
   enroll,
   enrollmentRequest,
   fakeRuntimeLayer,
   formatReport,
   HardwareChanged,
   hashFile,
+  knownModelSpecs,
   llamacppRuntimeLayer,
   loadMachine,
   maxBodySize,
+  missingWeights,
   type NodeAddress,
+  offeredModels,
   parsePairing,
+  pick,
+  pullWeights,
   Runtime,
   readGgufHeader,
   readNode,
   retireKey,
   runForever,
   runOnce,
+  saveModelSpec,
   saveNode,
 } from "@schwartz/worker-core"
 import { Cause, Effect, Exit, Layer, Logger } from "effect"
@@ -41,6 +48,10 @@ const USAGE = `usage: schwartz-worker <command>
   doctor                                                       check everything a job needs
   run [--once]                                                 work until stopped
   init                                                         print a request the owner enrolls by hand
+  model list                                                   the models this machine could run
+  model choose <name or digest>...                             pick models; the worker downloads them
+  model drop <name or digest>...                               forget models and delete their weights
+  weights pull [<name or digest>...]                           download chosen models now
   weights add <file> | model add <modelspec.json>              use files already on this machine
   inspect <file.gguf | runtime directory>                      print digests for a model spec`
 
@@ -157,6 +168,86 @@ const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly 
   return out(result)
 })
 
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`
+
+/** What was chosen, for picking by name. */
+const chosen = () =>
+  [...knownModelSpecs(path("WORKER_HOME"))].map(([digest, spec]) => ({
+    digest,
+    name: spec.name,
+    spec,
+  }))
+
+/** `model list` and `model choose`: what the node offers this machine. */
+const chooseModels = (wanted: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const node = savedNode()
+    const home = path("WORKER_HOME")
+    const { ref } = yield* Runtime
+    const machine = loadMachine(home, node.coordinatorPublicKey, false, ref.backend)
+    const { gpus, memoryBytes } = machine.hardwareProfile
+    const memory = gpus.reduce((sum, gpu) => sum + gpu.memoryBytes, 0) || memoryBytes
+    const offered = yield* offeredModels(machine, node.coordinatorUrl, ref.artifactDigest)
+    const offers = offered.map(({ digest, modelSpec, totalBytes }) => ({
+      digest,
+      name: modelSpec.name,
+      modelSpec,
+      totalBytes,
+    }))
+    const picked = wanted.map((w) => pick(offers, w))
+    for (const offer of picked) {
+      saveModelSpec(home, offer.modelSpec)
+      if (offer.totalBytes !== null && offer.totalBytes > memory)
+        say(
+          `${offer.name} is ${gib(offer.totalBytes)}, more than this machine's ${gib(memory)}: it will probably fail to load.`,
+        )
+    }
+    const mine = new Set(chosen().map((c) => c.digest))
+    const missing = missingWeights(home)
+    const models = offers.map(({ digest, name, modelSpec, totalBytes }) => ({
+      digest,
+      name,
+      totalBytes,
+      chosen: mine.has(digest),
+      onDisk: mine.has(digest) && !modelSpec.weightsDigests.some((w) => missing.has(w)),
+    }))
+    if (models.length === 0) say("The node has no model for this machine's runtime build.")
+    for (const m of models)
+      say(
+        `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.totalBytes === null ? "no download" : gib(m.totalBytes).padStart(11)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
+      )
+    if (picked.length > 0)
+      say(
+        "\nThe running worker downloads chosen models. To do it now: schwartz-worker weights pull",
+      )
+    return out({ models })
+  }).pipe(Effect.provide(runtime))
+
+const pullHere = (wanted: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const home = path("WORKER_HOME")
+    const only = wanted.length === 0 ? null : new Set(wanted.map((w) => pick(chosen(), w).digest))
+    const missing = [...missingWeights(home, only)]
+    for (const [digest, source] of missing)
+      if (source === null)
+        say(
+          `weights ${digest.slice(0, 12)}: the model names no source; use \`schwartz-worker weights add <file>\``,
+        )
+    const sources = missing.flatMap(([, source]) => (source === null ? [] : [source]))
+    yield* pullWeights(sources, { home, say }).pipe(
+      Effect.catch((e) => Effect.die(new Error(e.message))),
+    )
+    if (sources.length < missing.length) process.exitCode = 1
+    return out({ downloaded: sources.map((s) => s.digest) })
+  })
+
+const dropModels = (wanted: ReadonlyArray<string>) =>
+  Effect.sync(() => {
+    const dropped = wanted.map((w) => pick(chosen(), w).digest)
+    for (const digest of dropped) dropModelSpec(path("WORKER_HOME"), digest)
+    return out({ dropped })
+  })
+
 const withRuntime = Effect.gen(function* () {
   const node = savedNode()
   const rt = yield* Runtime
@@ -177,6 +268,11 @@ const withRuntime = Effect.gen(function* () {
 const program = Effect.suspend(() => {
   if (command === "enroll") return enrollHere
   if (command === "doctor") return doctorHere
+  const [noun, verb, ...rest] = args
+  if (command === "model list") return chooseModels([])
+  if (noun === "model" && verb === "choose" && rest.length > 0) return chooseModels(rest)
+  if (noun === "model" && verb === "drop" && rest.length > 0) return dropModels(rest)
+  if (noun === "weights" && verb === "pull") return pullHere(rest)
   if (["init", "run", "run --once"].includes(command)) return withRuntime
   return Effect.promise(onFiles).pipe(Effect.map(out))
 }).pipe(

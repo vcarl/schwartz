@@ -7,8 +7,9 @@ import {
   signObject,
   type Ticket,
 } from "@schwartz/contracts"
-import { Data, Effect, Ref } from "effect"
+import { Data, Effect, Fiber, Ref } from "effect"
 import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
+import { keepWeights } from "./download.ts"
 import { lockHome } from "./lock.ts"
 import type { Machine } from "./machine.ts"
 import { discardOthers, openPath, readSealed, writeSealed } from "./open-result.ts"
@@ -253,12 +254,23 @@ export const runForever = (config: WorkerConfig) =>
       runtime.ref.artifactDigest,
       runtime.modelSpecs,
     )
+    const startDownloads = keepWeights({
+      home: config.home,
+      runtimeBuild: runtime.ref.artifactDigest,
+      say: (text) => void process.stderr.write(`${text}\n`),
+    }).pipe(Effect.forkScoped)
+    let downloads = yield* startDownloads
     while (true) {
       const assignment = yield* pollOnce(config, coordinator)
       // Only an accepted receipt may poll again at once: a released or dropped job comes straight
       // back, and would burn its attempts (SPEC §4.6).
-      const done =
-        assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
+      let done: Outcome | null = null
+      if (assignment !== null) {
+        // A download could take the bandwidth heartbeats need. It resumes where it stopped.
+        yield* Fiber.interrupt(downloads)
+        done = yield* handleAssignment(config, coordinator, assignment)
+        downloads = yield* startDownloads
+      }
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
         yield* Effect.sleep(config.pollSeconds * 1000)
     }

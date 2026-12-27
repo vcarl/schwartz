@@ -26,9 +26,10 @@ import {
 } from "@schwartz/contracts"
 import { Effect } from "effect"
 
-export const hashFile = async (path: string): Promise<string> => {
+export const hashFile = async (path: string, signal?: AbortSignal): Promise<string> => {
   const hash = createHash("sha256")
-  await pipeline(createReadStream(path, { highWaterMark: 1024 * 1024 }), hash)
+  const file = createReadStream(path, { highWaterMark: 1024 * 1024 })
+  await (signal === undefined ? pipeline(file, hash) : pipeline(file, hash, { signal }))
   return hash.digest("hex")
 }
 
@@ -93,6 +94,10 @@ export const addModelSpec = async (home: string, file: string): Promise<string> 
   const spec = await Effect.runPromise(
     decodeStrict(ModelSpec)(JSON.parse(readFileSync(file, "utf8"))),
   )
+  return saveModelSpec(home, spec)
+}
+
+export const saveModelSpec = (home: string, spec: ModelSpec): string => {
   const digest = digestOf(spec)
   const dir = join(home, "models")
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -134,3 +139,15 @@ export const heldModelSpecs = (
         spec.weightsDigests.every((digest) => existsSync(weightsPath(home, digest))),
     )
     .map(([digest]) => digest)
+
+/** Forgets a model spec, and deletes the weights no other known spec needs. */
+export const dropModelSpec = (home: string, digest: string): void => {
+  const spec = knownModelSpecs(home).get(digest)
+  if (spec === undefined) throw new Error("this model was not chosen")
+  rmSync(modelSpecPath(home, digest))
+  const needed = new Set([...knownModelSpecs(home).values()].flatMap((s) => s.weightsDigests))
+  for (const file of spec.weightsDigests)
+    if (!needed.has(file))
+      for (const path of [weightsPath(home, file), `${weightsPath(home, file)}.part`])
+        rmSync(path, { force: true })
+}

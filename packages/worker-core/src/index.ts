@@ -1,5 +1,6 @@
 export { maxBodySize } from "./coordinator.ts"
 export { type Check, doctor, formatReport } from "./doctor.ts"
+export { DownloadError, downloadWeights, missingWeights, pullWeights } from "./download.ts"
 export { type EnrollOutcome, enroll } from "./enroll.ts"
 export { fakeRuntimeLayer } from "./fake-runtime.ts"
 export { readGgufHeader } from "./gguf.ts"
@@ -12,7 +13,16 @@ export {
   type Machine,
   retireKey,
 } from "./machine.ts"
+export { offeredModels, pick } from "./models.ts"
 export { Runtime } from "./runtime.ts"
 export { type NodeAddress, parsePairing, readNode, saveNode } from "./settings.ts"
 export { seal } from "./ticket.ts"
-export { addModelSpec, addWeights, buildDigest, hashFile } from "./weights.ts"
+export {
+  addModelSpec,
+  addWeights,
+  buildDigest,
+  dropModelSpec,
+  hashFile,
+  knownModelSpecs,
+  saveModelSpec,
+} from "./weights.ts"
