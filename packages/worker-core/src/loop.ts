@@ -159,7 +159,11 @@ export const runForever = (config: WorkerConfig) =>
     )
     while (true) {
       const assignment = yield* pollOnce(coordinator)
-      if (assignment === null) yield* Effect.sleep(config.pollSeconds * 1000)
-      else yield* handleAssignment(config, coordinator, assignment)
+      // Only an accepted receipt may poll again at once: a released or dropped job comes straight
+      // back, and would burn its attempts (SPEC §4.6).
+      const done =
+        assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
+      if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
+        yield* Effect.sleep(config.pollSeconds * 1000)
     }
   })

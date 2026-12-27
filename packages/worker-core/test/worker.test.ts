@@ -10,7 +10,7 @@ import {
 import { fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { Effect, Fiber, Layer } from "effect"
 import { expect, it } from "vitest"
-import { fakeRuntimeLayer, maxBodySize, Runtime, runOnce } from "../src/index.ts"
+import { fakeRuntimeLayer, maxBodySize, Runtime, runForever, runOnce } from "../src/index.ts"
 import { RuntimeError } from "../src/runtime.ts"
 import { makeStub, type Options } from "./stub.ts"
 
@@ -126,4 +126,21 @@ it("releases the held ticket when interrupted, as on SIGTERM", async () => {
   )
   expect(stub.kinds()).toEqual(["poll", "heartbeat", "release"])
   expect(stub.requests.at(-1)?.body).toMatchObject({ reason: "worker shutting down" })
+})
+
+it("waits before polling again unless the last receipt was accepted", async () => {
+  const stub = makeStub({ tamperInput: true }) // every ticket is released
+  const program = runForever(stub.config).pipe(
+    Effect.provide(fake()),
+    Effect.provide(stub.client),
+    maxBodySize,
+  )
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(program)
+      yield* Effect.sleep(500)
+      yield* Fiber.interrupt(fiber)
+    }),
+  )
+  expect(stub.kinds().filter((k) => k === "poll")).toHaveLength(1)
 })
