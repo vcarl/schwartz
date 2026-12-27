@@ -6,7 +6,11 @@ import { Context, Data, type Effect } from "effect"
  * A load failed, or the runtime refused one request, which becomes an execution error (SPEC §5.6).
  * The message goes in results and releases: no host data.
  */
-export class RuntimeError extends Data.TaggedError("RuntimeError")<{ readonly message: string }> {}
+export class RuntimeError extends Data.TaggedError("RuntimeError")<{
+  readonly message: string
+  /** The weights, build or template are not the ones the spec names, so trying again is no use. */
+  readonly mismatch?: true
+}> {}
 /** The runtime cannot go on with this ticket, which is released. Never the model's fault. */
 export class RuntimeGone extends Data.TaggedError("RuntimeGone")<{ readonly message: string }> {}
 

@@ -47,11 +47,15 @@ it.each([
   expect(privacyProblems(withOutput(text), OWN)).toEqual([])
 })
 
-it("ignores a hostname or user name that is an ordinary word, but not the home directory (SPEC §5.6)", () => {
+it("ignores a hostname, user name or home directory that is or ends in an ordinary word (SPEC §5.6)", () => {
   const own = ["ubuntu", "root", "/root"]
   expect(privacyProblems(withOutput("log in to ubuntu as root"), own)).toEqual([])
   expect(privacyProblems(withError("the root cause"), own)).toEqual([])
-  expect(privacyProblems(withOutput("see /root/models"), own)).toHaveLength(1)
+  expect(privacyProblems(withOutput("Edit /root/.bashrc"), own)).toEqual([])
+  expect(privacyProblems(withOutput("cd /home/ubuntu/app"), ["/home/ubuntu"])).toEqual([])
+  expect(privacyProblems(withOutput("cd /home/ubuntu/ada"), ["/home/ubuntu/ada"])).toHaveLength(1)
+  // What the worker writes may hold no path at all.
+  expect(privacyProblems(withError("cannot read /root/x"), own)).toHaveLength(1)
 })
 
 it.each([

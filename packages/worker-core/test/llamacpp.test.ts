@@ -22,7 +22,7 @@ import {
   type ModelSpec,
 } from "@schwartz/contracts"
 import { FAKE_WORKER_BUILD } from "@schwartz/contracts/fixtures"
-import { Effect, Exit, Layer, Scope } from "effect"
+import { Effect, Exit, Layer, Logger, Scope } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   addModelSpec,
@@ -34,13 +34,16 @@ import {
   readGgufHeader,
   runOnce,
 } from "../src/index.ts"
-import { listedBackend } from "../src/llamacpp.ts"
+import { listedBackend, withdrawalMs } from "../src/llamacpp.ts"
 import { lockHome } from "../src/lock.ts"
 import { startServer } from "../src/supervisor.ts"
 import { installStandIn, STAND_IN_TEMPLATE, standInGguf } from "../src/testing/index.ts"
 import { makeStub } from "./stub.ts"
 
-afterEach(() => vi.unstubAllEnvs())
+afterEach(() => {
+  vi.unstubAllEnvs()
+  vi.restoreAllMocks()
+})
 
 const temp = () => mkdtempSync(join(tmpdir(), "llamacpp-test-"))
 const running = (pid: number) => {
@@ -226,13 +229,52 @@ it.each(["STAND_IN_CRASH_ON", "STAND_IN_FAIL_ON"])(
   },
 )
 
-it("stops advertising a spec that fails to load until its files change (SPEC §5.6)", async () => {
+it("withdraws a spec for a while after a load failure that may pass (SPEC §5.6)", async () => {
+  const logs: Array<string> = []
+  const capture = Logger.layer([
+    Logger.make(({ message }) => void logs.push([message].flat().join(" "))),
+  ])
+  let now = Date.now()
+  vi.spyOn(Date, "now").mockImplementation(() => now)
+  const { layer, modelSpec } = await setUp()
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* Runtime
+      const minute = 60_000
+      /** Loads, which fails, and expects the spec back after exactly this long. */
+      const failsFor = Effect.fnUntraced(function* (minutes: number) {
+        vi.stubEnv("STAND_IN_FAIL_ON", "hi") // the load probe
+        yield* Effect.flip(runtime.load(modelSpec))
+        now += minutes * minute - 1
+        expect(runtime.modelSpecs()).toEqual([])
+        now += 1
+        expect(runtime.modelSpecs()).toEqual([digestOf(modelSpec)])
+      })
+      yield* failsFor(10)
+      yield* failsFor(20)
+      vi.stubEnv("STAND_IN_FAIL_ON", "")
+      yield* runtime.load(modelSpec)
+      yield* Effect.exit(runtime.load({ ...modelSpec, contextSize: 2048 })) // stops the warm one
+      yield* failsFor(10)
+    }).pipe(Effect.provide(layer), Effect.provide(capture)),
+  )
+  const back = new Date(now).toISOString()
+  expect(logs.filter((l) => l.includes("withdrawn"))).toHaveLength(3)
+  expect(logs.join("\n")).toContain(
+    `model spec ${digestOf(modelSpec)} withdrawn: the runtime gave no usable answer to v1/chat/completions; advertised again at ${back}`,
+  )
+  expect(withdrawalMs(9)).toBe(24 * 60 * 60_000)
+  expect(withdrawalMs(5_000)).toBe(24 * 60 * 60_000)
+})
+
+it("stops advertising a spec whose template is not the one it names until its files change (SPEC §5.6)", async () => {
   const { layer, modelSpec, home } = await setUp(temp(), { chatTemplateDigest: "ab".repeat(32) })
   await Effect.runPromise(
     Effect.gen(function* () {
       const runtime = yield* Runtime
       expect(runtime.modelSpecs()).toEqual([digestOf(modelSpec)])
       yield* Effect.flip(runtime.load(modelSpec))
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 7 * 24 * 60 * 60_000)
       expect(runtime.modelSpecs()).toEqual([])
       yield* Effect.promise(() => addModelSpec(home, join(home, "spec.json")))
       expect(runtime.modelSpecs()).toEqual([digestOf(modelSpec)])
