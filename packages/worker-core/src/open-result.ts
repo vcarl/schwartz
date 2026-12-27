@@ -19,10 +19,11 @@ import { join } from "node:path"
 import {
   canonicalJson,
   decodeCanonical,
-  decodeResult,
   Execution,
   LIMITS,
   type ResultBounds,
+  type ResultHeader,
+  readResult,
   Timestamp,
 } from "@schwartz/contracts"
 import { Effect, Schema } from "effect"
@@ -50,11 +51,11 @@ export const readSealed = Effect.fnUntraced(function* (
 ) {
   if (!existsSync(path)) return null
   const bytes = readFileSync(path)
-  const decoded = yield* Effect.option(decodeResult(bytes, bounds))
-  return decoded._tag === "Some" &&
-    decoded.value.header.ticketDigest === ticketDigest &&
-    decoded.value.executions.length === bounds.executions
-    ? { bytes: new Uint8Array(bytes), digest: decoded.value.digest }
+  const read = yield* Effect.option(readResult(bytes, bounds, () => Effect.void))
+  return read._tag === "Some" &&
+    read.value.header.ticketDigest === ticketDigest &&
+    read.value.executionCount === bounds.executions
+    ? { bytes, digest: read.value.digest }
     : null
 })
 
@@ -68,10 +69,12 @@ const decodeExecution = decodeCanonical(Execution, LIMITS.resultBytes)
 
 export interface OpenResult {
   readonly startedAt: string
-  /** The complete executions of an earlier run, in order. */
-  readonly executions: ReadonlyArray<Execution>
+  /** Complete executions an earlier run left. */
+  readonly count: number
   /** Flushes one more to disk and returns the file's size. */
   readonly append: (execution: Execution) => number
+  /** The whole result body (SPEC §6.2): the header, then the file's own execution lines. */
+  readonly body: (header: ResultHeader) => Uint8Array
 }
 
 /**
@@ -87,7 +90,7 @@ export const openResult = Effect.fnUntraced(function* (
   mkdirSync(directory(home), { recursive: true, mode: 0o700 })
   const path = openPath(home, ticketDigest)
   const bytes = existsSync(path) ? readFileSync(path) : Buffer.alloc(0)
-  const executions: Array<Execution> = []
+  let count = 0
   let startedAt: string | undefined
   let size = 0
   while (size < bytes.length) {
@@ -100,8 +103,8 @@ export const openResult = Effect.fnUntraced(function* (
       startedAt = start.value.startedAt
     } else {
       const execution = yield* Effect.option(decodeExecution(line))
-      if (execution._tag === "None" || !fits(execution.value, executions.length)) break
-      executions.push(execution.value)
+      if (execution._tag === "None" || !fits(execution.value, count)) break
+      count++
     }
     size = end + 1
   }
@@ -113,12 +116,16 @@ export const openResult = Effect.fnUntraced(function* (
   } else if (size < bytes.length) truncateSync(path, size)
   return {
     startedAt,
-    executions,
+    count,
     append: (execution) => {
       const line = Buffer.from(lineOf(execution))
       write(path, line, "a")
       size += line.length
       return size
+    },
+    body: (header) => {
+      const file = readFileSync(path)
+      return Buffer.concat([Buffer.from(lineOf(header)), file.subarray(file.indexOf(0x0a) + 1)])
     },
   }
 })
