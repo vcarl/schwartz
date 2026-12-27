@@ -18,7 +18,7 @@ import {
   LIMITS,
   type ModelSpec,
   type RateLimited,
-  type RequestRefused,
+  RequestRefused,
   SchwartzApi,
   signObject,
   TicketNotLive,
@@ -59,6 +59,7 @@ export interface Options {
   readonly onEnrollment?: (
     request: EnrollmentStatusRequest,
   ) => Effect.Effect<EnrollmentStatus, RequestRefused>
+  readonly refusePoll?: RequestRefused["reason"]
   /** The poll assigns nothing. */
   readonly idle?: () => boolean
 }
@@ -149,6 +150,8 @@ export const makeStub = (options: Options = {}) => {
       })
       .handle("poll", ({ payload }) => {
         requests.push({ kind: "poll", body: payload })
+        if (options.refusePoll)
+          return Effect.fail(new RequestRefused({ reason: options.refusePoll }))
         return Effect.succeed({ assignment: options.idle?.() ? null : assignment })
       })
       .handle("heartbeat", ({ payload }) => {

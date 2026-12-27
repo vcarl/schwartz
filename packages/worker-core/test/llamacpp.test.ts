@@ -1,6 +1,7 @@
 /** The llama.cpp runtime against the stand-in server; no model runs. */
 import { spawn } from "node:child_process"
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -182,6 +183,14 @@ it("copies weights for a container, where the file is on another disk", async ()
   const digest = await addWeights(home, weightsFile, true)
   expect(readFileSync(join(home, "weights", digest)).equals(readFileSync(weightsFile))).toBe(true)
   expect(lstatSync(join(home, "weights", digest)).isSymbolicLink()).toBe(false)
+})
+
+it("says how to make an unreadable file readable", async () => {
+  const { weightsFile } = await installStandIn(temp())
+  chmodSync(weightsFile, 0)
+  const said = /stand-in.gguf cannot be read by the worker.*chmod a\+r/
+  await expect(addWeights(temp(), weightsFile, true)).rejects.toThrow(said)
+  await expect(addModelSpec(temp(), weightsFile)).rejects.toThrow(said)
 })
 
 it("refuses weights that changed in the cache (SPEC §5.6)", async () => {

@@ -185,6 +185,42 @@ it("waits before polling again unless the last receipt was accepted", async () =
   expect(stub.kinds().filter((k) => k === "poll")).toHaveLength(1)
 })
 
+it.each([
+  ["revoked-key", /revoked.*stop the worker.*owner.*Add machine/i, 1],
+  ["unknown-key", /does not know this machine.*Add machine/i, 1],
+  ["wrong-node", /another node.*Add machine/i, 3],
+  ["clock-skew", /clock is 90 s behind.*time synchronization/i, 3],
+] as const)(
+  "says what to do when a poll is refused with %s, and stays up",
+  async (refusePoll, sentence, atLeast) => {
+    const logs: Array<string> = []
+    const capture = Logger.layer([
+      Logger.make(({ message }) => void logs.push([message].flat().join(" "))),
+    ])
+    const stub = makeStub({ refusePoll, clockAheadMs: 90_000 })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const daemon = yield* Effect.forkChild(
+          runForever({ ...stub.config, pollSeconds: 0.05 }).pipe(
+            Effect.provide(fake()),
+            Effect.provide(stub.client),
+            Effect.provide(capture),
+            maxBodySize,
+          ),
+        )
+        yield* Effect.sleep(700)
+        expect(daemon.pollUnsafe()).toBeUndefined() // still running
+        yield* Fiber.interrupt(daemon)
+      }),
+    )
+    const polls = stub.kinds().length
+    // Only a key that no longer counts makes it wait ten minutes.
+    if (atLeast === 1) expect(polls).toBe(1)
+    else expect(polls).toBeGreaterThanOrEqual(atLeast)
+    expect(logs[0]).toMatch(sentence)
+  },
+)
+
 afterEach(() => vi.useRealTimers())
 
 /** Runs `program` on a fake clock, stepping it until it ends. */

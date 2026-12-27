@@ -45,6 +45,12 @@ it.each([
   ["fe80::1%en0", "link-local"],
   ["100.64.0.1", "shared"],
   ["100.128.0.1", "public"],
+  ["fd7a:115c:a1e0::5", "shared"],
+  ["fd7a:115c:a1e1::5", "private"],
+  // Old and local ways to write an IPv4 address in an IPv6 one.
+  ["::192.168.1.1", "reserved"],
+  ["::ffff:0:192.168.1.1", "reserved"],
+  ["64:ff9b:1::c0a8:101", "reserved"],
   // An IPv4 address inside an IPv6 one is still that address.
   ["::ffff:127.0.0.1", "loopback"],
   ["::ffff:c0a8:1", "private"],

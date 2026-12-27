@@ -29,6 +29,7 @@ import {
   Runtime,
   readGgufHeader,
   readNode,
+  requireReadable,
   retireKey,
   runForever,
   runOnce,
@@ -95,6 +96,7 @@ const runtime = Layer.unwrap(
 const inspectWeights = async (first: string) => {
   const files = ggufSet(first)
   const weights: Array<{ digest: string; size: number; name: string }> = []
+  files.forEach(requireReadable)
   for (const file of files)
     weights.push({
       digest: await hashFile(file),
@@ -122,10 +124,12 @@ const onFiles = async (): Promise<unknown> => {
   }
   if (noun === "model" && verb === "add" && file !== undefined && args.length === 3)
     return { modelSpecDigest: await addModelSpec(path("WORKER_HOME"), file) }
-  if (noun === "inspect" && verb !== undefined && args.length === 2)
+  if (noun === "inspect" && verb !== undefined && args.length === 2) {
+    requireReadable(verb)
     return statSync(verb).isDirectory()
       ? { runtimeBuild: await buildDigest(verb) }
       : inspectWeights(verb)
+  }
   throw new Error(USAGE)
 }
 
@@ -267,7 +271,12 @@ const pullHere = (wanted: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     // A node on a private network may name weights there too, once it has answered from there.
     const node = savedNode()
-    yield* Effect.promise(() => network.fetch(node.coordinatorUrl).catch(() => undefined))
+    yield* Effect.promise(() =>
+      network
+        .fetch(node.coordinatorUrl, { signal: AbortSignal.timeout(10_000) })
+        .then((response) => response.body?.cancel())
+        .catch(() => undefined),
+    )
     const home = path("WORKER_HOME")
     const only = wanted.length === 0 ? null : new Set(wanted.map((w) => pick(chosen(), w).digest))
     const missing = [...missingWeights(home, only)]

@@ -26,5 +26,6 @@ export {
   ggufSet,
   hashFile,
   knownModelSpecs,
+  requireReadable,
   saveModelSpec,
 } from "./weights.ts"
