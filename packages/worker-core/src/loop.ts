@@ -1,5 +1,5 @@
 /** The ticket loop (SPEC §4.6, §5.6): poll, check, run, seal, upload, finalize. */
-import { existsSync } from "node:fs"
+import { existsSync, writeFileSync } from "node:fs"
 import {
   type Assignment,
   digestOf,
@@ -7,8 +7,9 @@ import {
   signObject,
   type Ticket,
 } from "@schwartz/contracts"
-import { Data, Effect, Ref } from "effect"
+import { Data, Effect, Fiber, Ref } from "effect"
 import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
+import { keepWeights } from "./download.ts"
 import { lockHome } from "./lock.ts"
 import type { Machine } from "./machine.ts"
 import { discardOthers, openPath, readSealed, writeSealed } from "./open-result.ts"
@@ -23,6 +24,7 @@ import {
   Untrusted,
   verifyAssignment,
 } from "./ticket.ts"
+import { storageHostPath } from "./weights.ts"
 
 export interface WorkerConfig {
   readonly machine: Machine
@@ -134,6 +136,9 @@ export const handleAssignment = (
     const path = openPath(config.home, ticketDigest)
     yield* Effect.sync(() => discardOthers(config.home, ticketDigest))
     const resuming = existsSync(path)
+    const origin = URL.parse(assignment.inputs[0]?.url ?? "")?.origin
+    if (origin !== undefined)
+      yield* onDisk(() => writeFileSync(storageHostPath(config.home), origin)).pipe(Effect.ignore)
     const sealedEarlier = yield* readSealed(path, ticketDigest, boundsOf(assignment))
 
     const progress = yield* Ref.make(0)
@@ -249,12 +254,23 @@ export const runForever = (config: WorkerConfig) =>
       runtime.ref.artifactDigest,
       runtime.modelSpecs,
     )
+    const startDownloads = keepWeights({
+      home: config.home,
+      runtimeBuild: runtime.ref.artifactDigest,
+      say: (text) => void process.stderr.write(`${text}\n`),
+    }).pipe(Effect.forkScoped)
+    let downloads = yield* startDownloads
     while (true) {
       const assignment = yield* pollOnce(config, coordinator)
       // Only an accepted receipt may poll again at once: a released or dropped job comes straight
       // back, and would burn its attempts (SPEC §4.6).
-      const done =
-        assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
+      let done: Outcome | null = null
+      if (assignment !== null) {
+        // A download could take the bandwidth heartbeats need. It resumes where it stopped.
+        yield* Fiber.interrupt(downloads)
+        done = yield* handleAssignment(config, coordinator, assignment)
+        downloads = yield* startDownloads
+      }
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
         yield* Effect.sleep(config.pollSeconds * 1000)
     }

@@ -2,6 +2,8 @@
 
 A mesh of operator-run machines that run inference workloads, starting with LLM evaluation, under a deter-and-detect trust model. [`docs/SPEC.md`](docs/SPEC.md) is the authoritative description of the system.
 
+To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md).
+
 ## Development
 
 Requires the Node version in `.node-version` and pnpm (version pinned in `package.json`).

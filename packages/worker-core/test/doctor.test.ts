@@ -1,0 +1,121 @@
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Effect } from "effect"
+import { afterEach, expect, it, vi } from "vitest"
+import { checkDriver } from "../src/doctor.ts"
+import { type Check, doctor, formatReport, loadMachine } from "../src/index.ts"
+import { installStandIn } from "../src/testing/index.ts"
+import { makeStub, type Options } from "./stub.ts"
+
+afterEach(() => vi.unstubAllEnvs())
+const temp = () => mkdtempSync(join(tmpdir(), "doctor-test-"))
+
+/** Puts an `nvidia-smi` on the PATH that knows two questions. */
+const withNvidia = (gpus: string, driver: string) => {
+  const dir = temp()
+  writeFileSync(
+    join(dir, "nvidia-smi"),
+    `#!/bin/sh\ncase "$1" in *driver_version*) printf '%s\\n' '${driver}';; *) printf '${gpus}';; esac\n`,
+  )
+  chmodSync(join(dir, "nvidia-smi"), 0o755)
+  vi.stubEnv("PATH", `${dir}:${process.env["PATH"]}`)
+}
+const DEVICE = "  CUDA0: NVIDIA Example (24000 MiB, 23000 MiB free)"
+
+const examine = async (
+  options: Options & { readonly cuda?: boolean; readonly joining?: boolean } = {},
+) => {
+  const standIn = await installStandIn(temp())
+  if (options.cuda) {
+    writeFileSync(join(standIn.env.RUNTIME_DIR, "libggml-cuda.so"), "")
+    writeFileSync(join(standIn.env.RUNTIME_DIR, "libcudart.so.12"), "")
+  }
+  const stub = makeStub(options)
+  const { home, coordinatorUrl, coordinatorPublicKey } = stub.config
+  const checks = await Effect.runPromise(
+    doctor({
+      home,
+      runtime: { dir: standIn.env.RUNTIME_DIR, server: standIn.env.LLAMA_SERVER },
+      node: { coordinatorUrl, coordinatorPublicKey },
+      joining: options.joining ?? false,
+    }).pipe(Effect.provide(stub.client)),
+  )
+  const check = (name: string): Check | undefined => checks.find((c) => c.name === name)
+  return { checks, check, stub }
+}
+
+it("passes a machine that can work, and names every check once (SPEC §5.6)", async () => {
+  const standIn = await installStandIn(temp())
+  const { checks } = await examine({ models: [{ modelSpec: standIn.modelSpec, totalBytes: null }] })
+  expect(checks.map((c) => [c.name, c.status])).toEqual([
+    ["runtime", "ok"],
+    ["gpu", "ok"],
+    ["weights", "ok"],
+    ["disk", "ok"],
+    ["node", "ok"],
+    ["clock", "ok"],
+    ["enrollment", "ok"],
+  ])
+})
+
+it("every failure and warning comes with a fix", async () => {
+  const { checks, check } = await examine({ cuda: true, clockAheadMs: 45_000 })
+  expect(check("gpu")).toMatchObject({ status: "failure", fix: expect.stringContaining("--gpus") })
+  expect(check("clock")).toMatchObject({
+    status: "failure",
+    detail: expect.stringMatching(/^this machine's clock is 4[45] s behind/),
+  })
+  // The node lists no model for this build: maybe its owner has not listed the build.
+  expect(check("enrollment")).toMatchObject({ status: "warning" })
+  for (const c of checks) if (c.status !== "ok") expect(c.fix, c.name).toBeTruthy()
+  expect(formatReport(checks)).toMatch(/^FAILURE {2}clock .*\n +-> turn on time/m)
+})
+
+it("warns when the runtime finds fewer GPUs than the machine has", async () => {
+  withNvidia("NVIDIA Example, 24000\\nNVIDIA Example, 24000\\n", "570.124.06")
+  vi.stubEnv("STAND_IN_DEVICES", DEVICE)
+  const { check } = await examine({ cuda: true })
+  expect(check("driver")).toMatchObject({ status: "ok" })
+  expect(check("gpu")).toMatchObject({
+    status: "warning",
+    detail: expect.stringContaining("1 of 2 GPUs"),
+  })
+})
+
+it("fails only below the driver a CUDA version needs, and says which", () => {
+  expect(checkDriver("525.60.12", "12")).toMatchObject({
+    status: "failure",
+    fix: expect.stringContaining("525.60.13"),
+  })
+  expect(checkDriver("525.60.13", "12").status).toBe("note")
+  expect(checkDriver("570.124.06", "12").status).toBe("ok")
+  expect(checkDriver("595.10", "12").status).toBe("ok")
+  expect(checkDriver("579.99", "13").status).toBe("failure")
+})
+
+it("reports a runtime that does not start, a dead node and a refused machine", async () => {
+  const stub = makeStub()
+  const { home, coordinatorPublicKey } = stub.config
+  loadMachine(home, coordinatorPublicKey, true, "cpu")
+  const checks = await Effect.runPromise(
+    doctor({
+      home,
+      runtime: { dir: temp(), server: "llama-server" },
+      node: { coordinatorUrl: "http://stub.test/s3/none", coordinatorPublicKey },
+      joining: false,
+    }).pipe(Effect.provide(stub.client)),
+  )
+  expect(checks.find((c) => c.name === "runtime")).toMatchObject({ status: "failure" })
+  stub.fail("nowhere", 1)
+  const dead = await Effect.runPromise(
+    doctor({
+      home,
+      runtime: null,
+      node: { coordinatorUrl: "http://stub.test/nowhere", coordinatorPublicKey },
+      joining: false,
+    }).pipe(Effect.provide(stub.client)),
+  )
+  expect(dead.find((c) => c.name === "node")).toMatchObject({ status: "failure" })
+  expect(dead.map((c) => c.name)).not.toContain("enrollment")
+})

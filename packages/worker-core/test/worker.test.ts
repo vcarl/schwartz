@@ -16,6 +16,7 @@ import { Effect, Fiber, Layer, Logger } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   fakeRuntimeLayer,
+  HardwareChanged,
   loadMachine,
   maxBodySize,
   Runtime,
@@ -242,7 +243,9 @@ it("refuses to run on changed hardware, but not after an OS update (SPEC §4.3)"
   const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
   loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
-  expect(() => loadMachine(home, config.coordinatorPublicKey, false, "cpu")).toThrow(/enroll/)
+  expect(() => loadMachine(home, config.coordinatorPublicKey, false, "cpu")).toThrow(
+    HardwareChanged,
+  )
 })
 
 it("releases at once when an input is refused, and keeps the signed query out of the logs", async () => {
@@ -291,7 +294,7 @@ it("names the runtime's backend in the hardware class, and refuses another one (
   const enrolled = loadMachine(home, key, true, "metal")
   expect(enrolled.hardwareClass).toMatch(/GiB, metal$/)
   expect(loadMachine(home, key, false, "metal").hardwareClass).toBe(enrolled.hardwareClass)
-  expect(() => loadMachine(home, key, false, "cpu")).toThrow(/new WORKER_HOME/)
+  expect(() => loadMachine(home, key, false, "cpu")).toThrow(HardwareChanged)
 })
 
 it("init never replaces a saved hardware id (SPEC §4.3)", () => {
