@@ -246,6 +246,10 @@ interface Loaded {
   readonly weights: { readonly path: string; readonly stamp: string }
 }
 
+/** How long a spec is not advertised after this many failures to load in a row (SPEC §5.6). */
+export const withdrawalMs = (failures: number): number =>
+  Math.min(10 * 60_000 * 2 ** (failures - 1), 24 * 60 * 60_000)
+
 export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runtime> =>
   Layer.effect(Runtime)(
     Effect.gen(function* () {
@@ -266,8 +270,32 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
       let peak: number | null = null
       /** The weights changed under a server that has since stopped. */
       let changed = false
-      /** Specs that failed to load, and whether their files are still the same (SPEC §5.6). */
-      const unloadable = new Map<string, () => boolean>()
+      /** Specs whose last load failed (SPEC §5.6). */
+      const withdrawn = new Map<
+        string,
+        {
+          readonly failures: number
+          readonly until: number
+          /** New files are worth a try at once. */
+          readonly sameFiles: () => boolean
+        }
+      >()
+      const isWithdrawn = (specDigest: string) => {
+        const w = withdrawn.get(specDigest)
+        return w !== undefined && Date.now() < w.until && w.sameFiles()
+      }
+      const withdraw = (specDigest: string, sameFiles: () => boolean, e: RuntimeError) =>
+        Effect.suspend(() => {
+          const failures = (withdrawn.get(specDigest)?.failures ?? 0) + 1
+          const until = e.mismatch ? Number.POSITIVE_INFINITY : Date.now() + withdrawalMs(failures)
+          withdrawn.set(specDigest, { failures, until, sameFiles })
+          const back = e.mismatch
+            ? "when its files change or the worker restarts"
+            : `at ${new Date(until).toISOString()}`
+          return Effect.logWarning(
+            `model spec ${specDigest} withdrawn: ${e.message}; advertised again ${back}`,
+          )
+        })
 
       const intact = ({ weights }: Loaded) => fileStamp(weights.path) === weights.stamp
       const weightsUnchanged = () => !changed && (current === undefined || intact(current.loaded))
@@ -291,13 +319,14 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
 
       const boot = Effect.fnUntraced(function* (spec: ModelSpec, scope: Scope.Scope) {
         const failed = (message: string) => new RuntimeError({ message })
+        const mismatch = (message: string) => new RuntimeError({ message, mismatch: true })
         // SPEC §4.5: hashed from the files about to be launched.
         const build = yield* Effect.tryPromise({
           try: () => buildDigest(root),
           catch: () => failed("the runtime build cannot be read"),
         })
         if (build !== ref.artifactDigest)
-          return yield* failed("the runtime build changed on disk; restart the worker")
+          return yield* mismatch("the runtime build changed on disk; restart the worker")
         const [wantedWeights, ...others] = spec.weightsDigests
         if (wantedWeights === undefined || others.length > 0)
           return yield* failed("weights in several files are not supported")
@@ -308,7 +337,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
           catch: () => failed("the weights cannot be read"),
         })
         if (weightsDigest !== wantedWeights)
-          return yield* failed("the weights do not match their digest")
+          return yield* mismatch("the weights do not match their digest")
 
         const server = yield* startServer(
           command,
@@ -324,7 +353,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
             within(PROBE_MS, "the template check did not finish"),
           )
           if (chatTemplateDigest !== spec.chatTemplateDigest)
-            return yield* failed("the chat template is not the spec's")
+            return yield* mismatch("the chat template is not the spec's")
           yield* ask(server.port, "/v1/chat/completions", Schema.Unknown, {
             model: spec.name,
             messages: [{ role: "user", content: "hi" }],
@@ -356,9 +385,10 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         const sameFiles = filesOf(spec, specDigest)
         const scope = yield* Scope.fork(layerScope)
         const booted = yield* boot(spec, scope).pipe(
-          Effect.tapError(() => Effect.sync(() => unloadable.set(specDigest, sameFiles))),
+          Effect.tapError((e) => withdraw(specDigest, sameFiles, e)),
           Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, exit))),
         )
+        withdrawn.delete(specDigest)
         current = { specDigest, scope, ...booted }
         return current
       })
@@ -437,7 +467,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         workerBuild,
         modelSpecs: () =>
           heldModelSpecs(options.home, FAMILY, ref.artifactDigest).filter(
-            (digest) => !unloadable.get(digest)?.(),
+            (digest) => !isWithdrawn(digest),
           ),
         load: (spec) =>
           Effect.suspend(() => {

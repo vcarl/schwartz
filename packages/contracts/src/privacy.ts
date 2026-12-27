@@ -36,8 +36,12 @@ const ORDINARY = new Set(
   art bill bob chance dawn drew faith frank grace grant hope jack joy mark max may pat ray rich
   rob rose will`.split(/\s+/),
 )
+/** The identifiers worth looking for. A home directory is as ordinary as its last part. */
 const named = (identifiers: ReadonlyArray<string>) =>
-  identifiers.filter((id) => id !== "" && !ORDINARY.has(id.toLowerCase()))
+  identifiers.filter((id) => {
+    const last = id.split(/[\\/]/).findLast((part) => part !== "")
+    return last !== undefined && !ORDINARY.has(last.toLowerCase())
+  })
 
 /** Exact case, whole words: a user called `ada` must not make every answer naming Ada fail. */
 const inModelText = (text: string, identifiers: ReadonlyArray<string>): string | undefined =>
