@@ -411,3 +411,22 @@ export const modelSpecOf = Effect.fnUntraced(function* (digest: string) {
   const [row] = yield* rowsOf(ModelSpecRow)(sql`SELECT * FROM model_specs WHERE digest = ${digest}`)
   return row === undefined ? yield* Effect.die("ticket for an unknown model spec") : row.spec
 })
+
+/** The specs that run on one of these builds, if the build is on the manifest (SPEC §6.8). */
+export const modelsFor = Effect.fnUntraced(function* (runtimeBuilds: ReadonlyArray<string>) {
+  const sql = yield* SqlClient.SqlClient
+  const rows = yield* rowsOf(ModelSpecRow)(
+    sql`SELECT m.* FROM model_specs m
+      WHERE EXISTS (
+        SELECT 1 FROM runtime_builds r
+        WHERE r.digest IN ${sql.in(runtimeBuilds)} AND m.spec->'runtimeBuilds' ? r.digest)
+      ORDER BY m.added_at DESC, m.digest LIMIT 1000`,
+  )
+  return rows.map(({ spec }) => ({
+    modelSpec: spec,
+    totalBytes:
+      spec.weightsSources.length === spec.weightsDigests.length
+        ? spec.weightsSources.reduce((bytes, s) => bytes + s.size, 0)
+        : null,
+  }))
+})

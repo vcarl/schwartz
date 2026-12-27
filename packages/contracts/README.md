@@ -21,7 +21,7 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 - **Models and inputs:** `ModelSpec`, `InputBlob`, `buildRequest`
 - **Log:** `LogEntry`, `nextLogEntry`, `logEntryHash`, `verifyLogChain`, `GENESIS_HASH`, type `LogEvent`
 - **Usage:** `UsageRecord`, `UsageQuantity`, `UsageCounts`, `Purpose`, `ServiceClass`
-- **API:** `SchwartzApi` (group `worker`), `EnrollmentStatusRequest`, `PollRequest`, `HeartbeatRequest`, `ReleaseRequest`, `UploadRequest`, `FinalizeRequest`, `Assignment`, `MAX_CLOCK_SKEW_MS`; errors `RequestRefused` (403), `TicketNotLive` (409) and `RateLimited` (429)
+- **API:** `SchwartzApi` (group `worker`), `EnrollmentStatusRequest`, `ModelsRequest`, `AvailableModels`, `PollRequest`, `HeartbeatRequest`, `ReleaseRequest`, `UploadRequest`, `FinalizeRequest`, `Assignment`, `MAX_CLOCK_SKEW_MS`; errors `RequestRefused` (403), `TicketNotLive` (409) and `RateLimited` (429)
 - **Keys:** `generateKeyPair`, `importPrivateKey`, `exportPrivateKey`, `keyIdOf`, `workerIdOf`, `signObject`, `verifyObject`, type `KeyPair`
 - **Bytes:** `canonicalJson`, `canonicalBytes`, `digestOf`, `digestBytes`, `decodeStrict`, `decodeCanonical`, `DecodeError`
 - **Privacy:** `privacyProblems`, and its parts `headerPrivacyProblems` and `executionPrivacyProblems`

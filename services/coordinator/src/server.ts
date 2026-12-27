@@ -20,7 +20,15 @@ import { SqlClient } from "effect/sql"
 import { boundsOf, finalize, Intake } from "./intake.ts"
 import { CoordinatorKey, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
-import { heartbeat, lockLiveTicket, modelSpecOf, release, sweep, ticketFor } from "./tickets.ts"
+import {
+  heartbeat,
+  lockLiveTicket,
+  modelSpecOf,
+  modelsFor,
+  release,
+  sweep,
+  ticketFor,
+} from "./tickets.ts"
 
 /** The worker whose enrolled, unrevoked key signed this request, for this node, now. */
 const authenticate = Effect.fnUntraced(function* (request: {
@@ -64,6 +72,12 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
     // The pairing endpoints exist only in the contract yet.
     .handle("enroll", () => Effect.die("not implemented"))
     .handle("enrollment", () => Effect.die("not implemented"))
+    .handle("models", ({ payload }) =>
+      Effect.gen(function* () {
+        yield* authenticate(payload)
+        return { models: yield* modelsFor(payload.runtimeBuilds) }
+      }).pipe(answer),
+    )
     .handle("poll", ({ payload }) =>
       Effect.gen(function* () {
         const worker = yield* authenticate(payload)
