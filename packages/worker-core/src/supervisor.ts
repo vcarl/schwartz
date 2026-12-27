@@ -36,7 +36,7 @@ const freePort = (): Promise<number> =>
  * The runtime's own settings and the dynamic loader's would change what a pinned build does
  * (llama-server reads every one of its flags from `LLAMA_ARG_*`).
  */
-const cleanEnv = () =>
+export const cleanEnv = () =>
   Object.fromEntries(
     Object.entries(process.env).filter(([name]) => !/^(LLAMA|GGML|DYLD|LD)_/.test(name)),
   )
@@ -44,6 +44,7 @@ const cleanEnv = () =>
 export const startServer = (
   command: string,
   args: (port: number) => ReadonlyArray<string>,
+  cwd: string,
   graceMs: number,
 ): Effect.Effect<Server, RuntimeError, Scope.Scope> =>
   Effect.gen(function* () {
@@ -58,7 +59,7 @@ export const startServer = (
         const watchdog = spawn(
           process.execPath,
           [WATCHDOG, String(graceMs), command, ...args(port)],
-          { detached: true, stdio: ["ignore", "pipe", "pipe", "ipc"], env: cleanEnv() },
+          { detached: true, stdio: ["ignore", "pipe", "pipe", "ipc"], env: cleanEnv(), cwd },
         )
         const state = { running: true, tail: "" }
         const killGroup = () => {

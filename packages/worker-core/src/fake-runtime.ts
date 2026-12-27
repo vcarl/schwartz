@@ -25,6 +25,7 @@ export const fakeRuntimeLayer = (options: FakeRuntimeOptions): Layer.Layer<Runti
           weightsDigests: spec.weightsDigests,
           chatTemplateDigest: spec.chatTemplateDigest,
         }),
+      weightsUnchanged: () => true,
       complete: (request) =>
         Effect.gen(function* () {
           const started = performance.now()

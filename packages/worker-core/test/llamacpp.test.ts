@@ -1,6 +1,15 @@
 /** The llama.cpp runtime against the stand-in server; no model runs. */
 import { spawn } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -13,7 +22,7 @@ import {
   type ModelSpec,
 } from "@schwartz/contracts"
 import { FAKE_WORKER_BUILD } from "@schwartz/contracts/fixtures"
-import { Effect, Exit, Scope } from "effect"
+import { Effect, Exit, Layer, Scope } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   addModelSpec,
@@ -26,6 +35,7 @@ import {
   runOnce,
 } from "../src/index.ts"
 import { listedBackend } from "../src/llamacpp.ts"
+import { lockHome } from "../src/lock.ts"
 import { startServer } from "../src/supervisor.ts"
 import { installStandIn, STAND_IN_TEMPLATE, standInGguf } from "../src/testing/index.ts"
 import { makeStub } from "./stub.ts"
@@ -103,7 +113,10 @@ it("releases a ticket whose template is not the spec's before any input runs (SP
   const outcome = await Effect.runPromise(
     runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
   )
-  expect(outcome).toMatchObject({ outcome: "released", reason: "chat template digest mismatch" })
+  expect(outcome).toMatchObject({
+    outcome: "released",
+    reason: "runtime failed to load: the chat template is not the spec's",
+  })
 })
 
 it("advertises only specs whose weights are held and whose build matches", async () => {
@@ -133,7 +146,7 @@ it("refuses weights that changed in the cache (SPEC §5.6)", async () => {
   await expect(Effect.runPromise(load)).rejects.toThrow("the weights do not match their digest")
 })
 
-it("stays warm between jobs, restarts for another spec, and restarts after a crash", async () => {
+it("stays warm between jobs, restarts for another spec, and survives a request that kills it", async () => {
   vi.stubEnv("STAND_IN_CRASH_ON", "boom")
   // The stand-in's boot takes this long, so a load that did not boot is quicker.
   vi.stubEnv("STAND_IN_BOOT_MS", "700")
@@ -165,19 +178,94 @@ it("stays warm between jobs, restarts for another spec, and restarts after a cra
       const split = yield* answer("Repeat this word: 🍊")
       expect(split).toMatchObject({ output: "🍊", usage: { completionTokens: 3 } })
       expect(split.tokens.ids).toHaveLength(2)
-      // One crash fails one execution; an answer in between starts the count again.
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
-      expect((yield* answer("Repeat this word: fig")).finishReason).toBe("stop")
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
-      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
+      // Three failures of one execution are the end of it, but not of the runtime.
       expect(yield* Effect.flip(answer("boom"))).toMatchObject({
         _tag: "RuntimeGone",
-        message: "the runtime crashed 3 times in a row",
+        message: "failed 3 times in a row: the runtime crashed or dropped the request",
       })
+      expect((yield* answer("Repeat this word: fig")).output).toBe("fig")
     }).pipe(Effect.provide(layer)),
   )
 }, 30_000)
+
+/** A one-execution job against the stand-in with these switches. */
+const runSingle = async (switches: Record<string, string>) => {
+  for (const [name, value] of Object.entries(switches)) vi.stubEnv(name, value)
+  const { modelSpec } = await installStandIn(temp())
+  const stub = makeStub({ modelSpec, single: true })
+  const { layer } = await setUp(stub.config.home)
+  const outcome = await Effect.runPromise(
+    runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
+  )
+  return { stub, outcome }
+}
+
+it.each([
+  ["STAND_IN_CRASH_ON", "the runtime crashed or dropped the request"],
+  ["STAND_IN_FAIL_ON", "the runtime answered with HTTP 500: server_error"],
+])("releases a job of one execution after three failures, and says why: %s", async (name, why) => {
+  const { stub, outcome } = await runSingle({ [name]: "tangerine" })
+  expect(outcome).toMatchObject({
+    outcome: "released",
+    reason: `input ${stub.ticket.inputs[0]}, sample 0: failed 3 times in a row: ${why}`,
+  })
+  expect(stub.uploads.size).toBe(0)
+})
+
+it.each(["STAND_IN_CRASH_ON", "STAND_IN_FAIL_ON"])(
+  "runs an execution again after a failure and records only the answer: %s (SPEC §5.6)",
+  async (name) => {
+    const once = join(temp(), "failed")
+    const { stub, outcome } = await runSingle({ [name]: "tangerine", STAND_IN_FAIL_ONCE: once })
+    expect(outcome).toMatchObject({ outcome: "receipt" })
+    expect(existsSync(once)).toBe(true)
+    const bytes = [...stub.uploads.values()][0] ?? new Uint8Array()
+    const { executions } = await Effect.runPromise(decodeResult(bytes))
+    expect(executions).toHaveLength(1)
+    expect(executions[0]).toMatchObject({ output: "tangerine", error: null })
+  },
+)
+
+it("stops advertising a spec that fails to load until its files change (SPEC §5.6)", async () => {
+  const { layer, modelSpec, home } = await setUp(temp(), { chatTemplateDigest: "ab".repeat(32) })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* Runtime
+      expect(runtime.modelSpecs()).toEqual([digestOf(modelSpec)])
+      yield* Effect.flip(runtime.load(modelSpec))
+      expect(runtime.modelSpecs()).toEqual([])
+      yield* Effect.promise(() => addModelSpec(home, join(home, "spec.json")))
+      expect(runtime.modelSpecs()).toEqual([digestOf(modelSpec)])
+    }).pipe(Effect.provide(layer)),
+  )
+})
+
+it("releases a ticket whose weights changed while it ran, and loads them again for the next", async () => {
+  const prepared = await installStandIn(temp())
+  const stub = makeStub({ modelSpec: prepared.modelSpec })
+  const { layer, modelSpec } = await setUp(stub.config.home)
+  const cached = join(stub.config.home, "weights", modelSpec.weightsDigests[0] ?? "")
+  let touch = true
+  const touching = Layer.effect(Runtime)(
+    Effect.map(Runtime, (base) => ({
+      ...base,
+      complete: (request: Uint8Array) => {
+        if (touch) utimesSync(cached, 1, 1)
+        touch = false
+        return base.complete(request)
+      },
+    })),
+  ).pipe(Layer.provide(layer))
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      expect(yield* runOnce(stub.config)).toMatchObject({
+        outcome: "released",
+        reason: expect.stringContaining("the weights changed while the ticket ran"),
+      })
+      expect(yield* runOnce(stub.config)).toMatchObject({ outcome: "receipt" })
+    }).pipe(Effect.provide(touching), Effect.provide(stub.client), maxBodySize),
+  )
+})
 
 it("fails an execution over the context without restarting", async () => {
   const { layer, modelSpec } = await setUp(temp(), { contextSize: 200 })
@@ -200,7 +288,9 @@ it("escalates from SIGTERM to SIGKILL when the scope closes (SPEC §5.6)", async
   vi.stubEnv("STAND_IN_IGNORE_SIGTERM", "1")
   const scope = await Effect.runPromise(Scope.make())
   const server = await Effect.runPromise(
-    startServer(STAND_IN, (port) => ["--port", String(port)], 300).pipe(Scope.provide(scope)),
+    startServer(STAND_IN, (port) => ["--port", String(port)], tmpdir(), 300).pipe(
+      Scope.provide(scope),
+    ),
   )
   await new Promise((r) => setTimeout(r, 400)) // until it has its SIGTERM handler
   expect(running(server.pid)).toBe(true)
@@ -221,7 +311,7 @@ it.each(["SIGKILL", "SIGABRT"] as const)(
         `import { Effect } from "effect"
          import { startServer } from ${JSON.stringify(new URL("../src/supervisor.ts", import.meta.url).href)}
          Effect.runFork(Effect.scoped(Effect.gen(function* () {
-           const server = yield* startServer(${JSON.stringify(STAND_IN)}, (port) => ["--port", String(port)], 500)
+           const server = yield* startServer(${JSON.stringify(STAND_IN)}, (port) => ["--port", String(port)], "/", 500)
            process.stdout.write(String(server.pid))
            yield* Effect.sleep(60_000)
          })))`,
@@ -236,6 +326,32 @@ it.each(["SIGKILL", "SIGABRT"] as const)(
     await until(() => !running(pid))
   },
 )
+
+it("frees the worker home when its daemon is killed (SPEC §5.6)", async () => {
+  const home = temp()
+  const daemon = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { Effect } from "effect"
+       import { lockHome } from ${JSON.stringify(new URL("../src/lock.ts", import.meta.url).href)}
+       Effect.runFork(Effect.scoped(Effect.gen(function* () {
+         yield* lockHome(${JSON.stringify(home)})
+         process.stdout.write("held")
+         yield* Effect.sleep(60_000)
+       })))`,
+    ],
+    { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "pipe", "inherit"] },
+  )
+  await new Promise((resolve) => daemon.stdout.once("data", resolve))
+  const lock = Effect.scoped(lockHome(home))
+  await expect(Effect.runPromise(lock)).rejects.toThrow(/another worker/)
+  const gone = new Promise((resolve) => daemon.once("exit", resolve))
+  daemon.kill("SIGKILL")
+  await gone
+  await Effect.runPromise(lock)
+})
 
 it("digests a build with its symlinks, and refuses one that points outside (SPEC §4.5)", async () => {
   const dir = temp()

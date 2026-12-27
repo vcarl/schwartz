@@ -9,6 +9,7 @@ import {
 } from "@schwartz/contracts"
 import { Data, Effect, Ref } from "effect"
 import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
+import { lockHome } from "./lock.ts"
 import type { Machine } from "./machine.ts"
 import { discardOthers, openPath, readSealed, writeSealed } from "./open-result.ts"
 import { Runtime } from "./runtime.ts"
@@ -225,6 +226,7 @@ const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
 /** Polls once and handles the ticket it gets, if any. */
 export const runOnce = (config: WorkerConfig) =>
   Effect.gen(function* () {
+    yield* lockHome(config.home)
     const runtime = yield* Runtime
     const coordinator = yield* makeCoordinator(
       config.machine,
@@ -234,11 +236,12 @@ export const runOnce = (config: WorkerConfig) =>
     )
     const assignment = yield* pollOnce(config, coordinator)
     return assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
-  })
+  }).pipe(Effect.scoped)
 
 /** Polls until interrupted. SIGTERM interrupts it: a held ticket is released first. */
 export const runForever = (config: WorkerConfig) =>
   Effect.gen(function* () {
+    yield* lockHome(config.home)
     const runtime = yield* Runtime
     const coordinator = yield* makeCoordinator(
       config.machine,
@@ -255,4 +258,4 @@ export const runForever = (config: WorkerConfig) =>
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
         yield* Effect.sleep(config.pollSeconds * 1000)
     }
-  })
+  }).pipe(Effect.scoped)

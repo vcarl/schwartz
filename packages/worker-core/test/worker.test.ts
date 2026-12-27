@@ -1,5 +1,5 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   buildRequest,
@@ -117,6 +117,34 @@ it("releases rather than seals a result holding a host path (SPEC §5.6)", async
   expect(outcome).toMatchObject({ outcome: "released" })
   expect(JSON.stringify(outcome)).not.toContain("bob")
   expect(stub.kinds()).toEqual(["poll", "heartbeat", "release"])
+})
+
+it("checks each execution for private data as it finishes (SPEC §5.6)", async () => {
+  let executed = 0
+  const leaky = Layer.effect(Runtime)(
+    Effect.gen(function* () {
+      const base = yield* Runtime
+      return {
+        ...base,
+        complete: (request: Uint8Array) => {
+          executed += 1
+          return base.complete(request).pipe(Effect.map((c) => ({ ...c, output: homedir() })))
+        },
+      }
+    }),
+  ).pipe(Layer.provide(fake()))
+  expect(await Effect.runPromise(run({}, leaky).program)).toMatchObject({ outcome: "released" })
+  expect(executed).toBe(1)
+})
+
+it("lets one daemon at a time use a WORKER_HOME (SPEC §5.6)", async () => {
+  const { stub, program } = run({}, fake(300))
+  const first = Effect.runPromise(program)
+  await new Promise((r) => setTimeout(r, 200))
+  await expect(Effect.runPromise(program)).rejects.toThrow(/another worker/)
+  expect(await first).toMatchObject({ outcome: "receipt" })
+  expect(stub.kinds()).not.toContain("release")
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "receipt" })
 })
 
 it("heartbeats in the background and drops the result once the lease is gone (SPEC §4.6)", async () => {

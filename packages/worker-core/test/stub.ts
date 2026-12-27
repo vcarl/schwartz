@@ -40,6 +40,8 @@ export interface Options {
   readonly inputStatuses?: ReadonlyArray<number>
   /** The model spec the ticket names, in place of the fake one. */
   readonly modelSpec?: ModelSpec
+  /** One input, one sample. */
+  readonly single?: boolean
   /** The poll assigns nothing. */
   readonly idle?: () => boolean
 }
@@ -59,7 +61,7 @@ export const makeStub = (options: Options = {}) => {
   }
 
   const store = new Map<string, Uint8Array>()
-  const inputs = fakeJobFile.items.map((item) => {
+  const inputs = fakeJobFile.items.slice(0, options.single ? 1 : undefined).map((item) => {
     const bytes = canonicalBytes(item.input)
     const digest = digestBytes(bytes)
     store.set(`/s3/inputs/${digest}`, options.tamperInput ? canonicalBytes({ other: 1 }) : bytes)
@@ -75,11 +77,13 @@ export const makeStub = (options: Options = {}) => {
     modelSpecDigest: digestOf(modelSpec),
     runtimeBuild: options.modelSpec?.runtimeBuilds[0] ?? FAKE_RUNTIME.artifactDigest,
     inputs: inputs.map((i) => i.digest),
-    samples: 2,
-    seeds: [
-      [1, 2],
-      [3, 4],
-    ],
+    samples: options.single ? 1 : 2,
+    seeds: options.single
+      ? [[1]]
+      : [
+          [1, 2],
+          [3, 4],
+        ],
     release: fakeJobFile.release,
     workerId: machine.workerId,
     machineKeyId: machine.pair.keyId,
