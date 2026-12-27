@@ -239,7 +239,12 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
       say(
         `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.totalBytes === null ? "no download" : gib(m.totalBytes).padStart(11)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
       )
-    if (picked.length > 0)
+    for (const offer of picked)
+      if (offer.totalBytes === null)
+        say(
+          `\n${offer.name} has no download: add its files with \`schwartz-worker weights add <file>\`.`,
+        )
+    if (picked.some((offer) => offer.totalBytes !== null))
       say(
         "\nThe running worker downloads chosen models. To do it now: schwartz-worker weights pull",
       )
