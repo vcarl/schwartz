@@ -49,7 +49,20 @@ export type WebAuthnJson = typeof WebAuthnJson.Type
 const Options = Schema.Struct({ options: WebAuthnJson })
 const Response = Schema.Struct({ response: WebAuthnJson })
 
-/** A machine that asked to join and waits for its operator (SPEC §4.3). */
+/** Why a machine that asked to join did not become a worker. */
+export const EnrollmentEnd = Schema.Literals([
+  /** Nobody confirmed it in time. */
+  "expired",
+  "discarded",
+  /** A second request came with its token: somebody else may have seen the command (SPEC §4.3). */
+  "token-reused",
+])
+export type EnrollmentEnd = typeof EnrollmentEnd.Type
+
+/**
+ * A machine that asked to join: it waits for its operator, or stopped waiting in the last ten
+ * minutes without becoming a worker (SPEC §4.3).
+ */
 export const PendingEnrollment = Schema.Struct({
   enrollmentId: Uuid,
   fingerprintWords: FingerprintWords,
@@ -60,7 +73,11 @@ export const PendingEnrollment = Schema.Struct({
   /** Where the request came from on the network. */
   address: Label(64),
   requestedAt: Timestamp,
+  /** No event marks this moment: ask for the list again when it comes. */
   expiresAt: Timestamp,
+  /** Both null while it waits, both set once it no longer can be confirmed. */
+  endedAt: Schema.NullOr(Timestamp),
+  endedReason: Schema.NullOr(EnrollmentEnd),
 })
 export type PendingEnrollment = typeof PendingEnrollment.Type
 
@@ -232,6 +249,8 @@ export class Conflict extends Schema.TaggedError<Conflict>()(
       "passkey-registered",
       /** This machine key already belongs to a worker. */
       "already-enrolled",
+      /** The machine is one that no longer waits: why it does not. */
+      ...EnrollmentEnd.literals,
       "worker-revoked",
       /** Only a job that ran out of attempts can be queued again. */
       "job-not-abandoned",
@@ -310,7 +329,7 @@ const SignedInGroup = HttpApiGroup.make("console")
     HttpApiEndpoint.post("confirmOptions", "/enrollments/:enrollmentId/confirm/options", {
       ...enrollment,
       success: Options,
-      error: NotFound,
+      error: [NotFound, Conflict],
     }),
     HttpApiEndpoint.post("confirm", "/enrollments/:enrollmentId/confirm", {
       ...enrollment,
@@ -321,7 +340,7 @@ const SignedInGroup = HttpApiGroup.make("console")
     HttpApiEndpoint.post("discard", "/enrollments/:enrollmentId/discard", {
       ...enrollment,
       success: HttpApiSchema.NoContent,
-      error: NotFound,
+      error: [NotFound, Conflict],
     }),
     /** An operator's own workers; every worker for the owner. Revoked ones too. */
     HttpApiEndpoint.get("workers", "/workers", { success: Schema.Array(WorkerSummary) }),
