@@ -47,6 +47,17 @@ export const decodeStrict = <S extends Schema.ConstraintDecoder<unknown>>(schema
 /** Refuses invalid UTF-8, and keeps a byte order mark so that it is refused as JSON. */
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
+/**
+ * Real time, not Effect's clock, for the event loop to serve others after a step that held it up.
+ * One turn of the loop is not enough: a request needs several round trips to the database.
+ */
+const PAUSE_MS = 25
+/** Call between steps that may be slow, with when the last one began. */
+export const pauseAfter = (began: number): Effect.Effect<void> =>
+  performance.now() - began > PAUSE_MS
+    ? Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, PAUSE_MS)))
+    : Effect.void
+
 /** Decodes a content-addressed object: bounded, strict, and byte for byte canonical. */
 export const decodeCanonical = <S extends Schema.ConstraintDecoder<unknown>>(
   schema: S,
@@ -60,13 +71,17 @@ export const decodeCanonical = <S extends Schema.ConstraintDecoder<unknown>>(
       try: () => utf8.decode(bytes),
       catch: () => new DecodeError({ message: "not UTF-8" }),
     })
+    let began = performance.now()
     const json = yield* Effect.try({
       try: (): unknown => JSON.parse(text),
       catch: () => new DecodeError({ message: "not JSON" }),
     })
+    yield* pauseAfter(began)
+    began = performance.now()
     const value = yield* decode(json).pipe(
       Effect.mapError((e) => new DecodeError({ message: e.message.slice(0, 500).toWellFormed() })),
     )
+    yield* pauseAfter(began)
     if (canonicalJson(value) !== text)
       return yield* new DecodeError({ message: "not canonical JSON" })
     return value

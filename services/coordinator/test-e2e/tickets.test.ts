@@ -504,6 +504,17 @@ layer(Live)("tickets and intake", (it) => {
     }),
   )
 
+  it.effect("a body broken at its end fails check 4, whatever its first execution did", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(1, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const body = first(() => ({ requestDigest: other }))(run(ticket, model, iso(yield* now)))
+      const cut = encodeResult(body).bytes.subarray(0, -1)
+      const receipt = yield* submit(worker, ticket, body, cut)
+      expect(receipt).toMatchObject({ failedCheck: "body", reason: "last line has no newline" })
+    }),
+  )
+
   it.effect("rejects an execution already accepted under another ticket (SPEC §4.6)", () =>
     Effect.gen(function* () {
       const { model, workers } = yield* setup(2, 2)

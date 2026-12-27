@@ -151,6 +151,9 @@ export const addModel = Effect.fnUntraced(function* (path: string) {
   return { modelSpecDigest: digest }
 })
 
+/** With top-5 logprobs. For a warning only: `resultBytesLimit` allows more per token. */
+const TYPICAL_BYTES_PER_TOKEN = 160
+
 /** Queues a job. The same requester and reference again returns the first job (SPEC §6.7). */
 export const addJob = Effect.fnUntraced(function* (path: string) {
   const sql = yield* SqlClient.SqlClient
@@ -167,6 +170,14 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
     FROM model_specs WHERE digest = ${job.modelSpecDigest}`
   if (model === undefined)
     return yield* new OwnerError({ message: `no model spec ${job.modelSpecDigest}` })
+
+  const tokens = job.items.length * job.samples * model.tokenLimit
+  if (tokens * TYPICAL_BYTES_PER_TOKEN > LIMITS.resultBytes)
+    yield* Effect.logWarning(
+      `if every answer runs to the token limit, the result will not fit: ${tokens} tokens take ` +
+        `about ${Math.ceil((tokens * TYPICAL_BYTES_PER_TOKEN) / 2 ** 20)} MiB, and the limit is ` +
+        `${LIMITS.resultBytes / 2 ** 20} MiB. Consider fewer items or samples.`,
+    )
 
   yield* Effect.forEach(inputs, (i) => store.put(keys.input(i.digest), i.bytes), {
     concurrency: 16,

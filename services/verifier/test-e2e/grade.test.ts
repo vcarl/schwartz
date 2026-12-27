@@ -15,10 +15,12 @@ import {
 import {
   FAKE_RUNTIME,
   FAKE_WORKER_BUILD,
+  fakeCodeJobFile,
   fakeCompletion,
   fakeJobFile,
   fakeModelSpec,
 } from "@schwartz/contracts/fixtures"
+import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
 import { scorerDigest } from "@schwartz/scorers"
 import { ConfigProvider, Effect, Layer } from "effect"
@@ -36,7 +38,10 @@ const coordinator = generateKeyPair()
 const hex = () => digestOf(randomUUID())
 
 /** An accepted result of fakeJobFile (2 items x 2 samples) as intake would leave it. */
-const seed = (mutate: (e: Execution, i: number) => Execution = (e) => e) =>
+const seed = (
+  mutate: (e: Execution, i: number) => Execution = (e) => e,
+  job: JobFile = fakeJobFile,
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const store = yield* ArtifactStore
@@ -49,9 +54,9 @@ const seed = (mutate: (e: Execution, i: number) => Execution = (e) => e) =>
     yield* sql`INSERT INTO operators ${sql.insert({ id: operatorId, handle: `op-${workerId}`, admittedAt: at })}`
     yield* sql`INSERT INTO workers ${sql.insert({ id: workerId, operatorId, machineKeyId, supplierAccount: "s", enrollment: sql.json({}) })}`
     yield* sql`INSERT INTO model_specs ${sql.insert({ digest: modelSpecDigest, spec: sql.json(fakeModelSpec), addedAt: at })} ON CONFLICT DO NOTHING`
-    yield* sql`INSERT INTO jobs ${sql.insert({ id: jobId, requester: "owner", requesterReference: jobId, workload: "eval", purpose: "requested", modelSpecDigest, release: sql.json(fakeJobFile.release), requiresAttestation: "none", samples: 2, tokenLimit: fakeModelSpec.maxTokens, deadline: null, serviceClass: "interruptible", state: "accepted", queuedAt: at })}`
-    const inputs = fakeJobFile.items.map((i) => digestOf(i.input))
-    for (const [position, item] of fakeJobFile.items.entries())
+    yield* sql`INSERT INTO jobs ${sql.insert({ id: jobId, requester: "owner", requesterReference: jobId, workload: "eval", purpose: "requested", modelSpecDigest, release: sql.json(job.release), requiresAttestation: "none", samples: job.samples, tokenLimit: fakeModelSpec.maxTokens, deadline: null, serviceClass: "interruptible", state: "accepted", queuedAt: at })}`
+    const inputs = job.items.map((i) => digestOf(i.input))
+    for (const [position, item] of job.items.entries())
       yield* sql`INSERT INTO job_items ${sql.insert({ jobId, position, itemKey: item.key, inputDigest: inputs[position], scorer: sql.json(item.scorer) })}`
     const ticket = signObject(coordinator, {
       kind: "ticket",
@@ -62,9 +67,9 @@ const seed = (mutate: (e: Execution, i: number) => Execution = (e) => e) =>
       modelSpecDigest,
       runtimeBuild: FAKE_RUNTIME.artifactDigest,
       inputs,
-      samples: 2,
-      seeds: inputs.map(() => [1, 2]),
-      release: fakeJobFile.release,
+      samples: job.samples,
+      seeds: inputs.map(() => Array.from({ length: job.samples }, (_, k) => k + 1)),
+      release: job.release,
       workerId,
       machineKeyId,
       operatorId,
@@ -80,9 +85,9 @@ const seed = (mutate: (e: Execution, i: number) => Execution = (e) => e) =>
 
     // Execution digests are unique across tickets (SPEC §4.6), so each seeding draws new seeds.
     const base = Math.floor(Math.random() * 1e9)
-    const executions = fakeJobFile.items
+    const executions = job.items
       .flatMap((item, i) =>
-        [0, 1].map((sample): Execution => {
+        Array.from({ length: job.samples }, (_, sample) => sample).map((sample): Execution => {
           const seed = base + sample
           const request = buildRequest(fakeModelSpec, item.input, seed)
           const done = fakeCompletion(request.bytes)
@@ -188,6 +193,30 @@ layer(
       expect(all.every((g) => g.score === 0)).toBe(true)
       expect(all[0]?.detail).toContain("a\\x00b")
       expect(all.every((g) => (g.detail?.length ?? 0) <= 1_003)).toBe(true)
+    }),
+  )
+
+  it.effect("grades code in the sandbox; Docker being down is an outage that writes nothing", () =>
+    Effect.gen(function* () {
+      const answer = (e: Execution, i: number): Execution =>
+        i === 0
+          ? { ...e, output: "def add(a, b):\n    return a + b\n" }
+          : { ...e, output: "tangerine" }
+      const { ticketId } = yield* seed(answer, fakeCodeJobFile)
+      const saved = process.env["DOCKER_HOST"]
+      process.env["DOCKER_HOST"] = "unix:///nonexistent/docker.sock"
+      const down = yield* Effect.exit(sweep).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (saved === undefined) delete process.env["DOCKER_HOST"]
+            else process.env["DOCKER_HOST"] = saved
+          }),
+        ),
+      )
+      expect(down._tag).toBe("Failure")
+      expect(yield* grades(ticketId)).toEqual([])
+      expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
+      expect((yield* grades(ticketId)).map((g) => g.score)).toEqual([1, 1])
     }),
   )
 
