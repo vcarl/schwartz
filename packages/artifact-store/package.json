@@ -1,0 +1,25 @@
+{
+  "name": "@schwartz/artifact-store",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "S3/R2 client and presigned URLs; used by services only (SPEC \u00a79.3).",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "e2e": "vitest run --config vitest.e2e.config.ts"
+  },
+  "dependencies": {
+    "aws4fetch": "catalog:",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

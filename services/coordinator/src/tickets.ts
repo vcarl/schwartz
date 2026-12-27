@@ -1,0 +1,390 @@
+/**
+ * The job queue, leases and tickets (SPEC §4.6), and the usage record that ends each ticket
+ * (SPEC §6.7).
+ *
+ * Every transaction takes its locks in one order: worker, ticket, log, job. Only `keepAlive` locks
+ * several tickets, and it takes no other lock that a ticket's holder waits for.
+ */
+import { randomBytes, randomInt, randomUUID } from "node:crypto"
+import {
+  type Advertisement,
+  decodeStrict,
+  digestOf,
+  type Execution,
+  LIMITS,
+  RequestRefused,
+  type ResultBody,
+  signObject,
+  type Ticket,
+  TicketNotLive,
+  type UsageCounts,
+  UsageRecord,
+} from "@schwartz/contracts"
+import { JobItemRow, JobRow, ModelSpecRow, TicketRow, WorkerRow } from "@schwartz/db-schema"
+import { Effect, Schema } from "effect"
+import { SqlClient } from "effect/sql"
+import { CoordinatorKey, iso, now, Settings } from "./node.ts"
+import { rowsOf } from "./sql.ts"
+
+/**
+ * A longer silence than this from `keepAlive`, which runs every second, is an outage.
+ * ponytail: a shorter one extends nothing; a lease has several heartbeats of slack for it.
+ */
+const OUTAGE_MS = 3_000
+
+const aliveAt = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const [row] = yield* sql<{ at: Date }>`SELECT at FROM coordinator_alive`
+  return row?.at.getTime() ?? null
+})
+
+/**
+ * Whether a live ticket's lease has run out at `at`. Not if the coordinator went silent while the
+ * lease was live: the silence is about to be added to it (SPEC §5.5).
+ */
+const lapsed = Effect.fnUntraced(function* (row: TicketRow, at: number) {
+  const lease = row.leaseExpiresAt.getTime()
+  if (lease > at) return false
+  const alive = yield* aliveAt
+  const outage = alive !== null && at - alive > OUTAGE_MS && lease > alive
+  return !outage || Date.parse(row.ticket.expiresAt) <= at
+})
+
+/**
+ * Records that the coordinator is up at the time it returns. If it was not, first extends every
+ * lease that was live when it went silent by the length of the silence (SPEC §5.5). The record is
+ * in Postgres, so this covers a restart and a Postgres outage alike.
+ *
+ * No lease comes out longer than one granted now. That shortens nothing it owes: a lease granted
+ * before the outage had at most a full grant left when it began. It matters for a lease granted
+ * after the outage but before this ran, which would otherwise gain the whole outage.
+ */
+export const keepAlive = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const { acceptMs, leaseMs } = yield* Settings
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const alive = yield* aliveAt
+      const at = yield* now
+      const silence = alive === null ? 0 : at - alive
+      if (alive !== null && silence > OUTAGE_MS) {
+        yield* sql`UPDATE tickets
+          SET lease_expires_at = greatest(lease_expires_at, least(
+            lease_expires_at + ${silence}::double precision * interval '1 millisecond',
+            CASE WHEN accepted_at IS NULL THEN ${iso(at + acceptMs)}::timestamptz
+              ELSE ${iso(at + leaseMs)}::timestamptz END,
+            (ticket->>'expiresAt')::timestamptz))
+          WHERE state = 'live' AND lease_expires_at > ${iso(alive)}`
+        yield* Effect.logWarning(`the coordinator was down for ${silence} ms from ${iso(alive)}`)
+      }
+      yield* sql`INSERT INTO coordinator_alive ${sql.insert({ at: iso(at) })}
+        ON CONFLICT (only_row) DO UPDATE SET at = excluded.at`
+      return at
+    }),
+  )
+})
+
+/** Call inside a transaction: a revocation cannot commit until it ends. */
+export const lockWorker = Effect.fnUntraced(function* (id: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [worker] = yield* rowsOf(WorkerRow)(sql`SELECT * FROM workers WHERE id = ${id} FOR UPDATE`)
+  if (worker === undefined) return yield* new RequestRefused({ reason: "unknown-key" })
+  if (worker.revokedAt !== null) return yield* new RequestRefused({ reason: "revoked-key" })
+  return worker
+})
+
+/**
+ * Locks a worker's ticket, and fails unless its lease is live by coordinator time. The time is read
+ * once the lock is held, so this holds whether or not the sweep has run.
+ */
+export const lockLiveTicket = Effect.fnUntraced(function* (workerId: string, digest: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [row] = yield* rowsOf(TicketRow)(
+    sql`SELECT * FROM tickets WHERE digest = ${digest} AND worker_id = ${workerId} FOR UPDATE`,
+  )
+  const at = yield* now
+  if (row === undefined) return yield* new TicketNotLive({ reason: "unknown" })
+  if (row.state === "expired" || (row.state === "live" && (yield* lapsed(row, at))))
+    return yield* new TicketNotLive({ reason: "expired" })
+  if (row.state !== "live") return yield* new TicketNotLive({ reason: "ended" })
+  return { row, at }
+})
+
+const NO_COUNTS: UsageCounts = {
+  inputTokens: null,
+  cachedInputTokens: null,
+  outputTokens: null,
+  reasoningTokens: null,
+  computeSeconds: null,
+}
+
+/** A sum with an unknown term is unknown, not smaller. */
+const sum = (xs: ReadonlyArray<number | null>): number | null =>
+  xs.reduce((a, b) => (a === null || b === null ? null : a + b), 0)
+
+/** Null when an execution shows work, or an error, but not the tokens it took. */
+const countedTokens = ({ tokens, output, reasoning, rawOutput, error }: Execution) =>
+  tokens.ids.length === 0 && (error !== null || `${output}${reasoning ?? ""}${rawOutput}` !== "")
+    ? null
+    : tokens.ids.length
+
+/** What the worker said, and what the node measured itself. Neither is ever used for the other. */
+const quantityOf = (result: ResultBody | null) => {
+  if (result === null)
+    return {
+      executionsCompleted: null,
+      executionsTruncated: null,
+      workerCounts: NO_COUNTS,
+      nodeCounts: NO_COUNTS,
+    }
+  const { executions } = result
+  return {
+    executionsCompleted: executions.filter((e) => e.finishReason !== "error").length,
+    executionsTruncated: executions.filter((e) => e.finishReason === "length").length,
+    workerCounts: {
+      inputTokens: sum(executions.map((e) => e.usage.promptTokens)),
+      cachedInputTokens: sum(executions.map((e) => e.usage.cachedPromptTokens)),
+      outputTokens: sum(executions.map((e) => e.usage.completionTokens)),
+      reasoningTokens: sum(executions.map((e) => e.usage.reasoningTokens)),
+      computeSeconds: executions.reduce((ms, e) => ms + e.timing.wallTimeMs, 0) / 1_000,
+    },
+    nodeCounts: { ...NO_COUNTS, outputTokens: sum(executions.map(countedTokens)) },
+  }
+}
+
+/**
+ * Ends a live ticket: its state, its usage record and its job's next state, together. Call it
+ * inside a transaction that holds the ticket's lock.
+ */
+export const endTicket = Effect.fnUntraced(function* (
+  { ticket, attempt }: TicketRow,
+  end: {
+    readonly outcome: "accepted" | "rejected" | "expired" | "released"
+    readonly reason: string | null
+    readonly at: number
+    /** The submitted result, once it is known to be this ticket's. */
+    readonly result: ResultBody | null
+  },
+) {
+  const sql = yield* SqlClient.SqlClient
+  const at = iso(end.at)
+  const [worker] = yield* rowsOf(WorkerRow)(
+    sql`SELECT * FROM workers WHERE id = ${ticket.workerId}`,
+  )
+  const [job] = yield* rowsOf(JobRow)(sql`SELECT * FROM jobs WHERE id = ${ticket.jobId} FOR UPDATE`)
+  if (worker === undefined || job === undefined) return yield* Effect.die("ticket without a job")
+
+  const record = yield* decodeStrict(UsageRecord)({
+    recordId: randomUUID(),
+    corrects: null,
+    recordedAt: at,
+    node: ticket.node,
+    requesterAccount: job.requester,
+    requesterReference: job.requesterReference,
+    operatorId: ticket.operatorId,
+    workerId: worker.id,
+    supplierAccount: worker.supplierAccount,
+    jobId: job.id,
+    ticketId: ticket.ticketId,
+    attempt,
+    workload: job.workload,
+    purpose: job.purpose,
+    modelSpecDigest: ticket.modelSpecDigest,
+    runtimeBuild: ticket.runtimeBuild,
+    hardwareClass: worker.enrollment.hardwareClass,
+    attestationTier: worker.enrollment.attestation.tier,
+    tokenLimit: job.tokenLimit,
+    deadline: job.deadline?.toISOString() ?? null,
+    serviceClass: job.serviceClass,
+    quantities: [
+      {
+        purpose: job.purpose,
+        executionsRequested: ticket.inputs.length * ticket.samples,
+        ...quantityOf(end.result),
+      },
+    ],
+    queuedAt: job.queuedAt.toISOString(),
+    leasedAt: ticket.issuedAt,
+    startedAt: end.result?.header.startedAt ?? null,
+    finishedAt: end.result?.header.finishedAt ?? null,
+    acceptedAt: end.outcome === "accepted" ? at : null,
+    outcome: end.outcome,
+    reason: end.reason,
+  } satisfies UsageRecord)
+  yield* sql`INSERT INTO usage_records ${sql.insert({ record: JSON.stringify(record) })}`
+  yield* sql`UPDATE tickets SET state = ${end.outcome}, ended_at = ${at}
+    WHERE id = ${ticket.ticketId}`
+  if (end.outcome === "accepted")
+    yield* sql`UPDATE jobs SET state = 'accepted' WHERE id = ${job.id}`
+  else if (job.attempts >= job.attemptLimit)
+    yield* sql`UPDATE jobs SET state = 'abandoned' WHERE id = ${job.id}`
+  else yield* sql`UPDATE jobs SET state = 'queued', queued_at = ${at} WHERE id = ${job.id}`
+})
+
+const expire = (row: TicketRow, at: number) =>
+  endTicket(row, {
+    outcome: "expired",
+    reason: row.acceptedAt === null ? "never accepted" : "the lease ran out",
+    at,
+    result: null,
+  })
+
+/**
+ * Ends every ticket whose lease has run out, each in its own transaction. Judges them all by the
+ * time `keepAlive` returned, so an outage in the middle of a sweep expires nothing.
+ */
+export const sweep = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const at = yield* keepAlive
+  const expired = sql.withTransaction(
+    Effect.gen(function* () {
+      const [row] = yield* rowsOf(TicketRow)(
+        sql`SELECT * FROM tickets WHERE state = 'live' AND lease_expires_at <= ${iso(at)}
+          ORDER BY lease_expires_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      )
+      if (row !== undefined) yield* expire(row, at)
+      return row !== undefined
+    }),
+  )
+  while (yield* expired) {}
+})
+
+const Candidate = Schema.Struct({ ...JobRow.fields, runtimeBuild: Schema.String })
+
+/**
+ * Takes the oldest queued job this worker can run (SPEC §5.4). The row lock makes the claim
+ * atomic, and SKIP LOCKED sends concurrent polls to different jobs.
+ */
+const claim = Effect.fnUntraced(function* (worker: WorkerRow, ad: Advertisement) {
+  const sql = yield* SqlClient.SqlClient
+  const key = yield* CoordinatorKey
+  const settings = yield* Settings
+  // Every worker is tier `none` in M0, so a job that requires `apple` waits.
+  const [job] = yield* rowsOf(Candidate)(sql`
+    SELECT j.*, build.digest AS runtime_build
+    FROM jobs j
+    JOIN model_specs m ON m.digest = j.model_spec_digest
+    CROSS JOIN LATERAL (
+      SELECT r.digest
+      FROM jsonb_array_elements_text(m.spec->'runtimeBuilds') WITH ORDINALITY AS b(digest, place)
+      JOIN runtime_builds r ON r.digest = b.digest
+      WHERE r.digest IN ${sql.in(ad.runtimeBuilds)}
+      ORDER BY b.place LIMIT 1
+    ) build
+    WHERE j.state = 'queued'
+      AND j.requires_attestation = 'none'
+      AND j.model_spec_digest IN ${sql.in(ad.modelSpecs)}
+      AND NOT EXISTS (
+        SELECT 1 FROM tickets t
+        WHERE t.job_id = j.id AND t.worker_id = ${worker.id}
+          AND t.state IN ('released', 'rejected')
+          AND t.ended_at > ${iso((yield* now) - settings.retryMs)})
+    ORDER BY j.queued_at, j.id
+    LIMIT 1
+    FOR UPDATE OF j SKIP LOCKED`)
+  if (job === undefined) return null
+
+  const items = yield* rowsOf(JobItemRow)(
+    sql`SELECT * FROM job_items WHERE job_id = ${job.id} ORDER BY position`,
+  )
+  const at = yield* now
+  const expiresAt = at + settings.ticketMs
+  const acceptBy = Math.min(at + settings.acceptMs, expiresAt)
+  const ticket: Ticket = signObject(key, {
+    kind: "ticket",
+    node: key.keyId,
+    ticketId: randomUUID(),
+    jobId: job.id,
+    workload: job.workload,
+    modelSpecDigest: job.modelSpecDigest,
+    runtimeBuild: job.runtimeBuild,
+    inputs: items.map((i) => i.inputDigest),
+    samples: job.samples,
+    seeds: items.map(() => Array.from({ length: job.samples }, () => randomInt(2 ** 31))),
+    release: job.release,
+    workerId: worker.id,
+    machineKeyId: worker.machineKeyId,
+    operatorId: worker.operatorId,
+    requiresAttestation: job.requiresAttestation,
+    requester: job.requester,
+    nonce: randomBytes(32).toString("base64url"),
+    issuedAt: iso(at),
+    acceptBy: iso(acceptBy),
+    expiresAt: iso(expiresAt),
+    coordinatorKeyId: key.keyId,
+  })
+  const attempt = job.attempts + 1
+  yield* sql`UPDATE jobs SET state = 'leased', attempts = ${attempt} WHERE id = ${job.id}`
+  yield* sql`INSERT INTO tickets ${sql.insert({
+    id: ticket.ticketId,
+    jobId: job.id,
+    workerId: worker.id,
+    attempt,
+    digest: digestOf(ticket),
+    ticket: JSON.stringify(ticket),
+    issuedAt: ticket.issuedAt,
+    leaseExpiresAt: ticket.acceptBy,
+  })}`
+  return ticket
+})
+
+/** The ticket this worker holds, or a new one, or null (SPEC §6.8). */
+export const ticketFor = Effect.fnUntraced(function* (workerId: string, ad: Advertisement) {
+  const sql = yield* SqlClient.SqlClient
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const worker = yield* lockWorker(workerId)
+      yield* sql`UPDATE workers SET advertisement = ${JSON.stringify(ad)} WHERE id = ${workerId}`
+      const [held] = yield* rowsOf(TicketRow)(
+        sql`SELECT * FROM tickets WHERE worker_id = ${workerId} AND state = 'live' FOR UPDATE`,
+      )
+      if (held !== undefined) {
+        const at = yield* now
+        if (!(yield* lapsed(held, at))) return held.ticket
+        yield* expire(held, at)
+      }
+      return ad.availability.status === "online" ? yield* claim(worker, ad) : null
+    }),
+  )
+})
+
+/** Moves the lease, never past the ticket's hard expiry. The first one accepts the ticket. */
+export const heartbeat = Effect.fnUntraced(function* (
+  workerId: string,
+  digest: string,
+  progress: number,
+) {
+  const sql = yield* SqlClient.SqlClient
+  const { leaseMs } = yield* Settings
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const { row, at } = yield* lockLiveTicket(workerId, digest)
+      const lease = iso(Math.min(at + leaseMs, Date.parse(row.ticket.expiresAt)))
+      yield* sql`UPDATE tickets SET lease_expires_at = ${lease},
+          accepted_at = coalesce(accepted_at, ${iso(at)}),
+          progress = ${Math.min(progress, LIMITS.executions)}
+        WHERE id = ${row.id}`
+      return lease
+    }),
+  )
+})
+
+export const release = Effect.fnUntraced(function* (
+  workerId: string,
+  digest: string,
+  reason: string,
+) {
+  const sql = yield* SqlClient.SqlClient
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const { row, at } = yield* lockLiveTicket(workerId, digest)
+      yield* endTicket(row, { outcome: "released", reason, at, result: null })
+    }),
+  )
+})
+
+export const modelSpecOf = Effect.fnUntraced(function* (digest: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [row] = yield* rowsOf(ModelSpecRow)(sql`SELECT * FROM model_specs WHERE digest = ${digest}`)
+  return row === undefined ? yield* Effect.die("ticket for an unknown model spec") : row.spec
+})

@@ -1,0 +1,64 @@
+/**
+ * What the owner submits with `job add`. The only place expected answers and scorer configs
+ * appear: workers have neither (SPEC §3.5, §7.2). Import it from services, never from a worker.
+ */
+import { Schema } from "effect"
+import { digestOf } from "./canonical.ts"
+import { InputBlob } from "./model-spec.ts"
+import {
+  AttestationTier,
+  Digest,
+  Label,
+  LIMITS,
+  PositiveInt,
+  Requester,
+  Text,
+  Timestamp,
+  Workload,
+} from "./primitives.ts"
+import { ReleaseRef } from "./ticket.ts"
+import { Purpose, ServiceClass } from "./usage.ts"
+
+export const ScorerConfig = Schema.Struct({
+  kind: Schema.Literal("exact-match"),
+  expected: Text(65_536),
+})
+export type ScorerConfig = typeof ScorerConfig.Type
+
+export const JobItem = Schema.Struct({
+  /** `challenge/item`, unique in the job. */
+  key: Label(128),
+  input: InputBlob,
+  scorer: ScorerConfig,
+})
+export type JobItem = typeof JobItem.Type
+
+const allDifferent = (xs: ReadonlyArray<string>) => new Set(xs).size === xs.length
+
+export const JobFile = Schema.Struct({
+  requester: Requester,
+  /** The requester's own id and idempotency key (SPEC §6.7). */
+  requesterReference: Label(128),
+  workload: Workload,
+  purpose: Purpose,
+  modelSpecDigest: Digest,
+  release: ReleaseRef,
+  requiresAttestation: AttestationTier,
+  samples: PositiveInt.check(Schema.isLessThanOrEqualTo(LIMITS.samples)),
+  /** The token limit is the model spec's `maxTokens`. */
+  terms: Schema.Struct({ deadline: Schema.NullOr(Timestamp), serviceClass: ServiceClass }),
+  items: Schema.Array(JobItem).check(
+    Schema.isBetweenLength(1, LIMITS.inputs),
+    Schema.makeFilter(
+      (items) =>
+        (allDifferent(items.map((i) => i.key)) &&
+          allDifferent(items.map((i) => digestOf(i.input)))) ||
+        "Expected no repeated item key or input",
+    ),
+  ),
+}).check(
+  Schema.makeFilter(
+    (j) => j.items.length * j.samples <= LIMITS.executions || "Expected fewer executions",
+  ),
+)
+export type JobFile = typeof JobFile.Type

@@ -1,0 +1,615 @@
+/** Queue, leases and intake against Postgres and S3, on a test clock and with no sweep running. */
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { NodeServices } from "@effect/platform-node"
+import { expect, layer } from "@effect/vitest"
+import { ArtifactStore, keys } from "@schwartz/artifact-store"
+import {
+  digestOf,
+  type Execution,
+  encodeResult,
+  generateKeyPair,
+  hardwareIdOf,
+  INTAKE_CHECKS,
+  type ModelSpec,
+  type ResultBody,
+  type ResultHeader,
+  type Ticket,
+  verifyLogChain,
+  verifyObject,
+} from "@schwartz/contracts"
+import { FAKE_RUNTIME } from "@schwartz/contracts/fixtures"
+import type { JobFile } from "@schwartz/contracts/job-file"
+import { LogEntryRow, WorkerRow } from "@schwartz/db-schema"
+import { layerTestDatabase } from "@schwartz/db-schema/testing"
+import { ConfigProvider, Effect, Layer } from "effect"
+import { SqlClient } from "effect/sql"
+import { TestClock } from "effect/testing"
+import { finalize, Intake } from "../src/intake.ts"
+import { logCoordinatorKey } from "../src/log.ts"
+import { CoordinatorKey, iso, now, Settings } from "../src/node.ts"
+import {
+  addJob,
+  addModel,
+  addRuntime,
+  enroll,
+  requeueJob,
+  revoke,
+  showJob,
+  usageOf,
+} from "../src/owner.ts"
+import { rowsOf } from "../src/sql.ts"
+import { heartbeat, keepAlive, release, sweep, ticketFor } from "../src/tickets.ts"
+import { jobFor, newModel, newWorker, run, s3, type TestWorker } from "./support.ts"
+
+const coordinator = generateKeyPair()
+const Live = Layer.effectDiscard(
+  Effect.gen(function* () {
+    yield* (yield* ArtifactStore).createBucket
+    yield* logCoordinatorKey
+    yield* addRuntime(FAKE_RUNTIME.artifactDigest)
+    yield* keepAlive
+  }),
+).pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(
+      layerTestDatabase,
+      NodeServices.layer,
+      Intake.layer,
+      Layer.succeed(CoordinatorKey, coordinator),
+      ArtifactStore.layer.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(s3)))),
+      Settings.layer.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({})))),
+    ),
+  ),
+)
+
+const directory = mkdtempSync(join(tmpdir(), "coordinator-"))
+const file = (value: unknown) => {
+  const path = join(directory, `${digestOf(value)}.json`)
+  writeFileSync(path, JSON.stringify(value))
+  return path
+}
+
+const enrolled = Effect.fnUntraced(function* (model: ModelSpec) {
+  const worker = newWorker(coordinator.keyId, model)
+  yield* enroll(file(worker.enrollmentRequest(iso(yield* now))), "alice")
+  return worker
+})
+const queued = (model: ModelSpec, over: Partial<JobFile> = {}) =>
+  Effect.map(addJob(file(jobFor(model, over))), (j) => j.jobId)
+/** A model of its own, with this many workers and jobs. */
+const setup = Effect.fnUntraced(function* (workers: number, jobs: number) {
+  // Each test's clock starts over, so the record of being alive must too.
+  yield* elapse(0)
+  const model = newModel()
+  yield* addModel(file(model))
+  return {
+    model,
+    workers: yield* Effect.forEach(Array.from({ length: workers }), () => enrolled(model)),
+    jobs: yield* Effect.forEach(Array.from({ length: jobs }), () => queued(model)),
+  }
+})
+const poll = Effect.fnUntraced(function* (worker: TestWorker | undefined) {
+  if (worker === undefined) throw new Error("no worker")
+  return yield* ticketFor(worker.workerId, worker.advertisement(iso(yield* now)))
+})
+const leased = Effect.fnUntraced(function* (worker: TestWorker | undefined) {
+  const ticket = yield* poll(worker)
+  if (worker === undefined || ticket === null) throw new Error("expected a ticket")
+  return { worker, ticket, digest: digestOf(ticket) }
+})
+/** Uploads `bytes` (the body's own, unless given) and finalizes. */
+const submit = Effect.fnUntraced(function* (
+  worker: TestWorker,
+  ticket: Ticket,
+  body: ResultBody,
+  bytes: Uint8Array = encodeResult(body).bytes,
+) {
+  const store = yield* ArtifactStore
+  const sql = yield* SqlClient.SqlClient
+  yield* store.put(keys.incoming(digestOf(ticket)), bytes)
+  const [row] = yield* rowsOf(WorkerRow)(sql`SELECT * FROM workers WHERE id = ${worker.workerId}`)
+  if (row === undefined) throw new Error("not enrolled")
+  return yield* finalize(row, worker.envelope(ticket, body))
+})
+/** Time passes with the coordinator up: its record of being alive keeps pace (SPEC §5.5). */
+const elapse = Effect.fnUntraced(function* (seconds: number) {
+  const sql = yield* SqlClient.SqlClient
+  yield* TestClock.adjust(`${seconds} seconds`)
+  yield* sql`UPDATE coordinator_alive SET at = ${iso(yield* now)}`
+})
+const outcomes = (jobId: string) =>
+  Effect.map(usageOf(jobId), (records) => records.map((r) => `${r.attempt} ${r.outcome}`))
+
+// The clock starts at 1970. Moving it by years would run every timer in the database pool.
+layer(Live)("tickets and intake", (it) => {
+  it.effect("concurrent polls never give one job to two workers", () =>
+    Effect.gen(function* () {
+      const { workers, jobs } = yield* setup(8, 3)
+      // Each worker polls twice at once: it must not get two jobs either (SPEC §5.6).
+      const tickets = yield* Effect.forEach([...workers, ...workers], poll, {
+        concurrency: "unbounded",
+      })
+      const given = new Map(tickets.flatMap((t) => (t === null ? [] : [[digestOf(t), t]])))
+      expect([...given.values()].map((t) => t.jobId).sort()).toEqual([...jobs].sort())
+      expect(new Set([...given.values()].map((t) => t.workerId)).size).toBe(3)
+    }),
+  )
+
+  it.effect("the oldest job goes first; its ticket is signed, and the same on the next poll", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(1, 1)
+      yield* elapse(1)
+      yield* queued(model)
+      const { worker, ticket } = yield* leased(workers[0])
+      expect(ticket.jobId).toBe(jobs[0])
+      expect(verifyObject(coordinator.publicKey, ticket)).toBe(true)
+      expect(digestOf(yield* poll(worker))).toBe(digestOf(ticket))
+    }),
+  )
+
+  it.effect("matches on model, manifest, attestation and availability (SPEC §5.4)", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(1, 0)
+      const [worker] = workers
+      if (worker === undefined) return
+      yield* queued(model, { requiresAttestation: "apple" })
+      expect(yield* poll(worker)).toBeNull()
+
+      const unlisted = { ...newModel(), runtimeBuilds: ["ab".repeat(32)] }
+      yield* addModel(file(unlisted))
+      yield* queued(unlisted)
+      const ad = worker.advertisement(iso(yield* now))
+      const claimAll = {
+        ...ad,
+        runtimeBuilds: ["ab".repeat(32)],
+        modelSpecs: [digestOf(unlisted)],
+      }
+      expect(yield* ticketFor(worker.workerId, claimAll)).toBeNull()
+
+      yield* queued(model)
+      expect(
+        yield* ticketFor(worker.workerId, { ...ad, availability: { status: "draining" } }),
+      ).toBeNull()
+      expect(yield* ticketFor(worker.workerId, { ...ad, modelSpecs: [] })).toBeNull()
+      expect(yield* poll(worker)).not.toBeNull()
+    }),
+  )
+
+  it.effect("heartbeats move the lease up to the hard expiry (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { workers } = yield* setup(1, 1)
+      const { worker, ticket, digest } = yield* leased(workers[0])
+      yield* elapse(119)
+      const beat = heartbeat(worker.workerId, digest, Number.MAX_SAFE_INTEGER)
+      expect(yield* beat).toBe(iso((yield* now) + 60_000))
+      for (let left = Date.parse(ticket.expiresAt) - (yield* now); left > 59_000; left -= 59_000) {
+        yield* elapse(59)
+        yield* beat
+      }
+      expect(yield* beat).toBe(ticket.expiresAt)
+      yield* elapse(59)
+      expect(yield* Effect.flip(beat)).toMatchObject({ reason: "expired" })
+    }),
+  )
+
+  it.effect("an expired lease cannot be redeemed, swept or not; the job is re-queued", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(2, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const jobId = jobs[0] ?? ""
+      const body = run(ticket, model, iso(yield* now))
+      yield* elapse(120)
+      expect(yield* Effect.flip(submit(worker, ticket, body))).toMatchObject({ reason: "expired" })
+      expect(yield* outcomes(jobId)).toEqual([])
+      expect((yield* showJob(jobId)).state).toBe("leased")
+
+      yield* Effect.all([sweep, sweep, sweep], { concurrency: "unbounded" })
+      expect(yield* outcomes(jobId)).toEqual(["1 expired"])
+      expect(yield* Effect.flip(submit(worker, ticket, body))).toMatchObject({ reason: "expired" })
+      const second = yield* leased(workers[1])
+      expect(second.ticket.jobId).toBe(jobId)
+      expect(second.ticket.seeds).not.toEqual(ticket.seeds)
+    }),
+  )
+
+  it.effect("after five attempts the job waits for the owner, with a record of each", () =>
+    Effect.gen(function* () {
+      const { workers, jobs } = yield* setup(1, 1)
+      for (let i = 0; i < 4; i++) {
+        const { worker, digest } = yield* leased(workers[0])
+        yield* release(worker.workerId, digest, "no memory")
+        expect(yield* Effect.flip(release(worker.workerId, digest, ""))).toMatchObject({
+          reason: "ended",
+        })
+        // SPEC §4.6: not offered to this worker again for ten minutes.
+        yield* elapse(599)
+        expect(yield* poll(worker)).toBeNull()
+        yield* elapse(1)
+      }
+      // The poll itself ends a lease of its own that ran out.
+      yield* leased(workers[0])
+      yield* elapse(120)
+      expect(yield* poll(workers[0])).toBeNull()
+      const jobId = jobs[0] ?? ""
+      expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 5 })
+      expect(yield* outcomes(jobId)).toEqual([
+        "1 released",
+        "2 released",
+        "3 released",
+        "4 released",
+        "5 expired",
+      ])
+      const [first] = yield* usageOf(jobId)
+      expect(first).toMatchObject({ reason: "no memory", startedAt: null, acceptedAt: null })
+      expect(first?.quantities).toMatchObject([
+        { executionsRequested: 4, executionsCompleted: null, nodeCounts: { outputTokens: null } },
+      ])
+
+      // The owner allows five more; attempt numbers keep rising.
+      expect(yield* requeueJob(jobId)).toMatchObject({ state: "queued", attempts: 5 })
+      expect(yield* Effect.flip(requeueJob(jobId))).toMatchObject({ _tag: "OwnerError" })
+      for (let i = 0; i < 5; i++) {
+        yield* leased(workers[0])
+        yield* elapse(120)
+        yield* sweep
+      }
+      expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 10 })
+      expect((yield* outcomes(jobId)).at(-1)).toBe("10 expired")
+    }),
+  )
+
+  it.effect("a job one worker gave up on is still offered to another (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { workers } = yield* setup(2, 1)
+      const { worker, digest } = yield* leased(workers[0])
+      yield* release(worker.workerId, digest, "")
+      expect(yield* poll(worker)).toBeNull()
+      expect(yield* poll(workers[1])).not.toBeNull()
+    }),
+  )
+
+  it.effect("an outage extends the leases that were live when it began (SPEC §5.5)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(3, 3)
+      const lapsedBefore = yield* leased(workers[0])
+      yield* elapse(100)
+      const beating = yield* leased(workers[1])
+      yield* elapse(20)
+      // Nothing runs for ten minutes. A worker may ask before the next sweep, or after it.
+      const early = yield* leased(workers[2])
+      yield* TestClock.adjust("10 minutes")
+      const beat = (l: typeof beating) => heartbeat(l.worker.workerId, l.digest, 1)
+      expect(yield* beat(early)).toBe(iso((yield* now) + 60_000))
+      expect(digestOf(yield* poll(beating.worker))).toBe(beating.digest)
+      const leaseOf = Effect.fnUntraced(function* (l: typeof beating) {
+        const sql = yield* SqlClient.SqlClient
+        const [row] = yield* sql<{ leaseExpiresAt: Date }>`
+          SELECT lease_expires_at FROM tickets WHERE digest = ${l.digest}`
+        return row?.leaseExpiresAt.toISOString()
+      })
+      yield* sweep
+      // A lease already renewed does not gain the outage as well; one never accepted had 100 s left.
+      expect(yield* leaseOf(early)).toBe(iso((yield* now) + 60_000))
+      expect(yield* leaseOf(beating)).toBe(iso((yield* now) + 100_000))
+      expect(yield* beat(beating)).toBe(iso((yield* now) + 60_000))
+      const body = run(beating.ticket, model, iso(yield* now))
+      expect((yield* submit(beating.worker, beating.ticket, body)).verdict).toBe("accepted")
+      expect(yield* Effect.flip(beat(lapsedBefore))).toMatchObject({ reason: "expired" })
+      expect((yield* Effect.forEach(jobs, outcomes)).flat().sort()).toEqual([
+        "1 accepted",
+        "1 expired",
+      ])
+
+      // Never past the hard expiry, however long the outage.
+      yield* TestClock.adjust("7 hours")
+      expect(yield* Effect.flip(beat(early))).toMatchObject({ reason: "expired" })
+      yield* sweep
+      expect((yield* Effect.forEach(jobs, outcomes)).flat().sort()).toEqual([
+        "1 accepted",
+        "1 expired",
+        "1 expired",
+      ])
+    }),
+  )
+
+  it.effect("tokens the worker left out are unknown, not zero (SPEC §6.7)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(1, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const body = run(ticket, model, iso(yield* now))
+      const failed = body.executions.map((e, i) =>
+        i > 0
+          ? e
+          : {
+              ...e,
+              output: "",
+              rawOutput: "",
+              error: "out of memory",
+              finishReason: "error" as const,
+              tokens: { ids: [], logprobs: [], top: [] },
+            },
+      )
+      yield* submit(worker, ticket, { ...body, executions: failed })
+      const [record] = yield* usageOf(jobs[0] ?? "")
+      expect(record?.quantities).toMatchObject([
+        { executionsCompleted: 3, nodeCounts: { outputTokens: null } },
+      ])
+    }),
+  )
+
+  it.effect("accepts an honest result and keeps the bytes it checked (SPEC §5.2, §5.3)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(1, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const honest = run(ticket, model, iso(yield* now))
+      // The worker lies about what it is owed, and leaves one number out.
+      const body: ResultBody = {
+        ...honest,
+        executions: honest.executions.map((e, i) => ({
+          ...e,
+          usage: {
+            promptTokens: i === 0 ? null : 10,
+            cachedPromptTokens: 0,
+            completionTokens: 1_000_000,
+            reasoningTokens: 0,
+          },
+        })),
+      }
+      const receipt = yield* submit(worker, ticket, body)
+      expect(receipt).toMatchObject({ verdict: "accepted", failedCheck: null, reason: null })
+      expect(receipt.checks).toEqual(INTAKE_CHECKS)
+      expect(verifyObject(coordinator.publicKey, receipt)).toBe(true)
+
+      const store = yield* ArtifactStore
+      yield* store.put(keys.incoming(digestOf(ticket)), new Uint8Array([1]))
+      const { bytes, digest } = encodeResult(body)
+      expect(Buffer.from(yield* store.get(keys.result(digest), 1e6)).equals(bytes)).toBe(true)
+
+      const jobId = jobs[0] ?? ""
+      expect(yield* showJob(jobId)).toMatchObject({
+        state: "accepted",
+        attempts: 1,
+        receipts: [receipt],
+        grades: [],
+      })
+      const tokens = honest.executions.reduce((n, e) => n + e.tokens.ids.length, 0)
+      const [record, ...more] = yield* usageOf(jobId)
+      expect(more).toEqual([])
+      expect(record).toMatchObject({
+        outcome: "accepted",
+        reason: null,
+        acceptedAt: receipt.receivedAt,
+        startedAt: body.header.startedAt,
+      })
+      expect(record?.quantities).toEqual([
+        {
+          purpose: "requested",
+          executionsRequested: 4,
+          executionsCompleted: 4,
+          executionsTruncated: 0,
+          workerCounts: {
+            inputTokens: null,
+            cachedInputTokens: 0,
+            outputTokens: 4_000_000,
+            reasoningTokens: 0,
+            computeSeconds: 1,
+          },
+          nodeCounts: {
+            inputTokens: null,
+            cachedInputTokens: null,
+            outputTokens: tokens,
+            reasoningTokens: null,
+            computeSeconds: null,
+          },
+        },
+      ])
+
+      const sql = yield* SqlClient.SqlClient
+      const [logged] = yield* rowsOf(LogEntryRow)(
+        sql`SELECT * FROM log_entries WHERE index = ${receipt.logIndex}`,
+      )
+      expect(logged?.entry).toMatchObject({
+        type: "receipt",
+        payload: { receiptDigest: digestOf(receipt), verdict: "accepted" },
+      })
+    }),
+  )
+
+  const header = (over: Partial<ResultHeader>) => (body: ResultBody) => ({
+    ...body,
+    header: { ...body.header, ...over },
+  })
+  const first = (change: (e: Execution) => Partial<Execution>) => (body: ResultBody) => ({
+    ...body,
+    executions: body.executions.map((e, i) => (i === 0 ? { ...e, ...change(e) } : e)),
+  })
+  const other = "cd".repeat(32)
+  const profile = { chip: "x", cpuCores: 1, memoryBytes: 1, gpu: null, os: "x" }
+  const noTiming = {
+    timeToFirstTokenMs: null,
+    prefillTokensPerSecond: null,
+    decodeTokensPerSecond: null,
+    wallTimeMs: 1,
+  }
+  const cheats: ReadonlyArray<
+    readonly [string, (typeof INTAKE_CHECKS)[number], (body: ResultBody) => ResultBody]
+  > = [
+    ["another ticket", "body", header({ ticketDigest: other })],
+    ["another job", "body", header({ jobId: "00000000-0000-4000-8000-000000000001" })],
+    ["another model spec", "body", header({ modelSpecDigest: other })],
+    ["another worker", "body", header({ workerId: "0123456789ab" })],
+    ["other hardware", "body", header({ hardwareId: hardwareIdOf(profile) })],
+    ["another hardware profile", "body", header({ hardwareProfile: profile })],
+    ["another runtime", "runtime", header({ runtime: { ...FAKE_RUNTIME, artifactDigest: other } })],
+    ["other weights", "runtime", header({ weightsDigests: [other] })],
+    ["another seed", "executions", first((e) => ({ seed: e.seed === 1 ? 2 : 1 }))],
+    ["another request", "executions", first(() => ({ requestDigest: other }))],
+    ["an input not asked for", "executions", first(() => ({ inputDigest: other }))],
+    ["a sample not asked for", "executions", first(() => ({ sample: 2 }))],
+    [
+      "a repeated execution",
+      "executions",
+      (b) => ({
+        ...b,
+        executions: b.executions.map((e, i) => (i === 1 ? (b.executions[0] ?? e) : e)),
+      }),
+    ],
+    ["a missing execution", "executions", (b) => ({ ...b, executions: b.executions.slice(1) })],
+    ["an email", "privacy", first(() => ({ output: "write to someone@gmail.com" }))],
+    ["a start before the lease", "timing", header({ startedAt: "1969-01-01T00:00:00.000Z" })],
+    ["an end in the future", "timing", header({ finishedAt: "2099-01-01T00:00:00.000Z" })],
+    ["no timing", "timing", first(() => ({ timing: noTiming }))],
+    ["no tokens", "timing", first(() => ({ tokens: { ids: [], logprobs: [], top: [] } }))],
+  ]
+  for (const [name, check, change] of cheats)
+    it.effect(`rejects ${name} at check \`${check}\` and re-queues the job`, () =>
+      Effect.gen(function* () {
+        const { model, workers, jobs } = yield* setup(1, 1)
+        const { worker, ticket } = yield* leased(workers[0])
+        const body = change(run(ticket, model, iso(yield* now)))
+        const receipt = yield* submit(worker, ticket, body)
+        expect(receipt).toMatchObject({ verdict: "rejected", failedCheck: check })
+        expect(receipt.checks).toEqual(INTAKE_CHECKS.slice(0, INTAKE_CHECKS.indexOf(check)))
+        const jobId = jobs[0] ?? ""
+        expect(yield* showJob(jobId)).toMatchObject({ state: "queued", receipts: [receipt] })
+        expect(yield* submit(worker, ticket, body)).toEqual(receipt)
+        expect(yield* outcomes(jobId)).toEqual(["1 rejected"])
+        const store = yield* ArtifactStore
+        expect(yield* Effect.flip(store.get(keys.result(receipt.resultDigest), 1e6))).toMatchObject(
+          { _tag: "ObjectNotFound" },
+        )
+      }),
+    )
+
+  it.effect("rejects bytes that are not the envelope's, or not a result", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(1, 1)
+      const other = { ...model, name: "other" }
+      for (const forge of [
+        () => new TextEncoder().encode("not a result\n"),
+        (t: Ticket) => encodeResult(run(t, other, t.issuedAt)).bytes,
+      ]) {
+        const { worker, ticket } = yield* leased(workers[0])
+        const body = run(ticket, model, iso(yield* now))
+        const receipt = yield* submit(worker, ticket, body, forge(ticket))
+        expect(receipt).toMatchObject({ verdict: "rejected", failedCheck: "body" })
+        yield* elapse(600)
+      }
+    }),
+  )
+
+  it.effect("rejects an execution already accepted under another ticket (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(2, 2)
+      const a = yield* leased(workers[0])
+      yield* submit(a.worker, a.ticket, run(a.ticket, model, iso(yield* now)))
+      const b = yield* leased(workers[1])
+      const body = run(b.ticket, model, iso(yield* now))
+      // Fresh seeds make an honest collision impossible, so plant one.
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`INSERT INTO executions ${sql.insert({
+        digest: digestOf(body.executions[3]),
+        ticketId: a.ticket.ticketId,
+        inputDigest: other,
+        sample: 0,
+      })}`
+      const receipt = yield* submit(b.worker, b.ticket, body)
+      expect(receipt).toMatchObject({ verdict: "rejected", failedCheck: "replay" })
+      expect(yield* outcomes(b.ticket.jobId)).toEqual(["1 rejected"])
+    }),
+  )
+
+  it.effect("refuses anyone but the ticket's holder, and changes nothing (SPEC §5.3)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(2, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const thief = workers[1]
+      if (thief === undefined) return
+      const body = run(ticket, model, iso(yield* now))
+      expect(yield* Effect.flip(submit(thief, ticket, body))).toMatchObject({ reason: "unknown" })
+      // The thief's envelope, sent as if by the holder.
+      const forged = { ...worker, envelope: thief.envelope }
+      expect(yield* Effect.flip(submit(forged, ticket, body))).toMatchObject({
+        reason: "bad-signature",
+      })
+      expect(yield* showJob(jobs[0] ?? "")).toMatchObject({ state: "leased", receipts: [] })
+
+      yield* revoke(worker.workerId)
+      expect(yield* Effect.flip(submit(worker, ticket, body))).toMatchObject({
+        reason: "revoked-key",
+      })
+      expect(yield* Effect.flip(poll(worker))).toMatchObject({ reason: "revoked-key" })
+      expect(yield* outcomes(jobs[0] ?? "")).toEqual([])
+    }),
+  )
+
+  it.effect("repeating a finalize returns the first receipt and records nothing (SPEC §6.8)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(1, 1)
+      const { worker, ticket } = yield* leased(workers[0])
+      const body = run(ticket, model, iso(yield* now))
+      const results = yield* Effect.all(
+        Array.from({ length: 4 }, () => submit(worker, ticket, body)),
+        { concurrency: "unbounded" },
+      )
+      const [receipt] = results
+      expect(receipt?.verdict).toBe("accepted")
+      yield* elapse(7 * 3600)
+      results.push(yield* submit(worker, ticket, body))
+      for (const again of results) expect(digestOf(again)).toBe(digestOf(receipt))
+      const other = { ...body, executions: body.executions.slice(1) }
+      expect(yield* Effect.flip(submit(worker, ticket, other))).toMatchObject({ reason: "ended" })
+      expect((yield* showJob(jobs[0] ?? "")).receipts.length).toBe(1)
+      expect(yield* outcomes(jobs[0] ?? "")).toEqual(["1 accepted"])
+    }),
+  )
+
+  it.effect("finalize racing the sweep: exactly one of them ends the ticket", () =>
+    Effect.gen(function* () {
+      const seen = new Set<string>()
+      for (let i = 0; i < 30; i++) {
+        const { model, workers, jobs } = yield* setup(1, 1)
+        const { worker, ticket } = yield* leased(workers[0])
+        const body = run(ticket, model, iso(yield* now))
+        const [submitted] = yield* Effect.all(
+          [
+            Effect.exit(submit(worker, ticket, body)),
+            // The lease runs out at some point during the submission.
+            Effect.promise(() => new Promise((r) => setTimeout(r, i * 2))).pipe(
+              Effect.andThen(elapse(120)),
+              Effect.andThen(sweep),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        )
+        yield* sweep
+        const outcome = submitted._tag === "Success" ? "accepted" : "expired"
+        seen.add(outcome)
+        const jobId = jobs[0] ?? ""
+        expect(yield* outcomes(jobId)).toEqual([`1 ${outcome}`])
+        expect((yield* showJob(jobId)).receipts.length).toBe(outcome === "accepted" ? 1 : 0)
+      }
+      expect([...seen].sort()).toEqual(["accepted", "expired"])
+    }),
+  )
+
+  it.effect("concurrent appends leave one unbroken chain (SPEC §6.6)", () =>
+    Effect.gen(function* () {
+      yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, i) => digestOf(`build ${i}`)),
+        addRuntime,
+        { concurrency: "unbounded" },
+      )
+      const sql = yield* SqlClient.SqlClient
+      const rows = yield* rowsOf(LogEntryRow)(sql`SELECT * FROM log_entries ORDER BY index`)
+      const entries = rows.map((r) => r.entry)
+      expect(verifyLogChain(entries)).toBe(true)
+      expect(entries[0]).toMatchObject({
+        type: "coordinator-key",
+        payload: { keyId: coordinator.keyId },
+      })
+    }),
+  )
+})

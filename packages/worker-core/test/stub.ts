@@ -1,0 +1,208 @@
+/** An in-process coordinator and object store built from the contracts' HttpApi. */
+import { randomBytes, randomUUID } from "node:crypto"
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  type Assignment,
+  canonicalBytes,
+  digestBytes,
+  digestOf,
+  generateKeyPair,
+  INTAKE_CHECKS,
+  type KeyPair,
+  LIMITS,
+  SchwartzApi,
+  signObject,
+  TicketNotLive,
+} from "@schwartz/contracts"
+import { FAKE_RUNTIME, fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
+import { ByteSize, Effect, Layer } from "effect"
+import { FetchHttpClient, HttpIncomingMessage, HttpRouter, HttpServer } from "effect/http"
+import { HttpApiBuilder } from "effect/http-api"
+import { loadMachine, type WorkerConfig } from "../src/index.ts"
+
+export interface Options {
+  /** Heartbeat number (1 = the first) from which the stub says the lease is gone. */
+  readonly loseLeaseAt?: number
+  readonly leaseMs?: number
+  /** Called on the ticket before it is signed, to make a bad one. */
+  readonly tamper?: (ticket: Record<string, unknown>) => Record<string, unknown>
+  readonly signWith?: KeyPair
+  readonly tamperInput?: boolean
+  /** The finalize answer takes this long. */
+  readonly finalizeDelayMs?: number
+  /** Once the upload URL is issued, this many finalize calls fail, or this many never answer. */
+  readonly finalizeOutage?: number
+  readonly finalizeHangs?: number
+  /** Statuses for the first input GETs, in order. */
+  readonly inputStatuses?: ReadonlyArray<number>
+}
+
+export const makeStub = (options: Options = {}) => {
+  const coordinator = generateKeyPair()
+  const home = mkdtempSync(join(tmpdir(), "worker-test-"))
+  const machine = loadMachine(home, coordinator.publicKey, true)
+  const config: WorkerConfig = {
+    machine,
+    coordinatorUrl: "http://stub.test",
+    coordinatorPublicKey: coordinator.publicKey,
+    pollSeconds: 1,
+  }
+
+  const store = new Map<string, Uint8Array>()
+  const inputs = fakeJobFile.items.map((item) => {
+    const bytes = canonicalBytes(item.input)
+    const digest = digestBytes(bytes)
+    store.set(`/s3/inputs/${digest}`, options.tamperInput ? canonicalBytes({ other: 1 }) : bytes)
+    return { digest, url: `http://stub.test/s3/inputs/${digest}?sig=secret` }
+  })
+  const iso = (ms: number) => new Date(Date.now() + ms).toISOString()
+  const unsigned = {
+    kind: "ticket" as const,
+    node: coordinator.keyId,
+    ticketId: randomUUID(),
+    jobId: randomUUID(),
+    workload: "eval" as const,
+    modelSpecDigest: digestOf(fakeModelSpec),
+    runtimeBuild: FAKE_RUNTIME.artifactDigest,
+    inputs: inputs.map((i) => i.digest),
+    samples: 2,
+    seeds: [
+      [1, 2],
+      [3, 4],
+    ],
+    release: fakeJobFile.release,
+    workerId: machine.workerId,
+    machineKeyId: machine.pair.keyId,
+    operatorId: randomUUID(),
+    requiresAttestation: "none" as const,
+    requester: "owner" as const,
+    nonce: randomBytes(32).toString("base64url"),
+    issuedAt: iso(0),
+    acceptBy: iso(120_000),
+    expiresAt: iso(3_600_000),
+    coordinatorKeyId: coordinator.keyId,
+  }
+  const ticket = signObject(options.signWith ?? coordinator, options.tamper?.(unsigned) ?? unsigned)
+  const assignment = { ticket, modelSpec: fakeModelSpec, inputs } as unknown as Assignment
+
+  /** Every request the worker signed, in order. */
+  const requests: Array<{ readonly kind: string; readonly body: Record<string, unknown> }> = []
+  const uploads = new Map<string, Uint8Array>()
+  let heartbeats = 0
+  /** Per kind of API call: how many next calls fail like a dropped connection, or never answer. */
+  const failures = new Map<string, number>()
+  const hangs = new Map<string, number>()
+  let putFailures = 0
+  const inputStatuses = [...(options.inputStatuses ?? [])]
+  const take = (m: Map<string, number>, kind: string) => {
+    const n = m.get(kind) ?? 0
+    if (n > 0) m.set(kind, n - 1)
+    return n > 0
+  }
+  const leaseMs = options.leaseMs ?? 60_000
+
+  const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
+    handlers
+      .handle("poll", ({ payload }) => {
+        requests.push({ kind: "poll", body: payload })
+        return Effect.succeed({ assignment })
+      })
+      .handle("heartbeat", ({ payload }) => {
+        requests.push({ kind: "heartbeat", body: payload })
+        heartbeats += 1
+        return heartbeats >= (options.loseLeaseAt ?? Number.POSITIVE_INFINITY)
+          ? Effect.fail(new TicketNotLive({ reason: "ended" }))
+          : Effect.succeed({ leaseExpiresAt: iso(leaseMs) })
+      })
+      .handle("release", ({ payload }) => {
+        requests.push({ kind: "release", body: payload })
+        return Effect.void
+      })
+      .handle("upload", ({ payload }) => {
+        requests.push({ kind: "upload", body: payload })
+        if (options.finalizeOutage) failures.set("finalize", options.finalizeOutage)
+        if (options.finalizeHangs) hangs.set("finalize", options.finalizeHangs)
+        return Effect.succeed({ url: "http://stub.test/s3/incoming/x" })
+      })
+      .handle("finalize", ({ payload }) => {
+        requests.push({ kind: "finalize", body: payload })
+        return Effect.sleep(options.finalizeDelayMs ?? 0).pipe(
+          Effect.as(
+            signObject(coordinator, {
+              kind: "receipt" as const,
+              resultDigest: payload.envelope.resultDigest,
+              ticketDigest: payload.envelope.ticketDigest,
+              verdict: "accepted" as const,
+              checks: [...INTAKE_CHECKS],
+              failedCheck: null,
+              reason: null,
+              requester: "owner" as const,
+              receivedAt: iso(0),
+              logIndex: 1,
+              coordinatorKeyId: coordinator.keyId,
+            }),
+          ),
+        )
+      }),
+  )
+  const { handler } = HttpRouter.toWebHandler(
+    HttpApiBuilder.layer(SchwartzApi).pipe(
+      Layer.provide(Handlers),
+      Layer.provide(HttpServer.layerServices),
+      Layer.provideMerge(
+        Layer.succeed(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(LIMITS.bodyBytes)),
+      ),
+    ),
+    { disableLogger: true },
+  )
+
+  const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init)
+    const { pathname } = new URL(request.url)
+    if (pathname.startsWith("/s3/")) {
+      if (request.method === "PUT") {
+        if (putFailures > 0) {
+          putFailures -= 1
+          return new Response(null, { status: 403 })
+        }
+        uploads.set(pathname, new Uint8Array(await request.arrayBuffer()))
+        return new Response(null, { status: 200 })
+      }
+      const status = inputStatuses.shift()
+      if (status !== undefined) return new Response(null, { status })
+      const found = store.get(pathname)
+      return found === undefined
+        ? new Response(null, { status: 404 })
+        : new Response(new Uint8Array(found))
+    }
+    const kind = pathname.split("/").at(-1) ?? ""
+    if (take(hangs, kind)) return new Promise<Response>(() => {})
+    if (take(failures, kind)) throw new TypeError("fetch failed")
+    return handler(request)
+  }
+
+  return {
+    config,
+    ticket,
+    requests,
+    uploads,
+    kinds: () => requests.map((r) => r.kind),
+    /** The next `n` calls of this kind fail like a dropped connection. */
+    fail: (kind: string, n: number) => {
+      failures.set(kind, n)
+    },
+    /** The next `n` calls of this kind never get an answer. */
+    hang: (kind: string, n: number) => {
+      hangs.set(kind, n)
+    },
+    /** The next `n` result uploads are refused, as an expired URL would be. */
+    expireUploadUrls: (n: number) => {
+      putFailures = n
+    },
+    client: FetchHttpClient.layer.pipe(
+      Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch)),
+    ),
+  }
+}

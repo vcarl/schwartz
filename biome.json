@@ -18,6 +18,9 @@
     "enabled": true,
     "rules": {
       "preset": "recommended",
+      "complexity": {
+        "useLiteralKeys": "off"
+      },
       "suspicious": {
         "noExplicitAny": "error",
         "noConsole": "error"
@@ -43,6 +46,53 @@
     }
   },
   "overrides": [
+    {
+      "includes": ["packages/worker-core/**", "apps/worker/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "@effect/schema": "Effect 3 package. Use effect/Schema (SPEC §9.4).",
+                  "@effect/platform": "Effect 3 package. Use the effect package's platform modules (SPEC §9.4).",
+                  "@effect/sql": "Effect 3 package. Use effect's sql modules (SPEC §9.4).",
+                  "@effect/rpc": "Effect 3 package. Use effect's rpc modules (SPEC §9.4).",
+                  "@effect/cli": "Effect 3 package. Use effect's cli modules (SPEC §9.4).",
+                  "@effect/experimental": "Effect 3 package (SPEC §9.4).",
+                  "@schwartz/contracts/job-file": "Holds expected answers; worker code never sees them (SPEC §3.5).",
+                  "@schwartz/contracts/fixtures": "Only the fake runtime file and tests may use the fixtures."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/worker-core/src/fake-runtime.ts", "packages/worker-core/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "@effect/schema": "Effect 3 package. Use effect/Schema (SPEC §9.4).",
+                  "@effect/platform": "Effect 3 package. Use the effect package's platform modules (SPEC §9.4).",
+                  "@effect/sql": "Effect 3 package. Use effect's sql modules (SPEC §9.4).",
+                  "@effect/rpc": "Effect 3 package. Use effect's rpc modules (SPEC §9.4).",
+                  "@effect/cli": "Effect 3 package. Use effect's cli modules (SPEC §9.4).",
+                  "@effect/experimental": "Effect 3 package (SPEC §9.4).",
+                  "@schwartz/contracts/job-file": "Holds expected answers; worker code never sees them (SPEC §3.5)."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     {
       "includes": ["tools/**"],
       "linter": { "rules": { "suspicious": { "noConsole": "off" } } }

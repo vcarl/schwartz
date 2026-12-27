@@ -9,9 +9,16 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "@effect/sql-pg": "catalog:",
+    "@schwartz/artifact-store": "workspace:*",
+    "@schwartz/contracts": "workspace:*",
+    "@schwartz/db-schema": "workspace:*",
+    "@schwartz/scorers": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

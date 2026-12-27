@@ -4,14 +4,16 @@
   "license": "AGPL-3.0-only",
   "description": "HttpApi, queue, leases, intake, standing, log (SPEC \u00a75.1).",
   "type": "module",
-  "exports": {
-    ".": "./src/index.ts"
-  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "@schwartz/artifact-store": "workspace:*",
+    "@schwartz/contracts": "workspace:*",
+    "@schwartz/db-schema": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

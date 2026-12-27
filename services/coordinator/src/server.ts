@@ -1,0 +1,143 @@
+/** Serves the worker API (SPEC §6.8). Everything a worker sends is hostile (SPEC §5.2). */
+import { createServer } from "node:http"
+import { NodeHttpServer } from "@effect/platform-node"
+import { ArtifactStore, keys } from "@schwartz/artifact-store"
+import {
+  LIMITS,
+  MAX_CLOCK_SKEW_MS,
+  RequestRefused,
+  resultBytesLimit,
+  SchwartzApi,
+  type Ticket,
+  TicketNotLive,
+  verifyObject,
+} from "@schwartz/contracts"
+import { WorkerRow } from "@schwartz/db-schema"
+import { ByteSize, Config, Effect, Layer, Schedule, Schema } from "effect"
+import { HttpIncomingMessage, HttpRouter } from "effect/http"
+import { HttpApiBuilder } from "effect/http-api"
+import { SqlClient } from "effect/sql"
+import { boundsOf, finalize, Intake } from "./intake.ts"
+import { CoordinatorKey, now } from "./node.ts"
+import { rowsOf } from "./sql.ts"
+import { heartbeat, lockLiveTicket, modelSpecOf, release, sweep, ticketFor } from "./tickets.ts"
+
+/** The worker whose enrolled, unrevoked key signed this request, for this node, now. */
+const authenticate = Effect.fnUntraced(function* (request: {
+  readonly node: string
+  readonly machineKeyId: string
+  readonly signedAt: string
+  readonly signature: string
+}) {
+  const sql = yield* SqlClient.SqlClient
+  const { keyId } = yield* CoordinatorKey
+  const refuse = (reason: RequestRefused["reason"]) => new RequestRefused({ reason })
+  const [worker] = yield* rowsOf(WorkerRow)(
+    sql`SELECT * FROM workers WHERE machine_key_id = ${request.machineKeyId}`,
+  )
+  if (worker === undefined) return yield* refuse("unknown-key")
+  if (!verifyObject(worker.enrollment.machinePublicKey, request))
+    return yield* refuse("bad-signature")
+  if (worker.revokedAt !== null) return yield* refuse("revoked-key")
+  if (request.node !== keyId) return yield* refuse("wrong-node")
+  if (Math.abs(Date.parse(request.signedAt) - (yield* now)) > MAX_CLOCK_SKEW_MS)
+    return yield* refuse("clock-skew")
+  return worker
+})
+
+/** Only these two reach a worker. Anything else is our fault: a bare 500, with the cause logged. */
+const answer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.catch((e) =>
+      e instanceof RequestRefused || e instanceof TicketNotLive
+        ? Effect.fail(e as Extract<E, RequestRefused | TicketNotLive>)
+        : Effect.die(e),
+    ),
+  )
+
+/** Presigned URLs work for as long as the ticket does. */
+const secondsLeft = (ticket: Ticket) =>
+  Effect.map(now, (at) => Math.max(1, Math.ceil((Date.parse(ticket.expiresAt) - at) / 1_000)))
+
+const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
+  handlers
+    .handle("poll", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        const ad = payload.advertisement
+        if (ad.workerId !== worker.id || !verifyObject(worker.enrollment.machinePublicKey, ad))
+          return yield* new RequestRefused({ reason: "bad-signature" })
+        const ticket = yield* ticketFor(worker.id, ad)
+        if (ticket === null) return { assignment: null }
+        const store = yield* ArtifactStore
+        const ttl = yield* secondsLeft(ticket)
+        const inputs = yield* Effect.forEach(ticket.inputs, (digest) =>
+          Effect.map(store.presignGet(keys.input(digest), ttl), (url) => ({ digest, url })),
+        )
+        const modelSpec = yield* modelSpecOf(ticket.modelSpecDigest)
+        return { assignment: { ticket, modelSpec, inputs } }
+      }).pipe(answer),
+    )
+    .handle("heartbeat", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        const leaseExpiresAt = yield* heartbeat(worker.id, payload.ticketDigest, payload.progress)
+        return { leaseExpiresAt }
+      }).pipe(answer),
+    )
+    .handle("release", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        yield* release(worker.id, payload.ticketDigest, payload.reason)
+      }).pipe(answer),
+    )
+    .handle("upload", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        const sql = yield* SqlClient.SqlClient
+        const { row } = yield* sql.withTransaction(lockLiveTicket(worker.id, payload.ticketDigest))
+        const bounds = boundsOf(row.ticket, yield* modelSpecOf(row.ticket.modelSpecDigest))
+        if (payload.size > resultBytesLimit(bounds))
+          return yield* new RequestRefused({ reason: "too-large" })
+        const store = yield* ArtifactStore
+        const ttl = yield* secondsLeft(row.ticket)
+        return { url: yield* store.presignPut(keys.incoming(row.digest), ttl, payload.size) }
+      }).pipe(answer),
+    )
+    .handle("finalize", ({ payload }) =>
+      Effect.gen(function* () {
+        return yield* finalize(yield* authenticate(payload), payload.envelope)
+      }).pipe(answer),
+    ),
+)
+
+/** Ends tickets whose lease ran out. A failed round is logged and the next one tries again. */
+const Sweeper = Layer.effectDiscard(
+  sweep.pipe(
+    Effect.catchCause((cause) => Effect.logError("sweep failed", cause)),
+    Effect.repeat(Schedule.spaced("1 second")),
+    Effect.forkScoped,
+  ),
+)
+
+/** The API on `HOST`:`PORT`, and the sweep. Provides the `HttpServer`, for its address. */
+export const layerServer = Layer.merge(
+  HttpRouter.serve(HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)), {
+    disableListenLog: true,
+  }),
+  Sweeper,
+).pipe(
+  Layer.provide(Intake.layer),
+  Layer.provideMerge(
+    NodeHttpServer.layerConfig(() => createServer(), {
+      host: Config.NonEmptyString("HOST").pipe(Config.withDefault("127.0.0.1")),
+      // `Config.Port` refuses 0, which means any free port.
+      port: Config.schema(
+        Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 })),
+        "PORT",
+      ).pipe(Config.withDefault(0)),
+      gracefulShutdownTimeout: Config.succeed("5 seconds" as const),
+    }),
+  ),
+  Layer.provide(Layer.succeed(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(LIMITS.bodyBytes))),
+)

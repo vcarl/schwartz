@@ -1,0 +1,104 @@
+/** The coordinator's command line. Every command prints JSON on stdout and logs on stderr. */
+import { NodeRuntime, NodeServices } from "@effect/platform-node"
+import { ArtifactStore } from "@schwartz/artifact-store"
+import { layerDatabase, migrate } from "@schwartz/db-schema"
+import { Cause, Console, Effect, Layer, Logger } from "effect"
+import { Argument, Command, Flag } from "effect/cli"
+import { HttpServer } from "effect/http"
+import { logCoordinatorKey, requireLoggedKey } from "./log.ts"
+import { CoordinatorKey, keygen, Settings } from "./node.ts"
+import {
+  addJob,
+  addModel,
+  addRuntime,
+  enroll,
+  requeueJob,
+  revoke,
+  showJob,
+  usageOf,
+} from "./owner.ts"
+import { layerServer } from "./server.ts"
+import { keepAlive } from "./tickets.ts"
+
+const print = (value: unknown) => Console.log(JSON.stringify(value))
+const printed = <E, R>(effect: Effect.Effect<unknown, E, R>) => Effect.flatMap(effect, print)
+
+const migrateAll = Effect.gen(function* () {
+  yield* migrate
+  const store = yield* ArtifactStore
+  yield* store.createBucket
+  yield* logCoordinatorKey
+  const { publicKey, keyId } = yield* CoordinatorKey
+  return { publicKey, keyId }
+})
+
+const serve = Effect.gen(function* () {
+  yield* requireLoggedKey
+  // Before anything can expire, and before a worker can ask (SPEC §5.5).
+  yield* keepAlive
+  const Ready = Layer.effectDiscard(
+    HttpServer.addressFormattedWith((listening) => print({ listening })),
+  )
+  yield* Layer.launch(Ready.pipe(Layer.provide(layerServer)))
+}).pipe(Effect.provide(Settings.layer))
+
+const database = Effect.provide(layerDatabase)
+const store = Effect.provide(ArtifactStore.layer)
+const key = Effect.provide(CoordinatorKey.layer)
+
+const file = (name: string) => ({ file: Argument.String(name) })
+const jobId = { jobId: Argument.String("jobId") }
+
+const runtime = Command.make("runtime").pipe(
+  Command.withSubcommands([
+    Command.make("add", { digest: Argument.String("digest") }, ({ digest }) =>
+      printed(addRuntime(digest)).pipe(database),
+    ),
+  ]),
+)
+const model = Command.make("model").pipe(
+  Command.withSubcommands([
+    Command.make("add", file("modelspec.json"), ({ file }) =>
+      printed(addModel(file)).pipe(database),
+    ),
+  ]),
+)
+const job = Command.make("job").pipe(
+  Command.withSubcommands([
+    Command.make("add", file("job.json"), ({ file }) =>
+      printed(addJob(file)).pipe(database, store),
+    ),
+    Command.make("requeue", jobId, ({ jobId }) => printed(requeueJob(jobId)).pipe(database)),
+    Command.make("show", jobId, ({ jobId }) => printed(showJob(jobId)).pipe(database)),
+  ]),
+)
+
+const coordinator = Command.make("coordinator").pipe(
+  Command.withSubcommands([
+    Command.make("keygen", {}, () => printed(keygen)),
+    Command.make("migrate", {}, () => printed(migrateAll).pipe(database, store, key)),
+    Command.make("serve", {}, () => serve.pipe(database, store, key)),
+    Command.make(
+      "enroll",
+      { ...file("request.json"), operator: Flag.String("operator") },
+      ({ file, operator }) => printed(enroll(file, operator)).pipe(database, key),
+    ),
+    Command.make("revoke", { workerId: Argument.String("workerId") }, ({ workerId }) =>
+      printed(revoke(workerId)).pipe(database),
+    ),
+    runtime,
+    model,
+    job,
+    Command.make("usage", jobId, ({ jobId }) => printed(usageOf(jobId)).pipe(database)),
+  ]),
+)
+
+coordinator.pipe(
+  Command.run({ version: "unreleased" }),
+  // Reported here because `runMain` would do it without the layer below, on stdout.
+  Effect.tapCause((cause) =>
+    Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(cause),
+  ),
+  Effect.provide(Layer.merge(NodeServices.layer, Layer.succeed(Logger.LogToStderr, true))),
+  NodeRuntime.runMain({ disableErrorReporting: true }),
+)

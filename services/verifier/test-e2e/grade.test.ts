@@ -1,0 +1,232 @@
+import { execFile } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { PgClient } from "@effect/sql-pg"
+import { expect, layer } from "@effect/vitest"
+import { ArtifactStore, keys } from "@schwartz/artifact-store"
+import {
+  buildRequest,
+  digestOf,
+  type Execution,
+  encodeResult,
+  generateKeyPair,
+  signObject,
+  workerIdOf,
+} from "@schwartz/contracts"
+import {
+  FAKE_RUNTIME,
+  FAKE_WORKER_BUILD,
+  fakeCompletion,
+  fakeJobFile,
+  fakeModelSpec,
+} from "@schwartz/contracts/fixtures"
+import { layerTestDatabase } from "@schwartz/db-schema/testing"
+import { scorerDigest } from "@schwartz/scorers"
+import { ConfigProvider, Effect, Layer } from "effect"
+import { drain } from "../src/grade.ts"
+
+const endpoint = `http://127.0.0.1:${process.env["SCHWARTZ_S3_PORT"] ?? "58081"}`
+const env = {
+  S3_ENDPOINT: endpoint,
+  S3_BUCKET: `verifier-test-${Date.now()}`,
+  S3_ACCESS_KEY_ID: "schwartz",
+  S3_SECRET_ACCESS_KEY: "schwartz-local",
+}
+const at = "2027-01-02T03:04:05.678Z"
+const coordinator = generateKeyPair()
+const hex = () => digestOf(randomUUID())
+
+/** An accepted result of fakeJobFile (2 items x 2 samples) as intake would leave it. */
+const seed = (mutate: (e: Execution, i: number) => Execution = (e) => e) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const store = yield* ArtifactStore
+    const machineKeyId = hex()
+    const workerId = workerIdOf(machineKeyId)
+    const operatorId = randomUUID()
+    const jobId = randomUUID()
+    const ticketId = randomUUID()
+    const modelSpecDigest = digestOf(fakeModelSpec)
+    yield* sql`INSERT INTO operators ${sql.insert({ id: operatorId, handle: `op-${workerId}`, admittedAt: at })}`
+    yield* sql`INSERT INTO workers ${sql.insert({ id: workerId, operatorId, machineKeyId, supplierAccount: "s", enrollment: sql.json({}) })}`
+    yield* sql`INSERT INTO model_specs ${sql.insert({ digest: modelSpecDigest, spec: sql.json(fakeModelSpec), addedAt: at })} ON CONFLICT DO NOTHING`
+    yield* sql`INSERT INTO jobs ${sql.insert({ id: jobId, requester: "owner", requesterReference: jobId, workload: "eval", purpose: "requested", modelSpecDigest, release: sql.json(fakeJobFile.release), requiresAttestation: "none", samples: 2, tokenLimit: fakeModelSpec.maxTokens, deadline: null, serviceClass: "interruptible", state: "accepted", queuedAt: at })}`
+    const inputs = fakeJobFile.items.map((i) => digestOf(i.input))
+    for (const [position, item] of fakeJobFile.items.entries())
+      yield* sql`INSERT INTO job_items ${sql.insert({ jobId, position, itemKey: item.key, inputDigest: inputs[position], scorer: sql.json(item.scorer) })}`
+    const ticket = signObject(coordinator, {
+      kind: "ticket",
+      node: coordinator.keyId,
+      ticketId,
+      jobId,
+      workload: "eval",
+      modelSpecDigest,
+      runtimeBuild: FAKE_RUNTIME.artifactDigest,
+      inputs,
+      samples: 2,
+      seeds: inputs.map(() => [1, 2]),
+      release: fakeJobFile.release,
+      workerId,
+      machineKeyId,
+      operatorId,
+      requiresAttestation: "none",
+      requester: "owner",
+      nonce: "A".repeat(43),
+      issuedAt: at,
+      acceptBy: at,
+      expiresAt: at,
+      coordinatorKeyId: coordinator.keyId,
+    })
+    yield* sql`INSERT INTO tickets ${sql.insert({ id: ticketId, jobId, workerId, attempt: 1, digest: digestOf(ticket), ticket: sql.json(ticket), issuedAt: at, leaseExpiresAt: at, acceptedAt: at, state: "accepted", endedAt: at })}`
+
+    // Execution digests are unique across tickets (SPEC §4.6), so each seeding draws new seeds.
+    const base = Math.floor(Math.random() * 1e9)
+    const executions = fakeJobFile.items
+      .flatMap((item, i) =>
+        [0, 1].map((sample): Execution => {
+          const seed = base + sample
+          const request = buildRequest(fakeModelSpec, item.input, seed)
+          const done = fakeCompletion(request.bytes)
+          return {
+            inputDigest: inputs[i] as string,
+            sample,
+            seed,
+            requestDigest: request.digest,
+            ...done,
+            timing: {
+              timeToFirstTokenMs: 1,
+              prefillTokensPerSecond: 1,
+              decodeTokensPerSecond: 1,
+              wallTimeMs: 1,
+            },
+            peakMemoryBytes: null,
+          }
+        }),
+      )
+      .map(mutate)
+    const header = {
+      ticketDigest: digestOf(ticket),
+      jobId,
+      workload: "eval" as const,
+      modelSpecDigest,
+      workerId,
+      hardwareId: hex(),
+      hardwareProfile: { chip: "fake", cpuCores: 1, memoryBytes: 1, gpu: null, os: "fake" },
+      runtime: FAKE_RUNTIME,
+      weightsDigests: fakeModelSpec.weightsDigests,
+      chatTemplateDigest: fakeModelSpec.chatTemplateDigest,
+      startedAt: at,
+      finishedAt: at,
+      workerBuild: FAKE_WORKER_BUILD,
+    }
+    const { bytes, digest } = encodeResult({ header, executions })
+    yield* store.createBucket
+    yield* store.put(keys.result(digest), bytes)
+    const index = nextLogIndex++
+    yield* sql`INSERT INTO log_entries ${sql.insert({ entry: sql.json({ index, prevHash: index === 0 ? "0".repeat(64) : hex(), hash: hex() }) })}`
+    yield* sql`INSERT INTO receipts ${sql.insert({ ticketId, receipt: sql.json({ resultDigest: digest, verdict: "accepted", logIndex: index }) })}`
+    for (const line of executions)
+      yield* sql`INSERT INTO executions ${sql.insert({ digest: digestOf(line), ticketId, inputDigest: line.inputDigest, sample: line.sample })}`
+    return { digest, ticketId }
+  })
+
+let nextLogIndex = 0
+
+const sweep = drain(new Map(), Number.POSITIVE_INFINITY)
+
+const grades = (ticketId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const rows = yield* sql<{ score: number; detail: string | null; scorerDigest: string }>`
+      SELECT g.score, g.detail, g.scorer_digest FROM grades g JOIN executions e ON e.digest = g.execution_digest
+      WHERE e.ticket_id = ${ticketId} ORDER BY e.input_digest, e.sample`
+    return rows
+  })
+
+layer(
+  Layer.mergeAll(
+    layerTestDatabase,
+    ArtifactStore.layer.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))),
+  ),
+)("verifier", (it) => {
+  it.effect("grades every execution once, and a second run adds nothing", () =>
+    Effect.gen(function* () {
+      const { ticketId } = yield* seed()
+      expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
+      const first = yield* grades(ticketId)
+      expect(first.map((g) => g.score).sort()).toEqual([0, 0, 1, 1])
+      expect(new Set(first.map((g) => g.scorerDigest)).size).toBe(2)
+      expect(first.map((g) => g.scorerDigest)).toContain(
+        scorerDigest(fakeJobFile.items[0]?.scorer as never),
+      )
+      expect(yield* sweep).toEqual({ graded: 0, failed: 0 })
+      expect(yield* grades(ticketId)).toEqual(first)
+    }),
+  )
+
+  it.effect("an execution with an error scores 0 whatever its output says", () =>
+    Effect.gen(function* () {
+      const { ticketId } = yield* seed((e, i) =>
+        i === 0 ? { ...e, finishReason: "error", error: "boom" } : e,
+      )
+      yield* sweep
+      const all = yield* grades(ticketId)
+      expect(all.filter((g) => g.score === 1)).toHaveLength(1)
+      expect(all.some((g) => g.detail?.startsWith("execution error"))).toBe(true)
+    }),
+  )
+
+  it.effect("control characters and huge outputs in a wrong answer are escaped, not fatal", () =>
+    Effect.gen(function* () {
+      const { ticketId } = yield* seed((e) => ({
+        ...e,
+        output: `a\u0000b${"x".repeat(5_000)}`,
+        rawOutput: "",
+      }))
+      expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
+      const all = yield* grades(ticketId)
+      expect(all).toHaveLength(4)
+      expect(all.every((g) => g.score === 0)).toBe(true)
+      expect(all[0]?.detail).toContain("a\\x00b")
+      expect(all.every((g) => (g.detail?.length ?? 0) <= 1_003)).toBe(true)
+    }),
+  )
+
+  it.effect("a damaged result is skipped, the next one is graded, and the process says so", () =>
+    Effect.gen(function* () {
+      const store = yield* ArtifactStore
+      const sql = yield* PgClient.PgClient
+      // Queued first, so it is the one the verifier meets first.
+      const bad = yield* seed()
+      const good = yield* seed()
+      const original = yield* store.get(keys.result(bad.digest), 1_000_000)
+      yield* store.put(keys.result(bad.digest), new TextEncoder().encode("tampered\n"))
+      expect(yield* sweep).toEqual({ graded: 1, failed: 1 })
+      expect(yield* grades(bad.ticketId)).toEqual([])
+      expect(yield* grades(good.ticketId)).toHaveLength(4)
+
+      const name = (yield* sql<{ name: string }>`SELECT current_database() AS name`)[0]?.name
+      const env2 = {
+        ...process.env,
+        ...env,
+        S3_ENDPOINT: endpoint,
+        DATABASE_URL: `postgres://schwartz:schwartz@127.0.0.1:${process.env["SCHWARTZ_PG_PORT"] ?? "55432"}/${name}`,
+      }
+      const run = () =>
+        Effect.promise(
+          () =>
+            new Promise<{ code: number; out: string }>((resolve) =>
+              execFile(
+                "node",
+                [new URL("../src/main.ts", import.meta.url).pathname, "run", "--once"],
+                { env: env2 },
+                (e, out) => resolve({ code: typeof e?.code === "number" ? e.code : 0, out }),
+              ),
+            ),
+        )
+      expect(yield* run()).toEqual({ code: 1, out: '{"graded":0,"failed":1}\n' })
+      yield* store.put(keys.result(bad.digest), original)
+      expect(yield* run()).toEqual({ code: 0, out: '{"graded":1,"failed":0}\n' })
+      expect(yield* grades(bad.ticketId)).toHaveLength(4)
+    }),
+  )
+})

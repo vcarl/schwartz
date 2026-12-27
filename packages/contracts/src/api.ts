@@ -1,0 +1,125 @@
+/** The worker HttpApi: every request is an object signed by the machine key (SPEC §6.8). */
+import { Schema } from "effect"
+import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api"
+import { Advertisement } from "./enrollment.ts"
+import { ModelSpec } from "./model-spec.ts"
+import {
+  Count,
+  Digest,
+  KeyId,
+  LIMITS,
+  ListOf,
+  PositiveInt,
+  Signature,
+  Text,
+  Timestamp,
+} from "./primitives.ts"
+import { Envelope } from "./result.ts"
+import { Receipt, Ticket } from "./ticket.ts"
+
+/** The coordinator refuses a request signed further than this from its own clock. */
+export const MAX_CLOCK_SKEW_MS = 60_000
+
+const request = <const K extends string, F extends Schema.Struct.Fields>(kind: K, fields: F) =>
+  Schema.Struct({
+    kind: Schema.Literal(kind),
+    node: KeyId,
+    machineKeyId: KeyId,
+    signedAt: Timestamp,
+    ...fields,
+    signature: Signature,
+  })
+
+export const PollRequest = request("poll", { advertisement: Advertisement })
+export type PollRequest = typeof PollRequest.Type
+export const HeartbeatRequest = request("heartbeat", { ticketDigest: Digest, progress: Count })
+export type HeartbeatRequest = typeof HeartbeatRequest.Type
+export const ReleaseRequest = request("release", { ticketDigest: Digest, reason: Text(1_000) })
+export type ReleaseRequest = typeof ReleaseRequest.Type
+export const UploadRequest = request("upload", {
+  ticketDigest: Digest,
+  resultDigest: Digest,
+  size: PositiveInt.check(Schema.isLessThanOrEqualTo(LIMITS.resultBytes)),
+})
+export type UploadRequest = typeof UploadRequest.Type
+export const FinalizeRequest = request("finalize", { envelope: Envelope })
+export type FinalizeRequest = typeof FinalizeRequest.Type
+
+const PresignedUrl = Schema.String.check(
+  Schema.isMaxLength(4_096),
+  Schema.isPattern(/^https?:\/\/\S+$/),
+)
+
+/** A ticket and what it takes to run it. `inputs` is in the ticket's order. */
+export const Assignment = Schema.Struct({
+  ticket: Ticket,
+  modelSpec: ModelSpec,
+  inputs: ListOf(Schema.Struct({ digest: Digest, url: PresignedUrl }), LIMITS.inputs),
+})
+export type Assignment = typeof Assignment.Type
+
+/**
+ * The request did not come from an enrolled key in good standing, for this node, now; or it asks to
+ * upload more than its ticket can need (`too-large`).
+ */
+export class RequestRefused extends Schema.TaggedError<RequestRefused>()(
+  "RequestRefused",
+  {
+    reason: Schema.Literals([
+      "bad-signature",
+      "unknown-key",
+      "revoked-key",
+      "wrong-node",
+      "clock-skew",
+      "too-large",
+    ]),
+  },
+  { httpApiStatus: 403 },
+) {}
+
+/** The ticket is unknown, another worker's, or ended. The worker drops it and polls again. */
+export class TicketNotLive extends Schema.TaggedError<TicketNotLive>()(
+  "TicketNotLive",
+  { reason: Schema.Literals(["unknown", "expired", "ended"]) },
+  { httpApiStatus: 409 },
+) {}
+
+const errors = [RequestRefused, TicketNotLive] as const
+
+export const WorkerGroup = HttpApiGroup.make("worker")
+  .add(
+    HttpApiEndpoint.post("poll", "/poll", {
+      payload: PollRequest,
+      success: Schema.Struct({ assignment: Schema.NullOr(Assignment) }),
+      error: RequestRefused,
+    }),
+    HttpApiEndpoint.post("heartbeat", "/heartbeat", {
+      payload: HeartbeatRequest,
+      success: Schema.Struct({ leaseExpiresAt: Timestamp }),
+      error: errors,
+    }),
+    HttpApiEndpoint.post("release", "/release", {
+      payload: ReleaseRequest,
+      success: HttpApiSchema.NoContent,
+      error: errors,
+    }),
+    HttpApiEndpoint.post("upload", "/upload", {
+      payload: UploadRequest,
+      success: Schema.Struct({ url: PresignedUrl }),
+      error: errors,
+    }),
+    HttpApiEndpoint.post("finalize", "/finalize", {
+      payload: FinalizeRequest,
+      success: Receipt,
+      error: errors,
+    }),
+  )
+  .prefix("/v1/worker")
+
+/**
+ * Unknown fields are refused on both sides. The body limit belongs to the server and client:
+ * provide `HttpIncomingMessage.MaxBodySize` with `ByteSize.bytes(LIMITS.bodyBytes)`.
+ */
+export const SchwartzApi = HttpApi.make("schwartz")
+  .add(WorkerGroup)
+  .annotate(HttpApi.ParseOptions, { onExcessProperty: "error" })

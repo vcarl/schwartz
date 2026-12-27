@@ -1,0 +1,22 @@
+{
+  "name": "@schwartz/tool-e2e",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "The M0 acceptance test: the real coordinator, worker and verifier against the compose stack.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "e2e": "vitest run --config vitest.e2e.config.ts",
+    "demo": "node src/demo.ts"
+  },
+  "dependencies": {
+    "@schwartz/contracts": "workspace:*",
+    "@schwartz/db-schema": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
