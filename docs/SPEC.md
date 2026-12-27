@@ -179,6 +179,8 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 - The owner's CI builds each runtime per backend (llama.cpp for Metal, CUDA, ROCm, Vulkan, CPU; MLX) from a pinned source commit, with signed build provenance (GitHub artifact attestations).
 - The **runtime manifest** lists each build: runtime family, version, backend, source commit, artifact digest, provenance digest. Each entry is logged when added and when withdrawn.
+- A build is a directory. Its artifact digest is the SHA-256 of its canonical manifest: the sorted list of each file's relative path and SHA-256. A worker computes it from the files it is about to launch and refuses a build that is not the ticket's.
+- Until the owner's CI builds exist, the owner may list an unmodified upstream release by digest, with no provenance.
 - macOS: builds ship inside the Mac app. Linux: the worker image bundles its builds, and the image digest is itself on the manifest.
 - A **runtime class** is (runtime family, version, backend, weights format). It is the unit of tolerance calibration and of same-class replicas.
 
@@ -355,12 +357,12 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 ### 5.6 Worker internals
 
 - **One job at a time.** A worker holds at most one lease. It keeps the runtime for the current model spec warm between jobs and restarts it only when the next ticket names another model spec or runtime build.
-- **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a process-level safety net that kills the process group if the daemon dies without running finalizers.
+- **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a watchdog process that stops the runtime when the daemon dies without running finalizers, however it dies.
 - **Template check.** At boot the worker renders the model spec's chat template through the runtime and compares its digest with `chatTemplateDigest`; a mismatch fails the ticket with a reason before any input runs.
 - **Request bytes.** The worker builds every request in one function and records `requestDigest` over the exact bytes sent. That function lives in `packages/contracts`, so the coordinator rebuilds the same request at intake and requires the same digest (intake check 6). The check catches a worker that builds requests wrongly; a dishonest worker can still report the right digest.
 - **Weights.** Weights live in a worker-owned cache keyed by digest. The worker hashes files when they enter the cache and again on every load (streamed, before the runtime opens them); the load-time digest is what the result header records.
 - **MLX on macOS.** The Mac app bundles a relocatable Python with a pinned MLX and `mlx-lm`, signed inside the app like the llama.cpp builds. Its digest is the bundle directory's manifest digest.
-- **Resume.** Executions append to an open result file under the ticket digest. After a crash the daemon resumes the open file if its ticket is still live, and discards it if not. Only sealed results are uploaded.
+- **Resume.** Executions append to an open result file under the ticket digest, each one flushed to disk before the next starts. After a crash the daemon polls; the coordinator returns the same ticket while its lease is live, and the daemon keeps every complete execution in the file, drops a torn last line and runs the rest. A file whose ticket is no longer live is discarded. Only sealed results are uploaded.
 - **Privacy.** The worker strips nothing after the fact: it never writes host paths, names or user data into a result in the first place, and refuses to seal one that contains them. In model output it looks only for its own hostname, user name and home directory.
 - **Preflight.** `worker doctor` runs every check a ticket would need (runtime builds present and on the manifest, GPU and driver visible, weights cache readable, clock skew under 30 seconds, coordinator reachable) and prints one report naming every fix. Enrollment runs it first.
 
