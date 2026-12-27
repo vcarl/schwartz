@@ -40,13 +40,23 @@ const profile: HardwareProfile = {
 const hardwareClass = "fake-chip-8gb-cpu"
 
 export class TestWorker {
-  readonly workerId: string
+  workerId: string
+  /** The key id put in requests: the signer's own unless it impersonates. */
+  machineKeyId: string
   readonly scenario: Scenario
   readonly key: KeyPair
   private constructor(scenario: Scenario, key: KeyPair) {
     this.scenario = scenario
     this.key = key
     this.workerId = workerIdOf(key.keyId)
+    this.machineKeyId = key.keyId
+  }
+
+  /** Signs with its own key but claims to be `victim`. */
+  impersonate(victim: TestWorker): this {
+    this.workerId = victim.workerId
+    this.machineKeyId = victim.machineKeyId
+    return this
   }
 
   /** A worker with a fresh key; `enrolled: false` leaves the coordinator not knowing it. */
@@ -77,7 +87,7 @@ export class TestWorker {
     const body = signObject(this.key, {
       kind,
       node: this.scenario.node,
-      machineKeyId: this.key.keyId,
+      machineKeyId: this.machineKeyId,
       signedAt: now(),
       ...fields,
     })
@@ -132,7 +142,7 @@ export class TestWorker {
       ticketDigest: digestOf(ticket),
       resultDigest,
       executionCount,
-      machineKeyId: this.key.keyId,
+      machineKeyId: this.machineKeyId,
       signedAt: now(),
     })
     return this.send("finalize", { envelope })
@@ -155,12 +165,12 @@ export class TestWorker {
           requestDigest: request.digest,
           ...fakeCompletion(request.bytes),
           timing: {
-            timeToFirstTokenMs: null,
-            prefillTokensPerSecond: null,
-            decodeTokensPerSecond: null,
+            timeToFirstTokenMs: 1,
+            prefillTokensPerSecond: 100,
+            decodeTokensPerSecond: 100,
             wallTimeMs: 5,
           },
-          peakMemoryBytes: null,
+          peakMemoryBytes: 1024,
         }
       }),
     )
@@ -207,4 +217,12 @@ export class TestWorker {
 export const receiptOf = (reply: Reply): Receipt => {
   if (reply.status !== 200) throw new Error(`expected a receipt, got ${JSON.stringify(reply)}`)
   return Schema.decodeUnknownSync(Receipt)(reply.body)
+}
+
+/** A receipt that must be an acceptance; the failure names the check and reason. */
+export const acceptedReceipt = (reply: Reply): Receipt => {
+  const receipt = receiptOf(reply)
+  if (receipt.verdict !== "accepted")
+    throw new Error(`rejected at ${receipt.failedCheck}: ${receipt.reason}`)
+  return receipt
 }
