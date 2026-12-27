@@ -177,7 +177,8 @@ describe("a Docker failure is not a verdict on the answer (SPEC §5.2 boundary 3
   })
 
   it("treats only ESRCH as a dead verifier", async () => {
-    const name = `schwartz-scorer-99999998-${randomUUID()}`
+    // A live pid: verifiers of suites running beside this one clean up dead ones.
+    const name = `schwartz-scorer-${process.pid}-${randomUUID()}`
     docker("create", "--name", name, SANDBOX_IMAGE, "true")
     const spy = vi.spyOn(process, "kill").mockImplementation(() => {
       throw Object.assign(new Error("not permitted"), { code: "EPERM" })
@@ -204,7 +205,9 @@ describe("a Docker failure is not a verdict on the answer (SPEC §5.2 boundary 3
       expect(names).not.toContain(dead)
     } finally {
       docker("rm", "-f", live)
-      docker("rm", "-f", dead)
+      try {
+        docker("rm", "-f", dead)
+      } catch {} // another suite's verifier may be removing it
     }
   })
 })
