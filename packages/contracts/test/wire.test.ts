@@ -231,7 +231,7 @@ describe("request building (SPEC §5.6)", () => {
       const right = fakeJobFile.items.map(
         (i) =>
           fakeCompletion(buildRequest(fakeModelSpec, i.input, 1).bytes).output ===
-          i.scorer.expected,
+          (i.scorer.kind === "exact-match" ? i.scorer.expected : undefined),
       )
       expect(right).toEqual([true, false])
     }),

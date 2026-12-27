@@ -19,10 +19,29 @@ import {
 import { ReleaseRef } from "./ticket.ts"
 import { Purpose, ServiceClass } from "./usage.ts"
 
-export const ScorerConfig = Schema.Struct({
+/**
+ * `extract` is a regex whose last match (first group) is compared; without it the trimmed output
+ * is compared with the trimmed expected answer (SPEC §7.2).
+ */
+const ExactMatch = Schema.Struct({
   kind: Schema.Literal("exact-match"),
   expected: Text(65_536),
+  extract: Schema.optionalKey(Text(1_024)),
+  ignoreCase: Schema.optionalKey(Schema.Boolean),
+  aliases: Schema.optionalKey(Schema.Array(Text(4_096)).check(Schema.isMaxLength(32))),
 })
+
+/** The model's code runs with `testCode` appended, in the grading sandbox (SPEC §5.2, §7.2). */
+const CodeExec = Schema.Struct({
+  kind: Schema.Literal("code-exec"),
+  language: Schema.Literal("python"),
+  testCode: Text(65_536),
+  timeoutMs: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 30_000 })),
+  ),
+})
+
+export const ScorerConfig = Schema.Union([ExactMatch, CodeExec])
 export type ScorerConfig = typeof ScorerConfig.Type
 
 export const JobItem = Schema.Struct({
