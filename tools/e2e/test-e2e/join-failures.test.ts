@@ -109,10 +109,17 @@ describe("pairing", () => {
       ),
     )
 
-    await alice.page.getByRole("button", { name: /^Confirm machine / }).click()
-    const alert = alice.page.getByRole("alert")
-    await visible(alert)
-    expect(await alert.textContent()).toMatch(/does not exist any more/)
+    // The page moves the machine to "Ended" by itself, with no Confirm button.
+    await visible(alice.page.getByRole("region", { name: "Ended machine expired" }))
+    expect(await alice.page.getByRole("button", { name: /^Confirm machine / }).count()).toBe(0)
+    // A confirm that arrives anyway is refused for the same reason.
+    const [row] = (await s.query(
+      SqlClient.SqlClient.pipe(Effect.flatMap((q) => q`SELECT id FROM enrollments`)),
+    )) as Array<{ id: string }>
+    const id = row?.id
+    const late = await api(alice, "POST", `enrollments/${id}/confirm/options`)
+    expect(late.status()).toBe(409)
+    expect(await late.json()).toMatchObject({ _tag: "Conflict", reason: "expired" })
     expect(await proc.exited).toBe(1)
     expect(proc.stderr()).toContain("Nobody confirmed the words within 10 minutes")
     expect(await workerRows(s)).toEqual([])
@@ -131,8 +138,10 @@ describe("pairing", () => {
     expect(thief.stderr()).toContain("does not accept this token")
     expect(thief.stderr()).not.toContain(realWords.join("  "))
 
-    // The pending machine leaves the page by itself; confirming is no longer possible.
-    await visible(alice.page.getByText("No machine is waiting."))
+    // The pending machine becomes an ended one by itself, with a warning; confirming is impossible.
+    const ended = alice.page.getByRole("region", { name: "Ended machine token-reused" })
+    await visible(ended)
+    expect(await ended.getByRole("alert").textContent()).toMatch(/^\s*Warning:/)
     expect(await alice.page.getByRole("button", { name: /^Confirm machine / }).count()).toBe(0)
     expect(await real.exited).toBe(1)
     expect(real.stderr()).toContain("Someone sent a second request with this token")
