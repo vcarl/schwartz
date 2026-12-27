@@ -14,7 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { join, sep } from "node:path"
+import { basename, join, sep } from "node:path"
 import { pipeline } from "node:stream/promises"
 import {
   canonicalBytes,
@@ -25,6 +25,7 @@ import {
   ModelSpec,
 } from "@schwartz/contracts"
 import { Effect } from "effect"
+import { readGgufHeader } from "./gguf.ts"
 
 export const hashFile = async (path: string, signal?: AbortSignal): Promise<string> => {
   const hash = createHash("sha256")
@@ -70,6 +71,54 @@ export const modelSpecPath = (home: string, digest: string) =>
 /** Where the node keeps inputs and results, as last seen: the origin only, for `doctor`. */
 export const storageHostPath = (home: string) => join(home, "storage-host")
 export const weightsPath = (home: string, digest: string) => join(home, "weights", digest)
+
+const SHARD = /-(\d{5})-of-(\d{5})\.gguf$/
+
+/** The files of a split GGUF, given its first one by its usual name; any other file is alone. */
+export const ggufSet = (file: string): ReadonlyArray<string> => {
+  const [suffix, no, count] = SHARD.exec(file) ?? []
+  if (suffix === undefined) return [file]
+  if (no !== "00001") throw new Error("name the first file of a split model, -00001-of-...")
+  const files = Array.from(
+    { length: Number(count) },
+    (_, i) => `${file.slice(0, -suffix.length)}-${String(i + 1).padStart(5, "0")}-of-${count}.gguf`,
+  )
+  const missing = files.find((f) => !existsSync(f))
+  if (missing !== undefined) throw new Error(`${basename(missing)} is missing from the set`)
+  return files
+}
+
+/**
+ * The path to start the runtime with. llama-server finds the other files of a split model by the
+ * first one's name, so the set gets links with such names in a directory of its own. The order and
+ * number come from the files' own headers: the runtime does not always refuse an incomplete set.
+ */
+export const presentWeights = (
+  home: string,
+  specDigest: string,
+  files: ReadonlyArray<string>,
+): string => {
+  const numbers = files.map((file) => {
+    const { metadata } = readGgufHeader(file)
+    if (Number(metadata["split.count"] ?? 1) !== files.length)
+      throw new Error("the weights are not one complete set of files")
+    return Number(metadata["split.no"] ?? 0)
+  })
+  if (files.some((_, i) => !numbers.includes(i)))
+    throw new Error("the weights are not one complete set of files")
+  const [only] = files
+  if (only !== undefined && files.length === 1) return only
+  const dir = join(home, "loaded", specDigest)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const name = (i: number) =>
+    join(
+      dir,
+      `model-${[i + 1, files.length].map((n) => String(n).padStart(5, "0")).join("-of-")}.gguf`,
+    )
+  for (const [at, file] of files.entries()) symlinkSync(realpathSync(file), name(numbers[at] ?? 0))
+  return name(0)
+}
 
 /** Links a file into the cache under its digest. Nothing is copied. */
 export const addWeights = async (home: string, file: string): Promise<string> => {
@@ -134,8 +183,6 @@ export const heldModelSpecs = (
       ([, spec]) =>
         spec.runtimeFamily === runtimeFamily &&
         spec.runtimeBuilds.includes(runtimeBuild) &&
-        // ponytail: one GGUF file per model; split weights need their original names to load.
-        spec.weightsDigests.length === 1 &&
         spec.weightsDigests.every((digest) => existsSync(weightsPath(home, digest))),
     )
     .map(([digest]) => digest)
@@ -145,6 +192,7 @@ export const dropModelSpec = (home: string, digest: string): void => {
   const spec = knownModelSpecs(home).get(digest)
   if (spec === undefined) throw new Error("this model was not chosen")
   rmSync(modelSpecPath(home, digest))
+  rmSync(join(home, "loaded", digest), { recursive: true, force: true })
   const needed = new Set([...knownModelSpecs(home).values()].flatMap((s) => s.weightsDigests))
   for (const file of spec.weightsDigests)
     if (!needed.has(file))

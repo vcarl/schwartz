@@ -1,6 +1,6 @@
 /** Worker CLI (SPEC §9.3); see `USAGE`. JSON on stdout, logs on stderr. */
 import { statSync } from "node:fs"
-import { resolve } from "node:path"
+import { basename, resolve } from "node:path"
 import { NodeRuntime } from "@effect/platform-node"
 import {
   addModelSpec,
@@ -12,6 +12,7 @@ import {
   enrollmentRequest,
   fakeRuntimeLayer,
   formatReport,
+  ggufSet,
   HardwareChanged,
   hashFile,
   knownModelSpecs,
@@ -85,17 +86,39 @@ const runtime = Layer.unwrap(
   }),
 )
 
+/** What a model spec needs to know about a GGUF, or a set of them named by the first. */
+const inspectWeights = async (first: string) => {
+  const files = ggufSet(first)
+  const weights: Array<{ digest: string; size: number; name: string }> = []
+  for (const file of files)
+    weights.push({
+      digest: await hashFile(file),
+      size: statSync(file).size,
+      name: basename(file),
+    })
+  return {
+    ...readGgufHeader(first),
+    weightsDigest: weights[0]?.digest,
+    weightsDigests: weights.map((w) => w.digest),
+    weights,
+  }
+}
+
 /** Commands on files. They need no runtime, and the last one no WORKER_HOME either. */
 const onFiles = async (): Promise<unknown> => {
   const [noun, verb, file] = args
-  if (noun === "weights" && verb === "add" && file !== undefined && args.length === 3)
-    return { weightsDigest: await addWeights(path("WORKER_HOME"), file) }
+  if (noun === "weights" && verb === "add" && file !== undefined && args.length === 3) {
+    const weightsDigests: Array<string> = []
+    for (const each of ggufSet(file))
+      weightsDigests.push(await addWeights(path("WORKER_HOME"), each))
+    return { weightsDigest: weightsDigests[0], weightsDigests }
+  }
   if (noun === "model" && verb === "add" && file !== undefined && args.length === 3)
     return { modelSpecDigest: await addModelSpec(path("WORKER_HOME"), file) }
   if (noun === "inspect" && verb !== undefined && args.length === 2)
     return statSync(verb).isDirectory()
       ? { runtimeBuild: await buildDigest(verb) }
-      : { ...readGgufHeader(verb), weightsDigest: await hashFile(verb) }
+      : inspectWeights(verb)
   throw new Error(USAGE)
 }
 

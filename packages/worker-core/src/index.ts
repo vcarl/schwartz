@@ -22,6 +22,7 @@ export {
   addWeights,
   buildDigest,
   dropModelSpec,
+  ggufSet,
   hashFile,
   knownModelSpecs,
   saveModelSpec,

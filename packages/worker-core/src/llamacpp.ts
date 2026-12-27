@@ -17,6 +17,7 @@ import {
   hashFile,
   heldModelSpecs,
   modelSpecPath,
+  presentWeights,
   weightsPath,
 } from "./weights.ts"
 
@@ -245,8 +246,8 @@ const residentBytes = (pid: number) =>
 interface Loaded {
   readonly weightsDigests: ReadonlyArray<string>
   readonly chatTemplateDigest: string
-  /** The weights file as it was when hashed. */
-  readonly weights: { readonly path: string; readonly stamp: string }
+  /** Each weights file as it was when hashed. */
+  readonly weights: ReadonlyArray<{ readonly path: string; readonly stamp: string }>
 }
 
 /** How long a spec is not advertised after this many failures to load in a row (SPEC §5.6). */
@@ -301,7 +302,8 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
           )
         })
 
-      const intact = ({ weights }: Loaded) => fileStamp(weights.path) === weights.stamp
+      const intact = ({ weights }: Pick<Loaded, "weights">) =>
+        weights.every(({ path, stamp }) => fileStamp(path) === stamp)
       const weightsUnchanged = () => !changed && (current === undefined || intact(current.loaded))
       /** Whether the spec and its weights are still as they were at this call. */
       const filesOf = (spec: ModelSpec, specDigest: string) => {
@@ -331,27 +333,38 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         })
         if (build !== ref.artifactDigest)
           return yield* mismatch("the runtime build changed on disk; restart the worker")
-        const [wantedWeights, ...others] = spec.weightsDigests
-        if (wantedWeights === undefined || others.length > 0)
-          return yield* failed("weights in several files are not supported")
-        const weights = weightsPath(options.home, wantedWeights)
-        const stamp = fileStamp(weights)
-        const weightsDigest = yield* Effect.tryPromise({
-          try: () => hashFile(weights),
-          catch: () => failed("the weights cannot be read"),
+        const weights: Array<Loaded["weights"][number]> = []
+        const weightsDigests: Array<string> = []
+        for (const wantedDigest of spec.weightsDigests) {
+          const path = weightsPath(options.home, wantedDigest)
+          weights.push({ path, stamp: fileStamp(path) })
+          const digest = yield* Effect.tryPromise({
+            try: (signal) => hashFile(path, signal),
+            catch: () => failed("the weights cannot be read"),
+          })
+          if (digest !== wantedDigest)
+            return yield* mismatch("the weights do not match their digest")
+          weightsDigests.push(digest)
+        }
+        const model = yield* Effect.try({
+          try: () =>
+            presentWeights(
+              options.home,
+              digestOf(spec),
+              weights.map((w) => w.path),
+            ),
+          catch: () => mismatch("the weights are not one complete set of GGUF files"),
         })
-        if (weightsDigest !== wantedWeights)
-          return yield* mismatch("the weights do not match their digest")
 
         const server = yield* startServer(
           command,
-          (port) => flags(weights, spec.contextSize, port),
+          (port) => flags(model, spec.contextSize, port),
           root,
           options.graceMs ?? 10_000,
         ).pipe(Scope.provide(scope))
         const ready = Effect.gen(function* () {
           yield* healthy(server.port).pipe(within(BOOT_MS, "the runtime did not become healthy"))
-          if (fileStamp(weights) !== stamp)
+          if (!intact({ weights }))
             return yield* failed("the weights changed while they were loaded")
           const chatTemplateDigest = yield* checkTemplate(server.port, spec.contextSize).pipe(
             within(PROBE_MS, "the template check did not finish"),
@@ -374,9 +387,9 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         return {
           server,
           loaded: {
-            weightsDigests: [weightsDigest],
+            weightsDigests,
             chatTemplateDigest,
-            weights: { path: weights, stamp },
+            weights,
           },
         }
       })

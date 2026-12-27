@@ -28,6 +28,7 @@ import {
   addModelSpec,
   addWeights,
   buildDigest,
+  ggufSet,
   llamacppRuntimeLayer,
   maxBodySize,
   Runtime,
@@ -140,6 +141,38 @@ it("advertises only specs whose weights are held and whose build matches", async
   // Hard link: the cache takes no space.
   const cached = join(home, "weights", modelSpec.weightsDigests[0] ?? "")
   expect(statSync(cached).ino).toBe(statSync(standIn.weightsFile).ino)
+})
+
+it("runs a model split over several files, and refuses an incomplete set", async () => {
+  const dir = temp()
+  const names = [1, 2, 3].map((n) => join(dir, `big-0000${n}-of-00003.gguf`))
+  names.forEach((name, no) => {
+    writeFileSync(name, standInGguf(undefined, { no, count: 3 }))
+  })
+  const files = ggufSet(names[0] ?? "")
+  expect(files).toEqual(names)
+  expect(() => ggufSet(names[1] ?? "")).toThrow(/first file/)
+  expect(() => ggufSet(join(dir, "big-00001-of-00004.gguf"))).toThrow(/00001-of-00004.*missing/)
+
+  const home = temp()
+  const digests: Array<string> = []
+  for (const file of files) digests.push(await addWeights(home, file))
+  const { layer, modelSpec } = await setUp(home)
+  // The spec may name them in any order; the header records that order (intake check 5).
+  const split = { ...modelSpec, weightsDigests: [...digests].reverse() }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* Runtime
+      const loaded = yield* runtime.load(split)
+      expect(loaded.weightsDigests).toEqual(split.weightsDigests)
+      expect((yield* runtime.complete(ask(split, "Repeat this word: plum"))).output).toBe("plum")
+      const incomplete = { ...split, weightsDigests: digests.slice(0, 2) }
+      expect(yield* Effect.flip(runtime.load(incomplete))).toMatchObject({
+        message: "the weights are not one complete set of GGUF files",
+        mismatch: true,
+      })
+    }).pipe(Effect.provide(layer)),
+  )
 })
 
 it("refuses weights that changed in the cache (SPEC §5.6)", async () => {

@@ -33,9 +33,17 @@ if (args.includes("--list-devices")) {
   process.stdout.write(`Available devices:\n${env.STAND_IN_DEVICES || "  (none)"}\n`)
   process.exit(0)
 }
-if (args.includes("-m") && readFileSync(flag("-m")).subarray(0, 4).toString() !== "GGUF") {
-  process.stderr.write("error loading model: not a GGUF file\n")
-  process.exit(1)
+if (args.includes("-m")) {
+  // Like the real one, it finds the other files of a split model by the first one's name.
+  const [suffix, count = "1"] = /-00001-of-(\d{5})\.gguf$/.exec(flag("-m")) ?? []
+  for (let i = 1; i <= Number(count); i++) {
+    const file = suffix
+      ? flag("-m").replace(suffix, `-${String(i).padStart(5, "0")}-of-${count}.gguf`)
+      : flag("-m")
+    if (existsSync(file) && readFileSync(file).subarray(0, 4).toString() === "GGUF") continue
+    process.stderr.write("error loading model: not a GGUF file\n")
+    process.exit(1)
+  }
 }
 
 const TEMPLATE = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}\n{% endfor %}<|assistant|>"
