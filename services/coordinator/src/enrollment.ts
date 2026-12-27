@@ -214,6 +214,8 @@ export const pendingEnrollments = Effect.fnUntraced(function* (operatorId: strin
       address,
       requestedAt: requestedAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
+      endedAt: null,
+      endedReason: null,
     }),
   )
 })
