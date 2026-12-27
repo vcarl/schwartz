@@ -17,6 +17,7 @@ import {
 } from "@schwartz/contracts"
 
 const KEY_FILE = "machine-key.pem"
+const HARDWARE_FILE = "hardware-id"
 const GIB = 2 ** 30
 
 /** SPEC §4.3: chip, memory, cores and OS version, nothing that names the host or its owner. */
@@ -54,12 +55,18 @@ export const loadMachine = (
   }
   const pair = importPrivateKey(readFileSync(path, "utf8"))
   const hardwareProfile = probeHardware()
+  // SPEC §4.3: results carry the hardware id the machine enrolled with; any other fails intake.
+  const idPath = join(home, HARDWARE_FILE)
+  const hardwareId = hardwareIdOf(hardwareProfile)
+  if (create) writeFileSync(idPath, hardwareId)
+  else if (!existsSync(idPath) || readFileSync(idPath, "utf8") !== hardwareId)
+    throw new Error("the hardware changed since `init`; enroll this machine again (run `init`)")
   return {
     pair,
     workerId: workerIdOf(pair.keyId),
     node: keyIdOf(coordinatorPublicKey),
     hardwareProfile,
-    hardwareId: hardwareIdOf(hardwareProfile),
+    hardwareId,
     hardwareClass:
       `${hardwareProfile.chip}, ${Math.round(hardwareProfile.memoryBytes / GIB)} GiB, cpu`.slice(
         0,

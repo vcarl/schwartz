@@ -1,5 +1,11 @@
 /** The ticket loop (SPEC §4.6, §5.6): poll, check, run, seal, upload, finalize. */
-import { type Assignment, digestOf, type Receipt, signObject } from "@schwartz/contracts"
+import {
+  type Assignment,
+  digestOf,
+  type Receipt,
+  signObject,
+  type Ticket,
+} from "@schwartz/contracts"
 import { Data, Effect, Ref } from "effect"
 import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
 import type { Machine } from "./machine.ts"
@@ -23,33 +29,48 @@ export type Outcome =
 class LeaseLost extends Data.TaggedError("LeaseLost") {}
 
 /**
- * Heartbeats at a third of the remaining lease until `work` ends. A heartbeat the coordinator
- * answers with `TicketNotLive`, or that keeps failing until the lease has run out, interrupts
- * `work` and fails with `LeaseLost`.
+ * Heartbeats at a third of the remaining lease until `work` ends. The coordinator answering
+ * `TicketNotLive` or `RequestRefused` interrupts `work` and fails with `LeaseLost`. A heartbeat
+ * that cannot get through is retried with backoff until the ticket's hard expiry (SPEC §5.5):
+ * the last known lease end proves nothing, since the coordinator extends leases over an outage.
+ * Once `finalizing` is set, an ended lease no longer cancels `work`: the finalize in flight may
+ * still be answered with the receipt (SPEC §6.8).
  */
 const leased = <A, E, R>(
   coordinator: Coordinator,
+  ticket: Ticket,
   ticketDigest: string,
   progress: Ref.Ref<number>,
+  finalizing: Ref.Ref<boolean>,
   work: Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
-    const first = yield* retried(coordinator.heartbeat(ticketDigest, 0)).pipe(
-      Effect.mapError(() => new LeaseLost()),
-    )
-    const beats = (until: number): Effect.Effect<never, LeaseLost> =>
-      Effect.sleep(Math.max(100, (until - Date.now()) / 3)).pipe(
+    const expiresAt = Date.parse(ticket.expiresAt)
+    const first = yield* retried(
+      coordinator.heartbeat(ticketDigest, 0),
+      Date.parse(ticket.acceptBy),
+    ).pipe(Effect.mapError(() => new LeaseLost()))
+    const beats = (until: number, failures: number): Effect.Effect<never, LeaseLost> =>
+      Effect.sleep(
+        failures === 0
+          ? Math.max(100, (until - Date.now()) / 3)
+          : Math.min(250 * 2 ** failures, 15_000),
+      ).pipe(
         Effect.andThen(Ref.get(progress)),
         Effect.flatMap((n) => coordinator.heartbeat(ticketDigest, n)),
-        Effect.map((r) => Date.parse(r.leaseExpiresAt)),
-        Effect.catch((e) =>
-          e._tag === "TicketNotLive" || Date.now() >= until
+        Effect.map((r) => ({ until: Date.parse(r.leaseExpiresAt), failures: 0 })),
+        Effect.catch((e) => {
+          if (e._tag === "TicketNotLive" || e._tag === "RequestRefused")
+            return Ref.get(finalizing).pipe(
+              Effect.flatMap((sent) => (sent ? Effect.never : Effect.fail(new LeaseLost()))),
+            )
+          return Date.now() >= expiresAt
             ? Effect.fail(new LeaseLost())
-            : Effect.succeed(until),
-        ),
-        Effect.flatMap(beats),
+            : Effect.succeed({ until, failures: failures + 1 })
+        }),
+        Effect.flatMap((next) => beats(next.until, next.failures)),
       )
-    return yield* Effect.raceFirst(work, beats(Date.parse(first.leaseExpiresAt)))
+    return yield* Effect.raceFirst(work, beats(Date.parse(first.leaseExpiresAt), 0))
   })
 
 const log = (message: string, fields: Record<string, unknown>) =>
@@ -79,37 +100,44 @@ export const handleAssignment = (
       return dropped(verified.failure.reason)
     const ticketDigest = digestOf(ticket)
     const release = (reason: string) =>
-      retried(coordinator.release(ticketDigest, reason)).pipe(Effect.timeout(5_000), Effect.ignore)
+      retried(coordinator.release(ticketDigest, reason), Date.now() + 5_000).pipe(
+        Effect.timeout(5_000),
+        Effect.ignore,
+      )
     if (verified._tag === "Failure") {
       yield* release(verified.failure.reason)
       return { outcome: "released", ticketId, reason: verified.failure.reason }
     }
 
     const progress = yield* Ref.make(0)
+    const finalizing = yield* Ref.make(false)
     const run = Effect.gen(function* () {
       const inputs = yield* fetchInputs(coordinator, assignment)
       const body = yield* execute(assignment, inputs, machine, ticketDigest, progress)
       const sealed = yield* seal(body, machine)
-      const url = yield* retried(
-        coordinator.upload(ticketDigest, sealed.digest, sealed.bytes.length),
+      const deadline = Date.parse(ticket.expiresAt)
+      // An upload URL that fails (it may have expired) is replaced by asking for a new one.
+      yield* retried(
+        coordinator
+          .upload(ticketDigest, sealed.digest, sealed.bytes.length)
+          .pipe(Effect.flatMap((url) => coordinator.putBytes(url, sealed.bytes))),
+        deadline,
       )
-      yield* retried(coordinator.putBytes(url, sealed.bytes))
-      const receipt = yield* retried(
-        coordinator.finalize(
-          signObject(machine.pair, {
-            kind: "result" as const,
-            ticketDigest,
-            resultDigest: sealed.digest,
-            executionCount: body.executions.length,
-            machineKeyId: machine.pair.keyId,
-            signedAt: new Date().toISOString(),
-          }),
-        ),
-      )
+      yield* Ref.set(finalizing, true)
+      const envelope = signObject(machine.pair, {
+        kind: "result" as const,
+        ticketDigest,
+        resultDigest: sealed.digest,
+        executionCount: body.executions.length,
+        machineKeyId: machine.pair.keyId,
+        signedAt: new Date().toISOString(),
+      })
+      // Repeating a finalize returns the receipt already issued (SPEC §6.8).
+      const receipt = yield* retried(coordinator.finalize(envelope, sealed.bytes.length), deadline)
       return { outcome: "receipt", ticketId, receipt } as const
     })
 
-    const result = yield* leased(coordinator, ticketDigest, progress, run).pipe(
+    const result = yield* leased(coordinator, ticket, ticketDigest, progress, finalizing, run).pipe(
       Effect.catch((e): Effect.Effect<Outcome> => {
         if (e instanceof Refuse)
           return release(e.reason).pipe(
@@ -128,7 +156,7 @@ export const handleAssignment = (
 
 /** One poll. Null when nothing is assigned or the coordinator cannot be reached. */
 const pollOnce = (coordinator: Coordinator) =>
-  retried(coordinator.poll).pipe(
+  retried(coordinator.poll, Date.now() + 30_000).pipe(
     Effect.tapError((e) => Effect.logWarning(`poll failed: ${e._tag}`)),
     Effect.catch(() => Effect.succeed(null)),
   )

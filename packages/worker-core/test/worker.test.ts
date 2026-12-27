@@ -1,16 +1,27 @@
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   buildRequest,
   decodeResult,
   digestBytes,
   digestOf,
   generateKeyPair,
+  hardwareIdOf,
   type InputBlob,
   verifyObject,
 } from "@schwartz/contracts"
 import { fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { Effect, Fiber, Layer } from "effect"
-import { expect, it } from "vitest"
-import { fakeRuntimeLayer, maxBodySize, Runtime, runForever, runOnce } from "../src/index.ts"
+import { afterEach, expect, it, vi } from "vitest"
+import {
+  fakeRuntimeLayer,
+  loadMachine,
+  maxBodySize,
+  Runtime,
+  runForever,
+  runOnce,
+} from "../src/index.ts"
 import { RuntimeError } from "../src/runtime.ts"
 import { makeStub, type Options } from "./stub.ts"
 
@@ -28,7 +39,7 @@ const run = (options: Options = {}, runtime: Layer.Layer<Runtime> = fake()) => {
 
 it("runs a ticket and uploads a signed result that decodes and matches the ticket (SPEC §4.7)", async () => {
   const { stub, program } = run()
-  stub.failNext(2) // dropped connections are retried
+  stub.fail("poll", 2) // dropped connections are retried
   const outcome = await Effect.runPromise(program)
   expect(outcome).toMatchObject({ outcome: "receipt", receipt: { verdict: "accepted" } })
 
@@ -143,4 +154,65 @@ it("waits before polling again unless the last receipt was accepted", async () =
     }),
   )
   expect(stub.kinds().filter((k) => k === "poll")).toHaveLength(1)
+})
+
+afterEach(() => vi.useRealTimers())
+
+/** Runs `program` on a fake clock, stepping it until it ends. */
+const onFakeClock = async <A>(program: Effect.Effect<A>): Promise<A> => {
+  vi.useFakeTimers()
+  const done = Effect.runPromise(program)
+  let finished = false
+  void done.finally(() => {
+    finished = true
+  })
+  for (let i = 0; i < 600 && !finished; i++) await vi.advanceTimersByTimeAsync(1_000)
+  return done
+}
+
+it("keeps retrying finalize through an outage longer than a few seconds (SPEC §5.5)", async () => {
+  const { stub, program } = run({ finalizeOutage: 8 })
+  expect(await onFakeClock(program)).toMatchObject({ outcome: "receipt" })
+  expect(stub.kinds().filter((k) => k === "finalize")).toHaveLength(1)
+})
+
+it("gives up on a request nobody answers and repeats it", async () => {
+  const { program } = run({ finalizeHangs: 1 })
+  expect(await onFakeClock(program)).toMatchObject({ outcome: "receipt" })
+})
+
+it("asks for a new upload URL when the old one is refused", async () => {
+  const { stub, program } = run()
+  stub.expireUploadUrls(1)
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "receipt" })
+  expect(stub.kinds().filter((k) => k === "upload")).toHaveLength(2)
+})
+
+it("does not cancel a finalize in flight when the lease is reported ended (SPEC §6.8)", async () => {
+  const { program } = run({ leaseMs: 300, loseLeaseAt: 2, finalizeDelayMs: 600 })
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "receipt" })
+})
+
+it("keeps the work going when heartbeats cannot get through past the lease end (SPEC §5.5)", async () => {
+  const { stub, program } = run({ leaseMs: 300 }, fake(200))
+  const outcome = await Effect.runPromise(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(program)
+      yield* Effect.sleep(150)
+      stub.fail("heartbeat", 100)
+      return yield* Fiber.join(fiber)
+    }),
+  )
+  expect(outcome).toMatchObject({ outcome: "receipt" })
+})
+
+it("refuses to run on changed hardware, but not after an OS update (SPEC §4.3)", () => {
+  const { config } = makeStub()
+  const { hardwareProfile: p, hardwareId } = config.machine
+  expect(hardwareIdOf({ ...p, os: "Linux 99.0" })).toBe(hardwareId)
+  expect(hardwareIdOf({ ...p, memoryBytes: p.memoryBytes + 1 })).not.toBe(hardwareId)
+  const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
+  loadMachine(home, config.coordinatorPublicKey, true)
+  writeFileSync(join(home, "hardware-id"), "0".repeat(64))
+  expect(() => loadMachine(home, config.coordinatorPublicKey, false)).toThrow(/enroll/)
 })

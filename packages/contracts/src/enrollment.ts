@@ -26,8 +26,12 @@ export const HardwareProfile = Schema.Struct({
 })
 export type HardwareProfile = typeof HardwareProfile.Type
 
-/** Changes when the probed hardware does, which requires re-enrollment (SPEC §4.3). */
-export const hardwareIdOf = (profile: HardwareProfile): string => digestOf(profile)
+/**
+ * Changes when the probed hardware does, which requires re-enrollment (SPEC §4.3). The OS version
+ * is left out: an update changes it, and it is not hardware.
+ */
+export const hardwareIdOf = ({ os: _os, ...hardware }: HardwareProfile): string =>
+  digestOf(hardware)
 
 const machine = {
   machinePublicKey: PublicKey,
