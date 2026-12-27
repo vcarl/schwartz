@@ -50,8 +50,8 @@ export const verifyAssignment = (
       "ticket is for another worker",
     )
     yield* untrusted(Date.parse(ticket.expiresAt) > Date.now(), "ticket expired")
-    yield* refuse(digestOf(modelSpec) === ticket.modelSpecDigest, "model spec digest mismatch")
     yield* refuse(heldModelSpecs.includes(ticket.modelSpecDigest), "model spec not held")
+    yield* refuse(digestOf(modelSpec) === ticket.modelSpecDigest, "model spec digest mismatch")
     yield* refuse(ticket.runtimeBuild === runtimeBuild, "runtime build not held")
     yield* refuse(
       modelSpec.runtimeFamily === runtimeFamily && modelSpec.runtimeBuilds.includes(runtimeBuild),
