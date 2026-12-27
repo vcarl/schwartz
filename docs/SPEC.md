@@ -186,7 +186,8 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 - A ticket (6.1) names the job, the worker key, the operator, a fresh 256-bit nonce, issue time, an accept-by time and a hard expiry. It is signed by the coordinator key.
 - The worker must accept a ticket within 2 minutes, heartbeat at least every 60 seconds, and submit before the hard expiry. The first heartbeat accepts the ticket. A missed heartbeat window ends the lease; the job is re-queued and the ticket can no longer be redeemed.
-- A job whose ticket ends without an accepted result is re-queued under a new ticket with the next attempt number. After 5 attempts it stops and waits for the owner.
+- A job whose ticket ends without an accepted result is re-queued under a new ticket with the next attempt number. After 5 attempts it stops until the owner re-queues it, which allows 5 more.
+- A worker whose ticket for a job was released or rejected is not offered that job again for 10 minutes, so one worker cannot use up a job's attempts at once.
 - Seeds come from the ticket, never the worker, and are drawn fresh for every ticket.
 - **Replay index.** The coordinator indexes every ticket digest, result digest and execution digest it has accepted. A result for a used ticket, or an execution digest already indexed under another ticket, is rejected.
 
@@ -346,7 +347,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 
 - **Coordinator keys.** The coordinator signs with one P-256 key held in the host's secret store. Its public key is the first log entry; a rotation is a log entry signed by both old and new keys. A worker starts from the public key in its configuration, the site from the first log entry; both follow rotations through the log.
 - **Worker builds.** The Mac app and the Linux image are signed and listed on the runtime manifest with their bundled runtime digests. A worker on a withdrawn build receives no tickets and the console tells its operator to update; the Mac app updates itself, the Linux image is pulled by digest.
-- **Coordinator outage.** A worker that cannot reach the coordinator keeps executing its current ticket and retries heartbeats with backoff. Leases expire on the coordinator's clock as usual, except that the coordinator logs its own downtime and extends every lease live at the start of an outage by its length, so an outage never counts as abandonment.
+- **Coordinator outage.** A worker that cannot reach the coordinator keeps executing its current ticket and retries heartbeats with backoff. Leases expire on the coordinator's clock as usual, except that the coordinator logs its own downtime and extends every lease live at the start of an outage by at least its length (never past the ticket's hard expiry), so an outage never counts as abandonment. A Postgres outage counts as a coordinator outage. The worker likewise keeps working and retrying until the coordinator says that the lease has ended or the ticket reaches its hard expiry.
 - **Durability.** R2 objects and the log are the record. Postgres account, registry and standing tables are backed up daily with point-in-time recovery; every index table is rebuildable from R2 and the log, and a rebuild command proves it in CI.
 - **Orphans.** Objects under `incoming/` that no accepted result references are deleted after 7 days.
 - **Clocks.** All deadlines use coordinator time. Worker timestamps are recorded, never trusted beyond the lease-window check.
@@ -505,7 +506,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 | `heartbeat` | `ticketDigest`, `progress` (executions done) | The new lease deadline |
 | `release` | `ticketDigest`, `reason` | Nothing |
 | `upload` | `ticketDigest`, `resultDigest`, `size` | A presigned PUT URL for one object of that size under `incoming/` |
-| `finalize` | `envelope` (§6.2) | A receipt |
+| `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
 ## 7. The eval workload
 
