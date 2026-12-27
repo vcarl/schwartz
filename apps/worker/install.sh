@@ -111,7 +111,7 @@ if [ -n "\$file" ]; then
     --cap-drop ALL --security-opt no-new-privileges --security-opt label=disable --log-driver none \\
     schwartz-worker \$command "/host/\$name"
 fi
-exec $engine run --rm --init --interactive $gpus \\
+exec $engine run --rm --init --interactive $gpus --env ALLOW_HTTP \\
   --volume schwartz-worker:/data --read-only --tmpfs /tmp \\
   --cap-drop ALL --security-opt no-new-privileges --log-driver none \\
   schwartz-worker "\$@"

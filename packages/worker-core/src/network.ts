@@ -19,7 +19,10 @@ const list = (...ranges: ReadonlyArray<string>): BlockList => {
   }
   return blocks
 }
+/** The first match counts, so narrow ranges come before the ones they lie in. */
 const RANGES: ReadonlyArray<readonly [Kind, BlockList]> = [
+  // The second is Tailscale's, which uses the first for IPv4.
+  ["shared", list("100.64.0.0/10", "fd7a:115c:a1e0::/48")],
   ["loopback", list("127.0.0.0/8", "::1/128")],
   // 198.18.0.0/15 is for tests of network devices, and some VPN clients answer from it.
   [
@@ -27,7 +30,6 @@ const RANGES: ReadonlyArray<readonly [Kind, BlockList]> = [
     list("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "fc00::/7", "fec0::/10"),
   ],
   ["link-local", list("169.254.0.0/16", "fe80::/10")],
-  ["shared", list("100.64.0.0/10")],
   // Never a server: "this host", protocol assignments, multicast, broadcast, tunnels to other addresses.
   [
     "reserved",
@@ -36,7 +38,9 @@ const RANGES: ReadonlyArray<readonly [Kind, BlockList]> = [
       "192.0.0.0/24",
       "224.0.0.0/4",
       "240.0.0.0/4",
-      "::/128",
+      "::/96",
+      "::ffff:0:0:0/96",
+      "64:ff9b:1::/48",
       "ff00::/8",
       "2001::/32",
       "2002::/16",

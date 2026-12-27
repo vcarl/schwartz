@@ -1,6 +1,8 @@
 /** What a worker holds on disk: weights, model specs and a runtime build, all by digest (SPEC §4.5, §5.6). */
 import { createHash } from "node:crypto"
 import {
+  accessSync,
+  constants,
   createReadStream,
   existsSync,
   linkSync,
@@ -28,6 +30,19 @@ import {
 } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { readGgufHeader } from "./gguf.ts"
+
+/** A container's user is often not the one who owns the host's file. */
+export const requireReadable = (file: string): void => {
+  try {
+    accessSync(file, constants.R_OK)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EACCES") throw e
+    const name = basename(file)
+    throw new Error(
+      `${name} cannot be read by the worker, which runs as another user; allow it with: chmod a+r '${name}' (a directory: chmod -R a+rX '${name}')`,
+    )
+  }
+}
 
 /** Room to leave on the disk besides the models. */
 export const FREE_MARGIN_BYTES = 2 * 2 ** 30
@@ -130,6 +145,7 @@ export const presentWeights = (
  * container, where a link to the host's file would lead nowhere once the container ends.
  */
 export const addWeights = async (home: string, file: string, copy = false): Promise<string> => {
+  requireReadable(file)
   const real = realpathSync(file)
   const digest = await hashFile(real)
   const target = weightsPath(home, digest)
@@ -158,6 +174,7 @@ export const addWeights = async (home: string, file: string, copy = false): Prom
 
 /** Tells the worker about a model spec, so that it can advertise it. */
 export const addModelSpec = async (home: string, file: string): Promise<string> => {
+  requireReadable(file)
   if (statSync(file).size > LIMITS.blobBytes) throw new Error("the model spec is too large")
   const spec = await Effect.runPromise(
     decodeStrict(ModelSpec)(JSON.parse(readFileSync(file, "utf8"))),
