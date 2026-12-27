@@ -13,11 +13,15 @@ import {
   LIMITS,
   privacyProblems,
   type ResultBody,
+  type ResultBounds,
+  resultBytesLimit,
   verifyObject,
 } from "@schwartz/contracts"
 import { Data, Effect, Ref } from "effect"
 import { type Coordinator, retried } from "./coordinator.ts"
+import type { WorkerConfig } from "./loop.ts"
 import type { Machine } from "./machine.ts"
+import { openResult } from "./open-result.ts"
 import { Runtime } from "./runtime.ts"
 
 /** The ticket is not from this coordinator or not for this worker. Drop it without a word. */
@@ -103,42 +107,87 @@ export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assign
 
 const now = () => new Date().toISOString()
 
-/** Runs every (input, sample) in order, with the ticket's seeds. `progress` counts them. */
+/** What this ticket lets its result hold. */
+export const boundsOf = ({ ticket, modelSpec }: Assignment): ResultBounds => ({
+  executions: ticket.inputs.length * ticket.samples,
+  maxTokens: modelSpec.maxTokens,
+})
+
+/** A write to the open result. A full disk releases the ticket. */
+export const onDisk = <A>(write: () => A) =>
+  Effect.try({ try: write, catch: () => new Refuse({ reason: "could not write the open result" }) })
+
+/**
+ * Runs every (input, sample) in order, with the ticket's seeds, but for those an earlier run of
+ * the same ticket left in the open result (SPEC §5.6 resume). `progress` counts them.
+ */
 export const execute = (
   assignment: Assignment,
   inputs: ReadonlyArray<InputBlob>,
-  machine: Machine,
+  { machine, home, crashAfter }: WorkerConfig,
   ticketDigest: string,
   progress: Ref.Ref<number>,
 ): Effect.Effect<ResultBody, Refuse, Runtime> =>
   Effect.gen(function* () {
     const { ticket, modelSpec } = assignment
     const runtime = yield* Runtime
+    const bounds = boundsOf(assignment)
+    /** The execution at a position, before it runs. */
+    const cell = (index: number) => {
+      const i = Math.floor(index / ticket.samples)
+      const sample = index % ticket.samples
+      const input = inputs[i]
+      const seed = ticket.seeds[i]?.[sample]
+      const inputDigest = ticket.inputs[i]
+      if (input === undefined || seed === undefined || inputDigest === undefined) return undefined
+      return { inputDigest, sample, seed, request: buildRequest(modelSpec, input, seed) }
+    }
+    const open = yield* openResult(home, ticketDigest, (e, index) => {
+      const c = cell(index)
+      return (
+        c !== undefined &&
+        e.inputDigest === c.inputDigest &&
+        e.sample === c.sample &&
+        e.seed === c.seed &&
+        e.requestDigest === c.request.digest
+      )
+    }).pipe(
+      Effect.catchDefect(() =>
+        Effect.fail(new Refuse({ reason: "could not open the open result" })),
+      ),
+    )
+    const executions = [...open.executions]
+    yield* Ref.set(progress, executions.length)
+
     const loaded = yield* runtime
       .load(modelSpec)
-      .pipe(Effect.mapError(() => new Refuse({ reason: "runtime failed to load the model" })))
+      .pipe(Effect.mapError((e) => new Refuse({ reason: `runtime failed to load: ${e.message}` })))
     // SPEC §5.6 template check: refuse before any input runs.
     if (loaded.chatTemplateDigest !== modelSpec.chatTemplateDigest)
       return yield* new Refuse({ reason: "chat template digest mismatch" })
-    const startedAt = now()
-    const executions: Array<Execution> = []
-    for (const [i, input] of inputs.entries()) {
-      for (let sample = 0; sample < ticket.samples; sample++) {
-        const seed = ticket.seeds[i]?.[sample] ?? 0
-        const request = buildRequest(modelSpec, input, seed)
-        const started = performance.now()
-        const done = yield* runtime
-          .complete(request.bytes)
-          .pipe(Effect.catchTag("RuntimeError", (e) => Effect.succeed(failed(e.message, started))))
-        executions.push({
-          inputDigest: ticket.inputs[i] ?? "",
-          sample,
-          seed,
-          requestDigest: request.digest,
-          ...done,
-        })
-        yield* Ref.set(progress, executions.length)
+
+    let ran = 0
+    for (let c = cell(executions.length); c !== undefined; c = cell(executions.length)) {
+      const started = performance.now()
+      const done = yield* runtime.complete(c.request.bytes).pipe(
+        Effect.catchTag("RuntimeError", (e) => Effect.succeed(failed(e.message, started))),
+        Effect.catchTag("RuntimeGone", (e) => Effect.fail(new Refuse({ reason: e.message }))),
+      )
+      const execution: Execution = {
+        inputDigest: c.inputDigest,
+        sample: c.sample,
+        seed: c.seed,
+        requestDigest: c.request.digest,
+        ...done,
       }
+      const size = yield* onDisk(() => open.append(execution))
+      executions.push(execution)
+      yield* Ref.set(progress, executions.length)
+      ran += 1
+      if (ran === crashAfter) process.abort()
+      // Intake would reject it: better to stop now than after the last execution.
+      if (size > resultBytesLimit(bounds))
+        return yield* new Refuse({ reason: "the result is over the ticket's size" })
     }
     return {
       header: {
@@ -152,7 +201,7 @@ export const execute = (
         runtime: runtime.ref,
         weightsDigests: loaded.weightsDigests,
         chatTemplateDigest: loaded.chatTemplateDigest,
-        startedAt,
+        startedAt: open.startedAt,
         finishedAt: now(),
         workerBuild: runtime.workerBuild,
       },
@@ -187,14 +236,11 @@ const failed = (message: string, started: number) => ({
 export const seal = (
   body: ResultBody,
   machine: Machine,
-  { ticket, modelSpec }: Assignment,
+  assignment: Assignment,
 ): Effect.Effect<{ readonly bytes: Uint8Array; readonly digest: string }, Refuse> =>
   Effect.gen(function* () {
     const sealed = encodeResult(body)
-    const decoded = yield* decodeResult(sealed.bytes, {
-      executions: ticket.inputs.length * ticket.samples,
-      maxTokens: modelSpec.maxTokens,
-    }).pipe(
+    const decoded = yield* decodeResult(sealed.bytes, boundsOf(assignment)).pipe(
       Effect.mapError(
         () => new Refuse({ reason: "result does not decode or is over the ticket's size" }),
       ),

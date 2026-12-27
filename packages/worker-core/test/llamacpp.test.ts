@@ -1,0 +1,263 @@
+/** The llama.cpp runtime against the stand-in server; no model runs. */
+import { spawn } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import {
+  buildRequest,
+  decodeResult,
+  digestBytes,
+  digestOf,
+  type InputBlob,
+  type ModelSpec,
+} from "@schwartz/contracts"
+import { Effect, Exit, Scope } from "effect"
+import { afterEach, expect, it, vi } from "vitest"
+import {
+  addModelSpec,
+  addWeights,
+  buildDigest,
+  llamacppRuntimeLayer,
+  maxBodySize,
+  Runtime,
+  readGgufHeader,
+  runOnce,
+} from "../src/index.ts"
+import { listedBackend } from "../src/llamacpp.ts"
+import { startServer } from "../src/supervisor.ts"
+import { installStandIn, STAND_IN_TEMPLATE, standInGguf } from "../src/testing/index.ts"
+import { makeStub } from "./stub.ts"
+
+afterEach(() => vi.unstubAllEnvs())
+
+const temp = () => mkdtempSync(join(tmpdir(), "llamacpp-test-"))
+const running = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+const until = async (what: () => boolean) => {
+  for (let i = 0; i < 200 && !what(); i++) await new Promise((r) => setTimeout(r, 50))
+  expect(what()).toBe(true)
+}
+
+/** A worker home that holds the stand-in's weights and model spec, and a runtime layer for it. */
+const setUp = async (home = temp(), change: Partial<ModelSpec> = {}) => {
+  const standIn = await installStandIn(temp())
+  const modelSpec = { ...standIn.modelSpec, ...change }
+  await addWeights(home, standIn.weightsFile)
+  const file = join(home, "spec.json")
+  writeFileSync(file, JSON.stringify(modelSpec, null, 2))
+  await addModelSpec(home, file)
+  const layer = llamacppRuntimeLayer({
+    home,
+    runtimeDir: standIn.env.RUNTIME_DIR,
+    server: standIn.env.LLAMA_SERVER,
+    graceMs: 500,
+  })
+  return { standIn, modelSpec, layer, home }
+}
+
+const ask = (spec: ModelSpec, content: string) =>
+  buildRequest(spec, { kind: "input", messages: [{ role: "user", content }] } as InputBlob, 1).bytes
+
+it("runs a whole ticket and seals a result that decodes (SPEC §5.6)", async () => {
+  vi.stubEnv("STAND_IN_BOOT_MS", "600")
+  const prepared = await installStandIn(temp())
+  const stub = makeStub({ modelSpec: prepared.modelSpec })
+  const { layer, modelSpec } = await setUp(stub.config.home)
+  expect(digestOf(modelSpec)).toBe(digestOf(prepared.modelSpec))
+  const outcome = await Effect.runPromise(
+    runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
+  )
+  expect(outcome).toMatchObject({ outcome: "receipt" })
+  const bytes = [...stub.uploads.values()][0] ?? new Uint8Array()
+  const { header, executions } = await Effect.runPromise(decodeResult(bytes))
+  expect(header).toMatchObject({
+    runtime: { family: "llamacpp", backend: "cpu", artifactDigest: prepared.runtimeBuild },
+    weightsDigests: modelSpec.weightsDigests,
+    chatTemplateDigest: modelSpec.chatTemplateDigest,
+  })
+  expect(executions.map((e) => e.output)).toEqual([
+    "tangerine",
+    "tangerine",
+    "I do not know",
+    "I do not know",
+  ])
+  expect(executions[0]?.tokens.ids).toHaveLength(9)
+  expect(executions[0]?.peakMemoryBytes).toBeGreaterThan(0)
+})
+
+it("releases a ticket whose template is not the spec's before any input runs (SPEC §5.6)", async () => {
+  vi.stubEnv("STAND_IN_TEMPLATE", "{{ other }}")
+  const prepared = await installStandIn(temp())
+  const stub = makeStub({ modelSpec: prepared.modelSpec })
+  const { layer } = await setUp(stub.config.home)
+  const outcome = await Effect.runPromise(
+    runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
+  )
+  expect(outcome).toMatchObject({ outcome: "released", reason: "chat template digest mismatch" })
+})
+
+it("advertises only specs whose weights are held and whose build matches", async () => {
+  const { layer, modelSpec, home, standIn } = await setUp()
+  for (const change of [
+    { weightsDigests: ["ab".repeat(32)] },
+    { runtimeBuilds: ["cd".repeat(32)] },
+    { runtimeFamily: "mlx" },
+  ]) {
+    const file = join(home, "other.json")
+    writeFileSync(file, JSON.stringify({ ...modelSpec, ...change }))
+    await addModelSpec(home, file)
+  }
+  const held = await Effect.runPromise(
+    Effect.map(Runtime, (r) => r.modelSpecs()).pipe(Effect.provide(layer)),
+  )
+  expect(held).toEqual([digestOf(modelSpec)])
+  // Hard link: the cache takes no space.
+  const cached = join(home, "weights", modelSpec.weightsDigests[0] ?? "")
+  expect(statSync(cached).ino).toBe(statSync(standIn.weightsFile).ino)
+})
+
+it("refuses weights that changed in the cache (SPEC §5.6)", async () => {
+  const { layer, modelSpec, standIn } = await setUp()
+  writeFileSync(standIn.weightsFile, standInGguf("changed")) // the same inode as the cache's
+  const load = Effect.flatMap(Runtime, (r) => r.load(modelSpec)).pipe(Effect.provide(layer))
+  await expect(Effect.runPromise(load)).rejects.toThrow("the weights do not match their digest")
+})
+
+it("stays warm between jobs, restarts for another spec, and restarts after a crash", async () => {
+  vi.stubEnv("STAND_IN_CRASH_ON", "boom")
+  // The stand-in's boot takes this long, so a load that did not boot is quicker.
+  vi.stubEnv("STAND_IN_BOOT_MS", "700")
+  const { layer, modelSpec } = await setUp()
+  const other = { ...modelSpec, contextSize: 2048 }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* Runtime
+      const timed = Effect.fnUntraced(function* (spec: ModelSpec) {
+        const at = performance.now()
+        yield* runtime.load(spec)
+        return performance.now() - at
+      })
+      const answer = (content: string) => runtime.complete(ask(modelSpec, content))
+      expect(yield* timed(modelSpec)).toBeGreaterThan(700)
+      expect(yield* timed(modelSpec)).toBeLessThan(500)
+      expect(yield* timed(other)).toBeGreaterThan(700)
+
+      const ok = yield* answer("[[think]] Repeat this word: plum")
+      expect(ok).toMatchObject({ reasoning: "Hmm.", finishReason: "stop" })
+      // One crash fails one execution; an answer in between starts the count again.
+      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
+      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
+      expect((yield* answer("Repeat this word: fig")).finishReason).toBe("stop")
+      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
+      expect((yield* Effect.flip(answer("boom")))._tag).toBe("RuntimeError")
+      expect(yield* Effect.flip(answer("boom"))).toMatchObject({
+        _tag: "RuntimeGone",
+        message: "the runtime crashed 3 times in a row",
+      })
+    }).pipe(Effect.provide(layer)),
+  )
+}, 30_000)
+
+it("fails an execution over the context without restarting", async () => {
+  const { layer, modelSpec } = await setUp(temp(), { contextSize: 200 })
+  const failure = await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* Runtime
+      yield* runtime.load(modelSpec)
+      return yield* Effect.flip(runtime.complete(ask(modelSpec, "x".repeat(300))))
+    }).pipe(Effect.provide(layer)),
+  )
+  expect(failure).toMatchObject({
+    _tag: "RuntimeError",
+    message: "the runtime refused the request with HTTP 400: exceed_context_size_error",
+  })
+})
+
+const STAND_IN = fileURLToPath(new URL("../src/testing/llama-server.mjs", import.meta.url))
+
+it("escalates from SIGTERM to SIGKILL when the scope closes (SPEC §5.6)", async () => {
+  vi.stubEnv("STAND_IN_IGNORE_SIGTERM", "1")
+  const scope = await Effect.runPromise(Scope.make())
+  const server = await Effect.runPromise(
+    startServer(STAND_IN, (port) => ["--port", String(port)], 300).pipe(Scope.provide(scope)),
+  )
+  await new Promise((r) => setTimeout(r, 400)) // until it has its SIGTERM handler
+  expect(running(server.pid)).toBe(true)
+  const at = performance.now()
+  await Effect.runPromise(Scope.close(scope, Exit.void))
+  expect(performance.now() - at).toBeGreaterThan(250)
+  expect(running(server.pid)).toBe(false)
+})
+
+it.each(["SIGKILL", "SIGABRT"] as const)(
+  "stops the runtime when the daemon dies of %s (SPEC §5.6 watchdog)",
+  async (signal) => {
+    const daemon = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { Effect } from "effect"
+         import { startServer } from ${JSON.stringify(new URL("../src/supervisor.ts", import.meta.url).href)}
+         Effect.runFork(Effect.scoped(Effect.gen(function* () {
+           const server = yield* startServer(${JSON.stringify(STAND_IN)}, (port) => ["--port", String(port)], 500)
+           process.stdout.write(String(server.pid))
+           yield* Effect.sleep(60_000)
+         })))`,
+      ],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "pipe", "inherit"] },
+    )
+    const pid = await new Promise<number>((resolve) =>
+      daemon.stdout.once("data", (d: Buffer) => resolve(Number(d.toString()))),
+    )
+    expect(running(pid)).toBe(true)
+    daemon.kill(signal)
+    await until(() => !running(pid))
+  },
+)
+
+it("digests a build with its symlinks, and refuses one that points outside (SPEC §4.5)", async () => {
+  const dir = temp()
+  mkdirSync(join(dir, "bin"))
+  writeFileSync(join(dir, "bin", "server"), "one")
+  writeFileSync(join(dir, "lib.1"), "two")
+  symlinkSync("lib.1", join(dir, "lib"))
+  const sha = (s: string) => digestBytes(Buffer.from(s))
+  expect(await buildDigest(dir)).toBe(
+    digestOf([
+      { path: "bin/server", sha256: sha("one") },
+      { path: "lib", sha256: sha("two") },
+      { path: "lib.1", sha256: sha("two") },
+    ]),
+  )
+  const outside = join(temp(), "elsewhere")
+  writeFileSync(outside, "three")
+  symlinkSync(outside, join(dir, "escape"))
+  await expect(buildDigest(dir)).rejects.toThrow(/escape points outside/)
+})
+
+it("reads a GGUF header without a runtime, and refuses a cut one", () => {
+  const path = join(temp(), "m.gguf")
+  writeFileSync(path, standInGguf())
+  expect(readGgufHeader(path)).toEqual({
+    chatTemplateDigest: digestBytes(Buffer.from(STAND_IN_TEMPLATE)),
+    metadata: { "general.architecture": "stand-in", "stand-in.context_length": 4096 },
+  })
+  writeFileSync(path, readFileSync(path).subarray(0, 100))
+  expect(() => readGgufHeader(path)).toThrow(/cut short/)
+})
+
+it("reads the backend from llama-server's device list", () => {
+  const list = (line: string) => listedBackend(`Available devices:\n${line}\n`)
+  expect(list("  MTL0: Apple M4 Max (49152 MiB, 49151 MiB free)")).toBe("metal")
+  expect(list("  CUDA0: NVIDIA GB10 (122502 MiB, 119000 MiB free)")).toBe("cuda")
+  expect(list("  Vulkan0: llvmpipe (LLVM 20) (1024 MiB, 1024 MiB free)")).toBe("cpu")
+  expect(list("  (none)")).toBe("cpu")
+})

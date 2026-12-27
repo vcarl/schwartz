@@ -25,7 +25,7 @@ import {
 import { RuntimeError } from "../src/runtime.ts"
 import { makeStub, type Options } from "./stub.ts"
 
-const fake = (delayMs = 0) => fakeRuntimeLayer({ delayMs, abortAfter: 0 })
+const fake = (delayMs = 0) => fakeRuntimeLayer({ delayMs })
 
 const run = (options: Options = {}, runtime: Layer.Layer<Runtime> = fake()) => {
   const stub = makeStub(options)

@@ -1,0 +1,386 @@
+/** The llama.cpp runtime: one supervised `llama-server`, kept warm between jobs (SPEC §5.6). */
+import { execFile } from "node:child_process"
+import { realpathSync } from "node:fs"
+import { request as httpRequest, type IncomingMessage } from "node:http"
+import { join, sep } from "node:path"
+import { promisify } from "node:util"
+import { digestBytes, digestOf, type ModelSpec, type RuntimeRef } from "@schwartz/contracts"
+import { Effect, Exit, Layer, Schedule, Schema, Scope } from "effect"
+import { BadAnswer, Broken, errorType, readCompletion } from "./completion.ts"
+import { UNPUBLISHED_WORKER_BUILD } from "./fake-runtime.ts"
+import { Runtime, RuntimeError, RuntimeGone } from "./runtime.ts"
+import { type Server, startServer } from "./supervisor.ts"
+import { buildDigest, hashFile, heldModelSpecs, weightsPath } from "./weights.ts"
+
+export interface LlamacppOptions {
+  readonly home: string
+  /** The build: everything `llama-server` loads from it is under its digest (SPEC §4.5). */
+  readonly runtimeDir: string
+  /** Path of the server inside `runtimeDir`. */
+  readonly server: string
+  /** How long a stopping server gets between SIGTERM and SIGKILL. */
+  readonly graceMs?: number
+}
+
+const FAMILY = "llamacpp"
+const BOOT_MS = 300_000
+const PROBE_MS = 120_000
+/** No event for this long means that the server hangs. A long prompt on a CPU takes minutes. */
+const STALL_MS = 600_000
+const MAX_CRASHES = 3
+const REPLY_BYTES = 4 * 1024 * 1024
+const PROBE_TEXT = "PROBE_TEMPLATE_CHECK_XYZZY"
+
+/**
+ * Flags that shape what runs are fixed, so that a changed default in a later build cannot change
+ * a model spec's meaning. `--jinja` renders the model's own template; `--reasoning-format auto`
+ * splits reasoning from the answer; `--parallel 1` gives the one slot the whole context.
+ */
+const flags = (weights: string, contextSize: number, port: number) => [
+  "-m",
+  weights,
+  "--host",
+  "127.0.0.1",
+  "--port",
+  String(port),
+  "--cache-type-k",
+  "q8_0",
+  "--cache-type-v",
+  "q8_0",
+  "--reasoning-format",
+  "auto",
+  "--jinja",
+  "-lv",
+  "4",
+  "--parallel",
+  "1",
+  "-c",
+  String(contextSize),
+]
+
+const run = promisify(execFile)
+
+/** ggml's device names in `--list-devices` (`  CUDA0: NVIDIA GB10 (1 MiB, 1 MiB free)`). */
+const BACKENDS: Readonly<Record<string, string>> = {
+  CUDA: "cuda",
+  ROCm: "rocm",
+  Vulkan: "vulkan",
+  MTL: "metal",
+  Metal: "metal",
+  SYCL: "sycl",
+}
+
+/** The first GPU device's backend, else `cpu`. Mesa's llvmpipe is a CPU rasterizer. */
+export const listedBackend = (list: string): string => {
+  for (const line of list.split("\n")) {
+    const [, device = "", name = ""] =
+      /^\s+([A-Za-z]+?)\d*: (.*) \(\d+ MiB, \d+ MiB free\)/.exec(line) ?? []
+    const backend = BACKENDS[device]
+    if (backend !== undefined && !/llvmpipe|lavapipe/i.test(name)) return backend
+  }
+  return "cpu"
+}
+
+/** One request to the local server. No client timeout: a long prompt answers after minutes. */
+const send = (
+  port: number,
+  path: string,
+  body: Uint8Array | undefined,
+  signal: AbortSignal,
+): Promise<IncomingMessage> =>
+  new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: body === undefined ? "GET" : "POST",
+        agent: false,
+        signal,
+        headers:
+          body === undefined
+            ? {}
+            : { "content-type": "application/json", "content-length": body.length },
+      },
+      resolve,
+    )
+    req.on("error", reject)
+    req.end(body)
+  })
+
+const readJson = async (response: IncomingMessage): Promise<unknown> => {
+  const chunks: Array<Buffer> = []
+  let size = 0
+  for await (const chunk of response as AsyncIterable<Buffer>) {
+    size += chunk.length
+    if (size > REPLY_BYTES) throw new Error("reply over the limit")
+    chunks.push(chunk)
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"))
+}
+
+const bytesOf = (value: unknown) => Buffer.from(JSON.stringify(value))
+
+/** A JSON reply with status 200, or a failure that names the path and nothing from the reply. */
+const ask = <S extends Schema.ConstraintDecoder<unknown>>(
+  port: number,
+  path: string,
+  schema: S,
+  body?: unknown,
+) =>
+  Effect.tryPromise({
+    try: async (signal): Promise<unknown> => {
+      const response = await send(
+        port,
+        path,
+        body === undefined ? undefined : bytesOf(body),
+        signal,
+      )
+      if (response.statusCode !== 200) {
+        response.destroy()
+        throw new Error("not 200")
+      }
+      return readJson(response)
+    },
+    catch: () => undefined,
+  }).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+    Effect.mapError(
+      () => new RuntimeError({ message: `the runtime gave no usable answer to ${path.slice(1)}` }),
+    ),
+  )
+
+const Props = Schema.Struct({
+  chat_template: Schema.String,
+  default_generation_settings: Schema.Struct({ n_ctx: Schema.Finite }),
+})
+const Rendered = Schema.Struct({ prompt: Schema.String })
+
+const healthy = (port: number) =>
+  Effect.retry(ask(port, "/health", Schema.Unknown), Schedule.spaced(250))
+
+const within = (ms: number, message: string) =>
+  Effect.timeoutOrElse({
+    duration: ms,
+    orElse: () => Effect.fail(new RuntimeError({ message })),
+  })
+
+/**
+ * SPEC §5.6 template check: the template the server really uses renders a message. Conservative on
+ * purpose: Gemma and Mistral fold the system message into the first turn, so only the user's text
+ * must survive.
+ */
+const checkTemplate = Effect.fnUntraced(function* (port: number, contextSize: number) {
+  const props = yield* ask(port, "/props", Props)
+  if (props.chat_template.trim() === "")
+    return yield* new RuntimeError({ message: "the runtime has no chat template" })
+  // llama-server lowers the context to what the model was trained for, with only a warning.
+  if (props.default_generation_settings.n_ctx < contextSize)
+    return yield* new RuntimeError({ message: "the runtime's context is smaller than the spec's" })
+  const { prompt } = yield* ask(port, "/apply-template", Rendered, {
+    messages: [
+      { role: "system", content: "You are a helpful assistant." },
+      { role: "user", content: PROBE_TEXT },
+    ],
+  })
+  if (!prompt.includes(PROBE_TEXT))
+    return yield* new RuntimeError({ message: "the chat template drops the user's message" })
+  if (prompt.includes("{{") || prompt.includes("{%"))
+    return yield* new RuntimeError({ message: "the chat template was not rendered" })
+  return digestBytes(Buffer.from(props.chat_template))
+})
+
+const describe = async (runtimeDir: string, server: string) => {
+  const root = realpathSync(runtimeDir)
+  const command = join(root, server)
+  if (!realpathSync(command).startsWith(root + sep))
+    throw new Error("LLAMA_SERVER must be inside RUNTIME_DIR")
+  const artifactDigest = await buildDigest(root)
+  const version = await run(command, ["--version"])
+  const devices = await run(command, ["--list-devices"])
+  const ref: RuntimeRef = {
+    family: FAMILY,
+    version: (/^version: (.+)$/m.exec(version.stdout + version.stderr)?.[1] ?? "unknown")
+      .trim()
+      .slice(0, 64),
+    backend: listedBackend(devices.stdout),
+    artifactDigest,
+  }
+  return { root, command, ref }
+}
+
+/** Resident memory in bytes, or null. The runtime holds its weights and cache for its whole life. */
+const residentBytes = (pid: number) =>
+  Effect.promise(() =>
+    run("ps", ["-o", "rss=", "-p", String(pid)]).then(
+      ({ stdout }) => Number.parseInt(stdout, 10) * 1024 || null,
+      () => null,
+    ),
+  )
+
+interface Loaded {
+  readonly weightsDigests: ReadonlyArray<string>
+  readonly chatTemplateDigest: string
+}
+
+export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runtime> =>
+  Layer.effect(Runtime)(
+    Effect.gen(function* () {
+      const layerScope = yield* Scope.Scope
+      const { root, command, ref } = yield* Effect.promise(() =>
+        describe(options.runtimeDir, options.server),
+      )
+      /** The spec of the last `load`, for a restart. */
+      let wanted: ModelSpec | undefined
+      let current:
+        | {
+            readonly specDigest: string
+            readonly server: Server
+            readonly scope: Scope.Closeable
+            readonly loaded: Loaded
+          }
+        | undefined
+      let crashes = 0
+      let peak: number | null = null
+
+      const stop = Effect.suspend(() => {
+        const scope = current?.scope
+        current = undefined
+        return scope === undefined ? Effect.void : Scope.close(scope, Exit.void)
+      })
+
+      const boot = Effect.fnUntraced(function* (spec: ModelSpec, scope: Scope.Scope) {
+        const failed = (message: string) => new RuntimeError({ message })
+        // SPEC §4.5: hashed from the files about to be launched.
+        const build = yield* Effect.tryPromise({
+          try: () => buildDigest(root),
+          catch: () => failed("the runtime build cannot be read"),
+        })
+        if (build !== ref.artifactDigest)
+          return yield* failed("the runtime build changed on disk; restart the worker")
+        const [wantedWeights, ...others] = spec.weightsDigests
+        if (wantedWeights === undefined || others.length > 0)
+          return yield* failed("weights in several files are not supported")
+        const weights = weightsPath(options.home, wantedWeights)
+        const weightsDigest = yield* Effect.tryPromise({
+          try: () => hashFile(weights),
+          catch: () => failed("the weights cannot be read"),
+        })
+        if (weightsDigest !== wantedWeights)
+          return yield* failed("the weights do not match their digest")
+
+        const server = yield* startServer(
+          command,
+          (port) => flags(weights, spec.contextSize, port),
+          options.graceMs ?? 10_000,
+        ).pipe(Scope.provide(scope))
+        const ready = Effect.gen(function* () {
+          yield* healthy(server.port).pipe(within(BOOT_MS, "the runtime did not become healthy"))
+          const chatTemplateDigest = yield* checkTemplate(server.port, spec.contextSize).pipe(
+            within(PROBE_MS, "the template check did not finish"),
+          )
+          yield* ask(server.port, "/v1/chat/completions", Schema.Unknown, {
+            model: spec.name,
+            messages: [{ role: "user", content: "hi" }],
+            max_tokens: 1,
+            temperature: 0,
+            stream: false,
+          }).pipe(within(PROBE_MS, "the load probe did not finish"))
+          return chatTemplateDigest
+        })
+        const chatTemplateDigest = yield* Effect.raceFirst(ready, server.exited).pipe(
+          Effect.tapError((e) => Effect.logWarning(`${e.message}\n${server.logTail()}`)),
+        )
+        peak = yield* residentBytes(server.pid)
+        return { server, loaded: { weightsDigests: [weightsDigest], chatTemplateDigest } }
+      })
+
+      const start = Effect.fnUntraced(function* (spec: ModelSpec) {
+        const specDigest = digestOf(spec)
+        if (current?.specDigest === specDigest && current.server.alive()) return current
+        yield* stop
+        const scope = yield* Scope.fork(layerScope)
+        const booted = yield* boot(spec, scope).pipe(
+          Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, exit))),
+        )
+        current = { specDigest, scope, ...booted }
+        return current
+      })
+
+      const answer = (server: Server, request: Uint8Array) =>
+        Effect.tryPromise({
+          try: async (interrupted) => {
+            const stalled = new AbortController()
+            const timer = setTimeout(() => stalled.abort(), STALL_MS)
+            try {
+              const started = performance.now()
+              const response = await send(
+                server.port,
+                "/v1/chat/completions",
+                request,
+                AbortSignal.any([interrupted, stalled.signal]),
+              )
+              if (response.statusCode !== 200) {
+                const Failure = Schema.Struct({ error: Schema.Struct({ type: Schema.String }) })
+                const reply = await readJson(response).catch(() => null)
+                const type = Schema.is(Failure)(reply) ? reply.error.type : null
+                throw new BadAnswer(
+                  `the runtime refused the request with HTTP ${response.statusCode}: ${errorType(type)}`,
+                )
+              }
+              return await readCompletion(response, started, () => timer.refresh())
+            } finally {
+              clearTimeout(timer)
+            }
+          },
+          catch: (e) => (e instanceof BadAnswer ? e : new Broken()),
+        })
+
+      return {
+        ref,
+        workerBuild: UNPUBLISHED_WORKER_BUILD,
+        modelSpecs: () => heldModelSpecs(options.home, FAMILY, ref.artifactDigest),
+        load: (spec) =>
+          Effect.suspend(() => {
+            wanted = spec
+            crashes = 0
+            return start(spec)
+          }).pipe(Effect.map((s) => s.loaded)),
+        complete: (request) =>
+          Effect.gen(function* () {
+            if (wanted === undefined)
+              return yield* new RuntimeGone({ message: "nothing is loaded" })
+            const { server } = yield* start(wanted).pipe(
+              Effect.mapError((e) => new RuntimeGone({ message: e.message })),
+            )
+            const result = yield* Effect.result(answer(server, request))
+            if (result._tag === "Failure") {
+              if (result.failure instanceof BadAnswer) {
+                crashes = 0
+                return yield* new RuntimeError({ message: result.failure.message })
+              }
+              crashes += 1
+              yield* Effect.logWarning(`the runtime crashed (${crashes} in a row)`).pipe(
+                Effect.annotateLogs({ tail: server.logTail() }),
+              )
+              yield* stop
+              return yield* crashes >= MAX_CRASHES
+                ? new RuntimeGone({ message: `the runtime crashed ${MAX_CRASHES} times in a row` })
+                : new RuntimeError({ message: "the runtime crashed during this request" })
+            }
+            crashes = 0
+            const completion = result.success
+            // The end-of-turn token never comes with logprobs, so one missing token is normal.
+            const missing =
+              (completion.usage.completionTokens ?? 0) -
+              completion.tokens.ids.length -
+              (completion.finishReason === "stop" ? 1 : 0)
+            if (missing > 0)
+              yield* Effect.logWarning(`the runtime reported no logprobs for ${missing} tokens`)
+            const resident = yield* residentBytes(server.pid)
+            peak = Math.max(peak ?? 0, resident ?? 0) || null
+            return { ...completion, peakMemoryBytes: peak }
+          }),
+      }
+    }),
+  )
