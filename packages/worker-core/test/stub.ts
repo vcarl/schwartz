@@ -35,6 +35,8 @@ export interface Options {
   /** Once the upload URL is issued, this many finalize calls fail, or this many never answer. */
   readonly finalizeOutage?: number
   readonly finalizeHangs?: number
+  /** Statuses for the first input GETs, in order. */
+  readonly inputStatuses?: ReadonlyArray<number>
 }
 
 export const makeStub = (options: Options = {}) => {
@@ -53,7 +55,7 @@ export const makeStub = (options: Options = {}) => {
     const bytes = canonicalBytes(item.input)
     const digest = digestBytes(bytes)
     store.set(`/s3/inputs/${digest}`, options.tamperInput ? canonicalBytes({ other: 1 }) : bytes)
-    return { digest, url: `http://stub.test/s3/inputs/${digest}` }
+    return { digest, url: `http://stub.test/s3/inputs/${digest}?sig=secret` }
   })
   const iso = (ms: number) => new Date(Date.now() + ms).toISOString()
   const unsigned = {
@@ -93,6 +95,7 @@ export const makeStub = (options: Options = {}) => {
   const failures = new Map<string, number>()
   const hangs = new Map<string, number>()
   let putFailures = 0
+  const inputStatuses = [...(options.inputStatuses ?? [])]
   const take = (m: Map<string, number>, kind: string) => {
     const n = m.get(kind) ?? 0
     if (n > 0) m.set(kind, n - 1)
@@ -167,6 +170,8 @@ export const makeStub = (options: Options = {}) => {
         uploads.set(pathname, new Uint8Array(await request.arrayBuffer()))
         return new Response(null, { status: 200 })
       }
+      const status = inputStatuses.shift()
+      if (status !== undefined) return new Response(null, { status })
       const found = store.get(pathname)
       return found === undefined
         ? new Response(null, { status: 404 })

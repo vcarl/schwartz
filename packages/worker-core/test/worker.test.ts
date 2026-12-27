@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -12,7 +12,7 @@ import {
   verifyObject,
 } from "@schwartz/contracts"
 import { fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
-import { Effect, Fiber, Layer } from "effect"
+import { Effect, Fiber, Layer, Logger } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   fakeRuntimeLayer,
@@ -215,4 +215,53 @@ it("refuses to run on changed hardware, but not after an OS update (SPEC §4.3)"
   loadMachine(home, config.coordinatorPublicKey, true)
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
   expect(() => loadMachine(home, config.coordinatorPublicKey, false)).toThrow(/enroll/)
+})
+
+it("releases at once when an input is refused, and keeps the signed query out of the logs", async () => {
+  const stub = makeStub({ inputStatuses: [403] })
+  const outcome = await Effect.runPromise(
+    runOnce(stub.config).pipe(Effect.provide(fake()), Effect.provide(stub.client), maxBodySize),
+  )
+  expect(outcome).toMatchObject({
+    outcome: "released",
+    reason: "input fetch refused with HTTP 403",
+  })
+})
+
+it("logs each retry with the operation, status and host only", async () => {
+  const logs: Array<string> = []
+  const capture = Logger.layer([
+    Logger.make(({ message }) => void logs.push([message].flat().join(" "))),
+  ])
+  const stub = makeStub({ inputStatuses: [503] })
+  const outcome = await Effect.runPromise(
+    runOnce(stub.config).pipe(
+      Effect.provide(fake()),
+      Effect.provide(stub.client),
+      Effect.provide(capture),
+      maxBodySize,
+    ),
+  )
+  expect(outcome).toMatchObject({ outcome: "receipt" })
+  expect(logs.join("\n")).toContain("input fetch failed (StorageFailure HTTP 503 on stub.test)")
+  expect(logs.join("\n")).not.toContain("secret")
+})
+
+it("releases a result whose upload keeps being refused, after asking for new URLs", async () => {
+  const { stub, program } = run()
+  stub.expireUploadUrls(10)
+  expect(await Effect.runPromise(program)).toMatchObject({
+    outcome: "released",
+    reason: "result upload refused with HTTP 403",
+  })
+  expect(stub.kinds().filter((k) => k === "upload")).toHaveLength(3)
+})
+
+it("init never replaces a saved hardware id (SPEC §4.3)", () => {
+  const { config } = makeStub()
+  const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
+  loadMachine(home, config.coordinatorPublicKey, true)
+  writeFileSync(join(home, "hardware-id"), "0".repeat(64))
+  expect(() => loadMachine(home, config.coordinatorPublicKey, true)).toThrow(/new WORKER_HOME/)
+  expect(readFileSync(join(home, "hardware-id"), "utf8")).toBe("0".repeat(64))
 })

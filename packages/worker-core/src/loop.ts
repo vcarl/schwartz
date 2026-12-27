@@ -49,6 +49,7 @@ const leased = <A, E, R>(
     const first = yield* retried(
       coordinator.heartbeat(ticketDigest, 0),
       Date.parse(ticket.acceptBy),
+      "first heartbeat",
     ).pipe(Effect.mapError(() => new LeaseLost()))
     const beats = (until: number, failures: number): Effect.Effect<never, LeaseLost> =>
       Effect.sleep(
@@ -66,7 +67,9 @@ const leased = <A, E, R>(
             )
           return Date.now() >= expiresAt
             ? Effect.fail(new LeaseLost())
-            : Effect.succeed({ until, failures: failures + 1 })
+            : Effect.logWarning(`heartbeat failed (${e._tag}); retrying`).pipe(
+                Effect.as({ until, failures: failures + 1 }),
+              )
         }),
         Effect.flatMap((next) => beats(next.until, next.failures)),
       )
@@ -100,7 +103,7 @@ export const handleAssignment = (
       return dropped(verified.failure.reason)
     const ticketDigest = digestOf(ticket)
     const release = (reason: string) =>
-      retried(coordinator.release(ticketDigest, reason), Date.now() + 5_000).pipe(
+      retried(coordinator.release(ticketDigest, reason), Date.now() + 5_000, "release").pipe(
         Effect.timeout(5_000),
         Effect.ignore,
       )
@@ -117,11 +120,21 @@ export const handleAssignment = (
       const sealed = yield* seal(body, machine, assignment)
       const deadline = Date.parse(ticket.expiresAt)
       // An upload URL that fails (it may have expired) is replaced by asking for a new one.
+      // A URL refused again and again is not about the URL: release rather than retry for hours.
+      let refusals = 0
       yield* retried(
         coordinator
           .upload(ticketDigest, sealed.digest, sealed.bytes.length)
           .pipe(Effect.flatMap((url) => coordinator.putBytes(url, sealed.bytes))),
         deadline,
+        "result upload",
+        (e) => e._tag === "StorageFailure" && e.refused && ++refusals >= 3,
+      ).pipe(
+        Effect.mapError((e) =>
+          e._tag === "StorageFailure" && e.refused
+            ? new Refuse({ reason: `result upload refused with HTTP ${e.status}` })
+            : e,
+        ),
       )
       yield* Ref.set(finalizing, true)
       const envelope = signObject(machine.pair, {
@@ -133,7 +146,11 @@ export const handleAssignment = (
         signedAt: new Date().toISOString(),
       })
       // Repeating a finalize returns the receipt already issued (SPEC §6.8).
-      const receipt = yield* retried(coordinator.finalize(envelope, sealed.bytes.length), deadline)
+      const receipt = yield* retried(
+        coordinator.finalize(envelope, sealed.bytes.length),
+        deadline,
+        "finalize",
+      )
       return { outcome: "receipt", ticketId, receipt } as const
     })
 
@@ -156,7 +173,7 @@ export const handleAssignment = (
 
 /** One poll. Null when nothing is assigned or the coordinator cannot be reached. */
 const pollOnce = (coordinator: Coordinator) =>
-  retried(coordinator.poll, Date.now() + 30_000).pipe(
+  retried(coordinator.poll, Date.now() + 30_000, "poll").pipe(
     Effect.tapError((e) => Effect.logWarning(`poll failed: ${e._tag}`)),
     Effect.catch(() => Effect.succeed(null)),
   )

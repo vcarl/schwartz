@@ -58,9 +58,12 @@ export const loadMachine = (
   // SPEC §4.3: results carry the hardware id the machine enrolled with; any other fails intake.
   const idPath = join(home, HARDWARE_FILE)
   const hardwareId = hardwareIdOf(hardwareProfile)
-  if (create) writeFileSync(idPath, hardwareId)
-  else if (!existsSync(idPath) || readFileSync(idPath, "utf8") !== hardwareId)
-    throw new Error("the hardware changed since `init`; enroll this machine again (run `init`)")
+  // The saved id is never replaced: the coordinator keeps refusing this key at the old one.
+  if (existsSync(idPath) ? readFileSync(idPath, "utf8") !== hardwareId : !create)
+    throw new Error(
+      "the hardware changed since this WORKER_HOME was enrolled; set a new WORKER_HOME, run `init` there and enroll that",
+    )
+  if (create && !existsSync(idPath)) writeFileSync(idPath, hardwareId)
   return {
     pair,
     workerId: workerIdOf(pair.keyId),

@@ -1,7 +1,12 @@
 /** The coordinator client, and the two kinds of plain HTTP a worker does with presigned URLs. */
 import { type Envelope, LIMITS, SchwartzApi } from "@schwartz/contracts"
-import { ByteSize, Effect } from "effect"
-import { HttpClient, HttpClientRequest, HttpIncomingMessage } from "effect/http"
+import { ByteSize, type Cause, Data, Effect } from "effect"
+import {
+  HttpClient,
+  type HttpClientError,
+  HttpClientRequest,
+  HttpIncomingMessage,
+} from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import { advertisement, type Machine, signRequest } from "./machine.ts"
 
@@ -20,22 +25,53 @@ const transferMs = (bytes: number) => 30_000 + bytes / 100
 export const isFinal = (e: { readonly _tag: string }) =>
   e._tag === "RequestRefused" || e._tag === "TicketNotLive"
 
+/** A presigned GET or PUT that failed. `host` is all of the URL that is ever logged or sent. */
+export class StorageFailure extends Data.TaggedError("StorageFailure")<{
+  readonly host: string
+  readonly status: number | null
+  readonly detail: string
+}> {
+  /** A 4xx will not change by asking again for the same URL (a wrong endpoint, an expired URL). */
+  get refused(): boolean {
+    return this.status !== null && this.status >= 400 && this.status < 500
+  }
+}
+
+const storageFailure = (url: string) => (e: HttpClientError.HttpClientError | Cause.TimeoutError) =>
+  new StorageFailure({
+    host: URL.canParse(url) ? new URL(url).host : "unknown host",
+    status: e._tag === "HttpClientError" ? (e.response?.status ?? null) : null,
+    detail: e._tag,
+  })
+
+const describe = (e: { readonly _tag: string }): string => {
+  const x = e as { response?: { status: number }; host?: string; status?: number | null }
+  const status = x.status ?? x.response?.status
+  return `${e._tag}${status ? ` HTTP ${status}` : ""}${x.host ? ` on ${x.host}` : ""}`
+}
+
 /**
- * Retries with backoff (250 ms doubling to 15 s) until the coordinator answers for good or the
- * clock reaches `deadline` (SPEC §5.5: a worker keeps retrying until the lease is declared over
- * or the ticket reaches its hard expiry).
+ * Retries with backoff (250 ms doubling to 15 s), logging each retry to stderr, until the
+ * coordinator answers for good, `stopOn` says the failure is permanent, or the clock reaches
+ * `deadline` (SPEC §5.5: a worker keeps retrying until the lease is declared over or the ticket
+ * reaches its hard expiry).
  */
 export const retried = <A, E extends { readonly _tag: string }, R>(
   effect: Effect.Effect<A, E, R>,
   deadline: number,
+  op: string,
+  stopOn: (e: E) => boolean = () => false,
   delayMs = 250,
 ): Effect.Effect<A, E, R> =>
   effect.pipe(
     Effect.catch((e) =>
-      isFinal(e) || Date.now() + delayMs >= deadline
+      isFinal(e) || stopOn(e) || Date.now() + delayMs >= deadline
         ? Effect.fail(e)
-        : Effect.sleep(delayMs).pipe(
-            Effect.andThen(retried(effect, deadline, Math.min(delayMs * 2, MAX_BACKOFF_MS))),
+        : Effect.logWarning(`${op} failed (${describe(e)}); retrying in ${delayMs} ms`).pipe(
+            Effect.andThen(Effect.sleep(delayMs)),
+            Effect.andThen(
+              retried(effect, deadline, op, stopOn, Math.min(delayMs * 2, MAX_BACKOFF_MS)),
+            ),
           ),
     ),
   )
@@ -90,6 +126,7 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
         Effect.map((buffer) => new Uint8Array(buffer)),
         maxBodySize,
         Effect.timeout(REQUEST_MS),
+        Effect.mapError(storageFailure(url)),
       ),
     /** A presigned PUT of exactly these bytes. */
     putBytes: (url: string, bytes: Uint8Array) =>
@@ -98,6 +135,7 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
         Effect.asVoid,
         maxBodySize,
         Effect.timeout(transferMs(bytes.length)),
+        Effect.mapError(storageFailure(url)),
       ),
   }
 })

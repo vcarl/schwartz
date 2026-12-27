@@ -64,6 +64,9 @@ export const verifyAssignment = (
     )
   })
 
+/** A fetch that is not refused outright is retried this long, then the ticket is released. */
+const INPUT_RETRY_MS = 3 * 60_000
+
 const decodeInput = decodeCanonical(InputBlob, LIMITS.blobBytes)
 
 /** Every input, in the ticket's order, hashed and decoded. */
@@ -71,8 +74,20 @@ export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assign
   Effect.forEach(
     inputs,
     ({ digest, url }) =>
-      retried(coordinator.getBytes(url), Date.parse(ticket.expiresAt)).pipe(
-        Effect.mapError(() => new Refuse({ reason: "could not fetch an input" })),
+      retried(
+        coordinator.getBytes(url),
+        Math.min(Date.parse(ticket.expiresAt), Date.now() + INPUT_RETRY_MS),
+        "input fetch",
+        (e) => e.refused,
+      ).pipe(
+        Effect.mapError(
+          (e) =>
+            new Refuse({
+              reason: e.refused
+                ? `input fetch refused with HTTP ${e.status}`
+                : "could not fetch an input",
+            }),
+        ),
         Effect.filterOrFail(
           (bytes) => digestBytes(bytes) === digest,
           () => new Refuse({ reason: "input digest mismatch" }),
