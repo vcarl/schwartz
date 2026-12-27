@@ -52,6 +52,8 @@ const settings = Config.all({
   acceptMs: seconds("ACCEPT_SECONDS", 120),
   leaseMs: seconds("LEASE_SECONDS", 60),
   ticketMs: seconds("TICKET_SECONDS", 21_600),
+  /** How long a worker is not offered a job it released or had rejected. */
+  retryMs: seconds("RETRY_SECONDS", 600),
 })
 
 export class Settings extends Context.Service<Settings, Config.Success<typeof settings>>()(

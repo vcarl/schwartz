@@ -213,6 +213,18 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
   )
 })
 
+/** Puts a job that ran out of attempts back in the queue, with 5 more (SPEC §4.6). */
+export const requeueJob = Effect.fnUntraced(function* (id: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [job] = yield* rowsOf(JobRow)(
+    sql`UPDATE jobs SET state = 'queued', queued_at = ${iso(yield* now)},
+        attempt_limit = attempts + 5
+      WHERE id::text = ${id} AND state = 'abandoned' RETURNING *`,
+  )
+  if (job === undefined) return yield* new OwnerError({ message: `no stopped job ${id}` })
+  return { jobId: job.id, state: job.state, attempts: job.attempts }
+})
+
 const jobOf = Effect.fnUntraced(function* (id: string) {
   const sql = yield* SqlClient.SqlClient
   const [job] = yield* rowsOf(JobRow)(sql`SELECT * FROM jobs WHERE id::text = ${id}`)

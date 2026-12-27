@@ -6,6 +6,7 @@ import {
   LIMITS,
   MAX_CLOCK_SKEW_MS,
   RequestRefused,
+  resultBytesLimit,
   SchwartzApi,
   type Ticket,
   TicketNotLive,
@@ -16,7 +17,7 @@ import { ByteSize, Config, Effect, Layer, Schedule, Schema } from "effect"
 import { HttpIncomingMessage, HttpRouter } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { SqlClient } from "effect/sql"
-import { finalize } from "./intake.ts"
+import { boundsOf, finalize } from "./intake.ts"
 import { CoordinatorKey, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 import { heartbeat, lockLiveTicket, modelSpecOf, release, sweep, ticketFor } from "./tickets.ts"
@@ -95,6 +96,9 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
         const worker = yield* authenticate(payload)
         const sql = yield* SqlClient.SqlClient
         const { row } = yield* sql.withTransaction(lockLiveTicket(worker.id, payload.ticketDigest))
+        const bounds = boundsOf(row.ticket, yield* modelSpecOf(row.ticket.modelSpecDigest))
+        if (payload.size > resultBytesLimit(bounds))
+          return yield* new RequestRefused({ reason: "too-large" })
         const store = yield* ArtifactStore
         const ttl = yield* secondsLeft(row.ticket)
         return { url: yield* store.presignPut(keys.incoming(row.digest), ttl, payload.size) }
