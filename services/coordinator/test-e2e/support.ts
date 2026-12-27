@@ -43,7 +43,7 @@ const hardwareProfile: HardwareProfile = {
   chip: "Test CPU",
   cpuCores: 8,
   memoryBytes: 2 ** 34,
-  gpu: null,
+  gpus: [],
   os: "Linux 6",
 }
 
@@ -80,6 +80,7 @@ export const newWorker = (node: string, model: ModelSpec) => {
       signObject(pair, {
         kind: "enrollment-request",
         node,
+        token: null,
         machinePublicKey: pair.publicKey,
         machineKeyId: pair.keyId,
         platform: "linux",

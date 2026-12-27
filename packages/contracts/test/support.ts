@@ -22,7 +22,7 @@ export const hardwareProfile: HardwareProfile = {
   chip: "Apple M3 Max",
   cpuCores: 16,
   memoryBytes: 64 * 2 ** 30,
-  gpu: null,
+  gpus: [],
   os: "macOS 27.0",
 }
 

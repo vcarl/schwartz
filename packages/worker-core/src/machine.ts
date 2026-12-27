@@ -26,7 +26,7 @@ export const probeHardware = (): HardwareProfile => ({
   chip: (os.cpus()[0]?.model.trim() || "unknown").slice(0, 128),
   cpuCores: os.availableParallelism(),
   memoryBytes: os.totalmem(),
-  gpu: null,
+  gpus: [],
   os: `${os.type()} ${os.release()}`.slice(0, 64),
 })
 
@@ -93,6 +93,7 @@ export const enrollmentRequest = (m: Machine, workerBuild: string): EnrollmentRe
   signObject(m.pair, {
     kind: "enrollment-request" as const,
     node: m.node,
+    token: null,
     machinePublicKey: m.pair.publicKey,
     machineKeyId: m.pair.keyId,
     platform: process.platform === "darwin" ? ("macos" as const) : ("linux" as const),

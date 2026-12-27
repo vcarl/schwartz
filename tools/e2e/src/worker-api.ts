@@ -34,7 +34,7 @@ const profile: HardwareProfile = {
   chip: "Fake Chip",
   cpuCores: 4,
   memoryBytes: 8 * 2 ** 30,
-  gpu: null,
+  gpus: [],
   os: "linux",
 }
 const hardwareClass = "fake-chip-8gb-cpu"
@@ -67,6 +67,7 @@ export class TestWorker {
         signObject(worker.key, {
           kind: "enrollment-request",
           node: scenario.node,
+          token: null,
           machinePublicKey: worker.key.publicKey,
           machineKeyId: worker.key.keyId,
           platform: "linux",

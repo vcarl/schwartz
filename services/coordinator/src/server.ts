@@ -61,6 +61,9 @@ const secondsLeft = (ticket: Ticket) =>
 
 const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
   handlers
+    // The pairing endpoints exist only in the contract yet.
+    .handle("enroll", () => Effect.die("not implemented"))
+    .handle("enrollment", () => Effect.die("not implemented"))
     .handle("poll", ({ payload }) =>
       Effect.gen(function* () {
         const worker = yield* authenticate(payload)

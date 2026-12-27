@@ -51,6 +51,9 @@ export const Signature = matching(/^[A-Za-z0-9_-]{85}[AQgw]$/, "P-256 signature,
 /** 256 random bits, base64url (SPEC §6.1). */
 export const Nonce = matching(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/, "256 bits, base64url")
 
+/** 128 random bits, base64url: an invite, an enrollment token (SPEC §4.2, §4.3). */
+export const Token = matching(/^[A-Za-z0-9_-]{21}[AQgw]$/, "128 bits, base64url")
+
 export const Handle = matching(/^[a-z0-9][a-z0-9-]{1,31}$/, "operator handle")
 export const ReleaseId = matching(/^\d{4}\.\d{1,3}(\.\d{1,3})?(-rc\d{1,3})?$/, "release id")
 
@@ -104,3 +107,41 @@ export const AttestationTier = Schema.Literals(["apple", "none"])
 /** Rechecks are out of scope until they have a verifier; `eval` is the only workload yet. */
 export const Workload = Schema.Literal("eval")
 export const Platform = Schema.Literals(["macos", "linux"])
+
+/** A machine key's fingerprint, from `fingerprintWordsOf` (SPEC §4.3). */
+export const FingerprintWords = Schema.Array(matching(/^[a-z]{3,9}$/, "a word")).check(
+  Schema.isBetweenLength(6, 6),
+)
+
+interface Gpu {
+  readonly model: string
+  readonly memoryBytes: number
+}
+/** The one order a profile may list its GPUs in, so that equal hardware has an equal id. */
+export const sortedGpus = <G extends Gpu>(gpus: ReadonlyArray<G>): Array<G> =>
+  gpus.toSorted((a, b) =>
+    a.model === b.model ? a.memoryBytes - b.memoryBytes : a.model < b.model ? -1 : 1,
+  )
+
+export const HardwareProfile = Schema.Struct({
+  chip: Label(128),
+  cpuCores: PositiveInt,
+  memoryBytes: PositiveInt,
+  /** One per device, from `sortedGpus`. Empty: the runtime uses the CPU or memory shared with it. */
+  gpus: ListOf(Schema.Struct({ model: Label(128), memoryBytes: PositiveInt }), 16).check(
+    Schema.makeFilter(
+      (gpus) =>
+        sortedGpus(gpus).every((g, i) => g === gpus[i]) ||
+        "Expected GPUs sorted by model, then memory",
+    ),
+  ),
+  os: Label(64),
+})
+export type HardwareProfile = typeof HardwareProfile.Type
+
+/** Too many requests from one address in a minute. */
+export class RateLimited extends Schema.TaggedError<RateLimited>()(
+  "RateLimited",
+  {},
+  { httpApiStatus: 429 },
+) {}
