@@ -15,6 +15,7 @@
     "@schwartz/worker-core": "workspace:*",
     "@schwartz/db-schema": "workspace:*",
     "aws4fetch": "catalog:",
+    "playwright-core": "catalog:",
     "effect": "catalog:"
   },
   "devDependencies": {

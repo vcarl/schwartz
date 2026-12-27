@@ -47,6 +47,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The browser tests drive Chromium; CHROMIUM names an installed one instead.
+      - run: pnpm --filter @schwartz/tool-e2e exec playwright-core install --with-deps chromium
       # tools/e2e starts and removes its own compose stack; the database tests use the default one.
       - run: docker compose up -d --wait
       - run: pnpm e2e
