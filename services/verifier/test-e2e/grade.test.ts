@@ -266,6 +266,22 @@ layer(
     180_000,
   )
 
+  it.effect("re-reading graded executions does not use up the slice (SPEC §7.2)", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      const { ticketId } = yield* seed()
+      // Three of the four are graded already, as after an earlier slice.
+      const done = yield* sql<{ digest: string }>`
+        SELECT digest FROM executions WHERE ticket_id = ${ticketId} ORDER BY digest LIMIT 3`
+      for (const { digest } of done)
+        yield* sql`INSERT INTO grades ${sql.insert({ executionDigest: digest, scorerDigest: hex(), score: 0, detail: "earlier", gradedAt: at })}`
+      // A slice that is over before it begins still has to reach the new work.
+      const next = yield* gradeNext(new Set(), new Map(), 0)
+      expect(next).toMatchObject({ finished: true })
+      expect(yield* grades(ticketId)).toHaveLength(4)
+    }),
+  )
+
   it.effect("failed tries survive a restart, so a hostile answer cannot be retried forever", () =>
     Effect.gen(function* () {
       const suicide = (e: Execution, i: number): Execution =>
