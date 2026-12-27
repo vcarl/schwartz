@@ -4,7 +4,7 @@
  */
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
@@ -81,8 +81,11 @@ export interface Proc {
   readonly stderr: () => string
 }
 
-const spawnProc = (script: string, args: Array<string>, env: NodeJS.ProcessEnv): Proc => {
-  const child = spawn(NODE, [join(ROOT, script), ...args], { cwd: ROOT, env })
+const spawnProc = (script: string, args: Array<string>, env: NodeJS.ProcessEnv): Proc =>
+  spawnCommand(NODE, [join(ROOT, script), ...args], env)
+
+const spawnCommand = (command: string, args: Array<string>, env: NodeJS.ProcessEnv): Proc => {
+  const child = spawn(command, args, { cwd: ROOT, env })
   let out = ""
   let err = ""
   child.stdout?.on("data", (d: Buffer) => {
@@ -109,8 +112,19 @@ export interface RuntimeKit {
 export interface ScenarioOptions {
   /** Default: the fake runtime. */
   readonly kit?: RuntimeKit
+  /** Serve the console build (`apps/console/dist`) at the coordinator's root. */
+  readonly console?: boolean
   readonly acceptSeconds?: number
   readonly leaseSeconds?: number
+}
+
+/** A worker home that joins the way a person does: the command the console shows, then `run`. */
+export interface JoinedHome {
+  readonly home: string
+  /** Runs a command line with `schwartz-worker` on the PATH, e.g. the console's `enroll` command. */
+  shell(command: string): Proc
+  /** `schwartz-worker run`. */
+  start(env?: NodeJS.ProcessEnv): Proc
 }
 
 export interface WorkerHandle {
@@ -134,6 +148,10 @@ export interface Scenario {
   query<A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>): Promise<A>
   /** Writes JSON to a temp file for a command that takes a path. */
   file(name: string, value: unknown): Promise<string>
+  /** The console's origin, which passkeys are bound to (`localhost`, not the listening address). */
+  readonly origin: string
+  /** A new worker home with `schwartz-worker` on the PATH of what it runs. */
+  joinHome(name: string): Promise<JoinedHome>
   /** Enrolls a worker made by `worker init` as a new operator. */
   addWorker(name: string): Promise<WorkerHandle>
   /** Registers the runtime and model spec, and adds a job (default: `fakeJobFile`) for them. */
@@ -182,6 +200,7 @@ export const startScenario = async (
       COORDINATOR_KEY_FILE: join(dir, "coordinator.key"),
       HOST: "127.0.0.1",
       PORT: "0",
+      ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),
       ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
       LEASE_SECONDS: String(options.leaseSeconds ?? LEASE_SECONDS),
     }
@@ -308,6 +327,37 @@ export const startScenario = async (
         return jobId
       },
       dir,
+      origin: listening.replace("127.0.0.1", "localhost"),
+      joinHome: async (name) => {
+        const home = join(dir, `home-${name}`)
+        const bin = join(dir, "bin")
+        await mkdir(home)
+        await mkdir(bin, { recursive: true })
+        const wrapper = join(bin, "schwartz-worker")
+        await writeFile(
+          wrapper,
+          `#!/bin/sh\nexec "${NODE}" "${ROOT}apps/worker/src/main.ts" "$@"\n`,
+        )
+        await chmod(wrapper, 0o755)
+        const workerEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+          ...process.env,
+          PATH: `${bin}:${process.env["PATH"]}`,
+          WORKER_HOME: home,
+          POLL_SECONDS: "1",
+          ...kit?.env,
+          ...extra,
+        })
+        const track = (proc: Proc) => {
+          procs.push(proc)
+          return proc
+        }
+        return {
+          home,
+          shell: (command) => track(spawnCommand("sh", ["-c", command], workerEnv())),
+          start: (extra) =>
+            track(spawnCommand("sh", ["-c", "schwartz-worker run"], workerEnv(extra))),
+        }
+      },
       resultBytes: async (resultDigest) => {
         const aws = new AwsClient({
           accessKeyId: "schwartz",
