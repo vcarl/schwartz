@@ -139,7 +139,7 @@ export const workerRows = (s: Scenario) =>
       })),
     )
 
-/** Waits until the newest ticket's lease is over by the database's own clock. */
+/** Waits until the coordinator has expired the newest ticket and put its job back. */
 export const waitForLeaseEnd = (s: Scenario) =>
   waitFor(
     "the lease to end",
@@ -148,7 +148,8 @@ export const waitForLeaseEnd = (s: Scenario) =>
         sql.pipe(
           Effect.flatMap(
             (q) =>
-              q`SELECT lease_expires_at < now() AS over FROM tickets ORDER BY issued_at DESC LIMIT 1`,
+              q`SELECT t.state = 'expired' AND j.state = 'queued' AS over
+            FROM tickets t JOIN jobs j ON j.id = t.job_id ORDER BY t.issued_at DESC LIMIT 1`,
           ),
         ),
       )
