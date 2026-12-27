@@ -1,5 +1,5 @@
 /** The machine key, what the machine reports about itself, and the signed requests it makes. */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import { join } from "node:path"
 import {
@@ -42,6 +42,14 @@ export interface Machine {
   readonly privateNames: ReadonlyArray<string>
 }
 
+export class HardwareChanged extends Error {
+  constructor() {
+    super(
+      "the hardware or the runtime's backend changed since this machine was enrolled; press Add machine in the console and run the command it shows (or use a new WORKER_HOME)",
+    )
+  }
+}
+
 /** `create` makes the key if the home has none; otherwise a missing key is an error. */
 export const loadMachine = (
   home: string,
@@ -72,9 +80,7 @@ export const loadMachine = (
       existsSync(path) ? readFileSync(path, "utf8") !== now : !create,
     )
   )
-    throw new Error(
-      "the hardware or the runtime's backend changed since this WORKER_HOME was enrolled; set a new WORKER_HOME, run `init` there with the same RUNTIME and enroll that",
-    )
+    throw new HardwareChanged()
   if (create) for (const [path, now] of enrolled) if (!existsSync(path)) writeFileSync(path, now)
   return {
     pair,
@@ -89,11 +95,29 @@ export const loadMachine = (
 
 const now = () => new Date().toISOString()
 
-export const enrollmentRequest = (m: Machine, workerBuild: string): EnrollmentRequest =>
+/**
+ * Sets the machine key aside, so that `loadMachine` makes a new one: for a machine whose hardware
+ * changed or whose key was revoked, which enrolls again as a new worker (SPEC §4.3).
+ */
+export const retireKey = (home: string): void => {
+  const path = join(home, KEY_FILE)
+  if (existsSync(path)) {
+    const { keyId } = importPrivateKey(readFileSync(path, "utf8"))
+    renameSync(path, join(home, `machine-key.${workerIdOf(keyId)}.old.pem`))
+  }
+  for (const file of [HARDWARE_FILE, CLASS_FILE]) rmSync(join(home, file), { force: true })
+}
+
+/** `token` is null in a request the owner enrolls by hand. */
+export const enrollmentRequest = (
+  m: Machine,
+  workerBuild: string,
+  token: string | null = null,
+): EnrollmentRequest =>
   signObject(m.pair, {
     kind: "enrollment-request" as const,
     node: m.node,
-    token: null,
+    token,
     machinePublicKey: m.pair.publicKey,
     machineKeyId: m.pair.keyId,
     platform: process.platform === "darwin" ? ("macos" as const) : ("linux" as const),

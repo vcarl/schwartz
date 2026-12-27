@@ -6,16 +6,23 @@ import {
   addModelSpec,
   addWeights,
   buildDigest,
+  enroll,
   enrollmentRequest,
   fakeRuntimeLayer,
+  HardwareChanged,
   hashFile,
   llamacppRuntimeLayer,
   loadMachine,
   maxBodySize,
+  type NodeAddress,
+  parsePairing,
   Runtime,
   readGgufHeader,
+  readNode,
+  retireKey,
   runForever,
   runOnce,
+  saveNode,
 } from "@schwartz/worker-core"
 import { Cause, Effect, Exit, Layer, Logger } from "effect"
 import { FetchHttpClient } from "effect/http"
@@ -27,14 +34,20 @@ const env = (name: string): string => {
 }
 const number = (name: string, fallback: number): number => Number(process.env[name] ?? fallback)
 
-const USAGE =
-  "usage: worker init | run [--once] | weights add <file> | model add <modelspec.json> | inspect <file.gguf | runtime directory>"
+const USAGE = `usage: schwartz-worker <command>
+  enroll --coordinator=... --coordinator-key=... --token=...   the command the console shows
+  run [--once]                                                 work until stopped
+  init                                                         print a request the owner enrolls by hand
+  weights add <file> | model add <modelspec.json>              use files already on this machine
+  inspect <file.gguf | runtime directory>                      print digests for a model spec`
 
 /** Absolute, because the runtime starts in its own build directory. */
 const path = (name: string) => resolve(env(name))
 
 const args = process.argv.slice(2)
-const command = args.join(" ")
+const command = args[0] === "enroll" ? "enroll" : args.join(" ")
+/** For the person at the terminal; stdout is JSON. */
+const say = (text: string) => void process.stderr.write(`${text}\n`)
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
 
 /** `RUNTIME=fake` (the default) or `llamacpp`. */
@@ -66,20 +79,62 @@ const onFiles = async (): Promise<unknown> => {
   throw new Error(USAGE)
 }
 
+const savedNode = (): NodeAddress => {
+  const node = readNode(env("WORKER_HOME"))
+  if (node === null)
+    throw new Error(
+      "this machine has not joined a node; press Add machine in the console and run the command it shows",
+    )
+  return node
+}
+
+const enrollHere = Effect.gen(function* () {
+  const pairing = parsePairing(args.slice(1))
+  if (pairing === null)
+    throw new Error("the command is incomplete; copy all of it from the console's Add machine page")
+  const home = env("WORKER_HOME")
+  const { ref, workerBuild } = yield* Runtime
+  const load = () => loadMachine(home, pairing.coordinatorPublicKey, true, ref.backend)
+  const attempt = (machine: ReturnType<typeof load>) =>
+    enroll({ ...pairing, machine, workerBuild, pollMs: 3_000, say })
+  const machine = yield* Effect.sync(() => {
+    try {
+      return load()
+    } catch (e) {
+      if (!(e instanceof HardwareChanged)) throw e
+      say("The hardware changed since this machine was enrolled, so it joins as a new machine.")
+      retireKey(home)
+      return load()
+    }
+  })
+  let result = yield* attempt(machine)
+  if (result.outcome === "failed" && result.reason === "revoked-key") {
+    say("This machine's old key was revoked, so it joins as a new machine.")
+    retireKey(home)
+    result = yield* attempt(load())
+  }
+  if (result.outcome === "enrolled") {
+    const { coordinatorUrl, coordinatorPublicKey } = pairing
+    saveNode(home, { coordinatorUrl, coordinatorPublicKey })
+    say(`\nThis machine is enrolled as worker ${result.workerId}.`)
+  } else {
+    say(`\n${result.advice}`)
+    process.exitCode = 1
+  }
+  return out(result)
+})
+
 const withRuntime = Effect.gen(function* () {
+  if (command === "enroll") return yield* enrollHere
+  const node = savedNode()
   const rt = yield* Runtime
-  const machine = loadMachine(
-    path("WORKER_HOME"),
-    env("COORDINATOR_PUBLIC_KEY"),
-    command === "init",
-    rt.ref.backend,
-  )
+  const home = env("WORKER_HOME")
+  const machine = loadMachine(home, node.coordinatorPublicKey, command === "init", rt.ref.backend)
   if (command === "init") return out(enrollmentRequest(machine, rt.workerBuild))
   const config = {
+    ...node,
     machine,
-    home: path("WORKER_HOME"),
-    coordinatorUrl: env("COORDINATOR_URL"),
-    coordinatorPublicKey: env("COORDINATOR_PUBLIC_KEY"),
+    home,
     pollSeconds: number("POLL_SECONDS", 30),
     crashAfter: number("CRASH_AFTER", 0),
   }
@@ -88,15 +143,26 @@ const withRuntime = Effect.gen(function* () {
 }).pipe(Effect.provide(runtime), Effect.provide(FetchHttpClient.layer), maxBodySize)
 
 const program = (
-  ["init", "run", "run --once"].includes(command)
+  ["enroll", "init", "run", "run --once"].includes(command)
     ? withRuntime
     : Effect.promise(onFiles).pipe(Effect.map(out))
-).pipe(Effect.provideService(Logger.LogToStderr, true))
+).pipe(
+  // What we throw on purpose is a sentence for the operator; anything else keeps its stack.
+  Effect.catchDefect((e) => {
+    if (!(e instanceof Error) || e.constructor !== Error) return Effect.die(e)
+    say(e.message)
+    process.exitCode = 1
+    return Effect.void
+  }),
+  Effect.provideService(Logger.LogToStderr, true),
+)
 
 // SIGTERM interrupts the program, which releases a held ticket first; that is a clean exit.
 NodeRuntime.runMain(program, {
   teardown: (exit, onExit) =>
     onExit(
-      Exit.isSuccess(exit) || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) ? 0 : 1,
+      Exit.isSuccess(exit) || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+        ? Number(process.exitCode ?? 0)
+        : 1,
     ),
 })

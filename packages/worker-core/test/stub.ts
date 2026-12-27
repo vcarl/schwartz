@@ -5,14 +5,20 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   type Assignment,
+  type AvailableModels,
   canonicalBytes,
   digestBytes,
   digestOf,
+  type EnrollmentRequest,
+  type EnrollmentStatus,
+  type EnrollmentStatusRequest,
   generateKeyPair,
   INTAKE_CHECKS,
   type KeyPair,
   LIMITS,
   type ModelSpec,
+  type RateLimited,
+  type RequestRefused,
   SchwartzApi,
   signObject,
   TicketNotLive,
@@ -42,6 +48,13 @@ export interface Options {
   readonly modelSpec?: ModelSpec
   /** One input, one sample. */
   readonly single?: boolean
+  readonly models?: AvailableModels["models"]
+  readonly onEnroll?: (
+    request: EnrollmentRequest,
+  ) => Effect.Effect<EnrollmentStatus, RequestRefused | RateLimited>
+  readonly onEnrollment?: (
+    request: EnrollmentStatusRequest,
+  ) => Effect.Effect<EnrollmentStatus, RequestRefused>
   /** The poll assigns nothing. */
   readonly idle?: () => boolean
 }
@@ -117,6 +130,18 @@ export const makeStub = (options: Options = {}) => {
 
   const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
     handlers
+      .handle("enroll", ({ payload }) => {
+        requests.push({ kind: "enroll", body: payload })
+        return options.onEnroll?.(payload) ?? Effect.die("unused")
+      })
+      .handle("enrollment", ({ payload }) => {
+        requests.push({ kind: "enrollment", body: payload })
+        return options.onEnrollment?.(payload) ?? Effect.die("unused")
+      })
+      .handle("models", ({ payload }) => {
+        requests.push({ kind: "models", body: payload })
+        return Effect.succeed({ models: options.models ?? [] })
+      })
       .handle("poll", ({ payload }) => {
         requests.push({ kind: "poll", body: payload })
         return Effect.succeed({ assignment: options.idle?.() ? null : assignment })
@@ -197,6 +222,7 @@ export const makeStub = (options: Options = {}) => {
 
   return {
     config,
+    coordinator,
     ticket,
     requests,
     uploads,
