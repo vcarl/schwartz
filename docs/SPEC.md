@@ -163,7 +163,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
   1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line, which also carries the coordinator's URL and public key; the worker saves both, so nothing else needs configuring.
   2. On the machine (over SSH for a headless box, or in the Mac app), the operator runs the worker with that token. The worker creates its machine key, probes hardware, and posts an enrollment request signed by the machine key, then waits for the outcome: token, public key, hardware profile, platform, worker build digest, and on macOS an App Attest attestation over the request's digest.
   3. The coordinator consumes the token (one try; a second request with it voids the enrollment), verifies the signature and attestation, and pushes the pending worker to the console over its live stream.
-  4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the IP's coarse location.
+  4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the network address the request came from.
   5. The operator confirms the words match with a passkey assertion. Only then is the worker enrolled and logged. A mismatch or a 10-minute lapse discards it.
 - Why this is safe: a stolen token lets an attacker submit their own key, but the operator sees the attacker's fingerprint, not their machine's, and does not confirm. A phisher cannot send the operator a code to approve, because approval only ever follows a token the operator generated.
 - **Re-enrollment** happens on hardware change, key loss or app reinstall. A worker whose probed hardware differs from its enrolled profile is refused tickets until re-enrolled.
@@ -509,6 +509,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 | `heartbeat` | `ticketDigest`, `progress` (executions done) | The new lease deadline |
 | `release` | `ticketDigest`, `reason` | Nothing |
 | `upload` | `ticketDigest`, `resultDigest`, `size` | A presigned PUT URL for one object of that size under `incoming/` |
+| `models` | | The model specs this worker could serve on its runtime builds, each with its sources and total size |
 | `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
 ## 7. The eval workload
