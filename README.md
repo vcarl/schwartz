@@ -44,6 +44,15 @@ node services/coordinator/src/main.ts account reset <handle>   # removes passkey
 node services/coordinator/src/main.ts invite --for <handle>    # a link that adds a new passkey to the account
 ```
 
+The link is full access to the account and lasts one hour, so send it only to its holder.
+
+`account reset` also prints the machines the account enrolled and the accounts it invited. If the passkey was stolen, the thief may have added some. Go through both lists with the account's holder, and for each one that nobody recognizes:
+
+```sh
+node services/coordinator/src/main.ts revoke <workerId>          # a machine
+node services/coordinator/src/main.ts account reset <handle>     # an invited account; then look at its machines too
+```
+
 ### Behind a proxy
 
 The proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. [Caddy](https://caddyserver.com) does all three as it comes, and gets the certificates:

@@ -213,6 +213,8 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
             attestationTier: "none",
             requestedAt: iso(),
             expiresAt: iso(600_000),
+            endedAt: null,
+            endedReason: null,
           })
           tell("enrollments")
         }, 2000)

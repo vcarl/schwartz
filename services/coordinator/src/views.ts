@@ -246,7 +246,7 @@ const OWNER_VIEWS: ReadonlyArray<View> = [...OPERATOR_VIEWS, "jobs", "usage"]
 const viewsOf = (role: Role) => (role === "owner" ? OWNER_VIEWS : OPERATOR_VIEWS)
 
 /** Beyond this, a session's oldest stream is closed. */
-const STREAMS_PER_SESSION = 3
+const STREAMS_PER_SESSION = 10
 /** Events waiting for a reader. One this far behind is closed, and catches up by reconnecting. */
 const BACKLOG = 64
 

@@ -14,7 +14,12 @@ import {
   verifyObject,
   workerIdOf,
 } from "@schwartz/contracts"
-import { Conflict, NotFound, type PendingEnrollment } from "@schwartz/contracts/console"
+import {
+  Conflict,
+  type EnrollmentEnd,
+  NotFound,
+  type PendingEnrollment,
+} from "@schwartz/contracts/console"
 import { EnrollmentRow, EnrollmentTokenRow, type OperatorRow, WorkerRow } from "@schwartz/db-schema"
 import { Effect } from "effect"
 import { SqlClient } from "effect/sql"
@@ -103,9 +108,10 @@ export const checkFresh = Effect.fnUntraced(function* (request: {
     return yield* new RequestRefused({ reason: "clock-skew" })
 })
 
-const refused = (
-  reason: "bad-token" | "token-reused" | "discarded" | "expired",
-): EnrollmentStatus => ({ status: "refused", reason })
+const refused = (reason: "bad-token" | EnrollmentEnd): EnrollmentStatus => ({
+  status: "refused",
+  reason,
+})
 const pending = (machineKeyId: string, expiresAt: string): EnrollmentStatus => ({
   status: "pending",
   fingerprintWords: fingerprintWordsOf(machineKeyId),
@@ -115,6 +121,17 @@ const enrolled = ({ enrollment }: WorkerRow): EnrollmentStatus => ({
   status: "enrolled",
   record: enrollment,
 })
+
+/** When and why a machine stopped waiting for its operator. Null while it waits, or once enrolled. */
+const endOf = (
+  { state, expiresAt, endedAt }: EnrollmentRow,
+  at: number,
+): { readonly at: Date; readonly reason: EnrollmentEnd } | null => {
+  if (state === "confirmed") return null
+  if (endedAt !== null)
+    return { at: endedAt, reason: state === "voided" ? "token-reused" : "discarded" }
+  return expiresAt.getTime() <= at ? { at: expiresAt, reason: "expired" } : null
+}
 
 /** One try per token. A second request with it voids what the first one began (SPEC §4.3). */
 const consumeToken = Effect.fnUntraced(function* (token: string) {
@@ -127,7 +144,7 @@ const consumeToken = Effect.fnUntraced(function* (token: string) {
       )
       if (row === undefined) return null
       if (row.usedAt !== null) {
-        yield* sql`UPDATE enrollments SET state = 'voided'
+        yield* sql`UPDATE enrollments SET state = 'voided', ended_at = ${iso(yield* now)}
           WHERE token_sha = ${tokenSha} AND state = 'pending'`
         return null
       }
@@ -190,21 +207,26 @@ export const enrollmentStatus = Effect.fnUntraced(function* (request: Enrollment
   yield* checkFresh(request)
   if (worker !== undefined) return enrolled(worker)
   if (latest === undefined) return yield* Effect.die("an unknown key was let through")
-  if (latest.state === "voided") return refused("token-reused")
-  if (latest.state === "discarded") return refused("discarded")
-  if (latest.expiresAt.getTime() <= (yield* now)) return refused("expired")
+  const end = endOf(latest, yield* now)
+  if (end !== null) return refused(end.reason)
   return pending(latest.machineKeyId, latest.expiresAt.toISOString())
 })
+
+/** How long a machine that ended stays in the list, so that its operator learns what happened. */
+const SHOW_ENDED_MS = 10 * 60_000
 
 /** Only the operator whose token it was sees it, the owner included. */
 export const pendingEnrollments = Effect.fnUntraced(function* (operatorId: string) {
   const sql = yield* SqlClient.SqlClient
+  const at = yield* now
   const rows = yield* rowsOf(EnrollmentRow)(
-    sql`SELECT * FROM enrollments WHERE operator_id = ${operatorId}
-      AND state = 'pending' AND expires_at > ${iso(yield* now)} ORDER BY requested_at`,
+    sql`SELECT * FROM enrollments WHERE operator_id = ${operatorId} AND state <> 'confirmed'
+      AND coalesce(ended_at, expires_at) > ${iso(at - SHOW_ENDED_MS)} ORDER BY requested_at`,
   )
-  return rows.map(
-    ({ id, machine, address, requestedAt, expiresAt }): PendingEnrollment => ({
+  return rows.map((row): PendingEnrollment => {
+    const { id, machine, address, requestedAt, expiresAt } = row
+    const end = endOf(row, at)
+    return {
       enrollmentId: id,
       fingerprintWords: fingerprintWordsOf(machine.machineKeyId),
       platform: machine.platform,
@@ -214,19 +236,26 @@ export const pendingEnrollments = Effect.fnUntraced(function* (operatorId: strin
       address,
       requestedAt: requestedAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
-    }),
-  )
+      endedAt: end?.at.toISOString() ?? null,
+      endedReason: end?.reason ?? null,
+    }
+  })
 })
 
-/** Locks a pending enrollment inside a transaction. Another operator's does not exist. */
+/**
+ * Locks an enrollment inside a transaction, and fails unless it still waits. Another operator's
+ * does not exist.
+ */
 const lockPending = Effect.fnUntraced(function* (operatorId: string, id: string) {
   const sql = yield* SqlClient.SqlClient
   const [row] = yield* rowsOf(EnrollmentRow)(
-    sql`SELECT * FROM enrollments WHERE id = ${id} AND operator_id = ${operatorId}
-      AND state = 'pending' FOR UPDATE`,
+    sql`SELECT * FROM enrollments WHERE id = ${id} AND operator_id = ${operatorId} FOR UPDATE`,
   )
+  if (row === undefined) return yield* new NotFound()
+  if (row.state === "confirmed") return yield* new Conflict({ reason: "already-enrolled" })
   // The time is read once the lock is held.
-  if (row === undefined || row.expiresAt.getTime() <= (yield* now)) return yield* new NotFound()
+  const end = endOf(row, yield* now)
+  if (end !== null) return yield* new Conflict({ reason: end.reason })
   return row
 })
 
@@ -266,7 +295,8 @@ export const discardEnrollment = Effect.fnUntraced(function* (operatorId: string
   yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* lockPending(operatorId, id)
-      yield* sql`UPDATE enrollments SET state = 'discarded' WHERE id = ${id}`
+      yield* sql`UPDATE enrollments SET state = 'discarded', ended_at = ${iso(yield* now)}
+        WHERE id = ${id}`
     }),
   )
 })

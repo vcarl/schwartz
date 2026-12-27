@@ -23,7 +23,7 @@ import { FAKE_RUNTIME } from "@schwartz/contracts/fixtures"
 import type { JobFile } from "@schwartz/contracts/job-file"
 import { LogEntryRow, WorkerRow } from "@schwartz/db-schema"
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
-import { ConfigProvider, Effect, Layer } from "effect"
+import { Cause, ConfigProvider, Deferred, Effect, Fiber, Layer } from "effect"
 import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { finalize, Intake } from "../src/intake.ts"
@@ -581,16 +581,107 @@ layer(Live)("tickets and intake", (it) => {
     }),
   )
 
+  /** Runs `during` while another transaction holds what `lock` takes. */
+  const whileLocked = Effect.fnUntraced(function* <A, E, R, E2, R2>(
+    lock: Effect.Effect<unknown, E, R>,
+    during: (release: Effect.Effect<void>) => Effect.Effect<A, E2, R2>,
+  ) {
+    const sql = yield* SqlClient.SqlClient
+    const [held, done] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+    const holder = yield* sql
+      .withTransaction(
+        lock.pipe(
+          Effect.andThen(Deferred.succeed(held, undefined)),
+          Effect.andThen(Deferred.await(done)),
+        ),
+      )
+      .pipe(Effect.forkChild)
+    yield* Effect.raceFirst(Deferred.await(held), Fiber.join(holder))
+    const release = Deferred.succeed(done, undefined).pipe(
+      Effect.andThen(Fiber.await(holder)),
+      Effect.asVoid,
+    )
+    return yield* during(release).pipe(Effect.ensuring(release))
+  })
+  /** Until some transaction of this database waits for a lock. */
+  const someoneWaits = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+    while (
+      (yield* sql`SELECT 1 FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock'`).length === 0
+    )
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)))
+  })
+  const submitting = Effect.fnUntraced(function* () {
+    const { model, workers, jobs } = yield* setup(1, 1)
+    const { worker, ticket } = yield* leased(workers[0])
+    const body = run(ticket, model, iso(yield* now))
+    return { worker, jobId: jobs[0] ?? "", submit: Effect.exit(submit(worker, ticket, body)) }
+  })
+  const endedOnce = Effect.fnUntraced(function* (jobId: string, outcome: "accepted" | "expired") {
+    yield* sweep
+    expect(yield* outcomes(jobId)).toEqual([`1 ${outcome}`])
+    expect((yield* showJob(jobId)).receipts.length).toBe(outcome === "accepted" ? 1 : 0)
+  })
+
+  it.effect("a sweep during the final step of a submission leaves its ticket alone", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient
+      const { jobId, submit } = yield* submitting()
+      // The log is what a submission locks after its ticket.
+      const submitted = yield* whileLocked(
+        sql`LOCK TABLE log_entries IN EXCLUSIVE MODE`,
+        (release) =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.forkChild(submit)
+            yield* someoneWaits
+            yield* elapse(120)
+            yield* sweep
+            expect(yield* outcomes(jobId)).toEqual([])
+            yield* release
+            return yield* Fiber.join(fiber)
+          }),
+      )
+      expect(submitted).toMatchObject({ _tag: "Success", value: { verdict: "accepted" } })
+      yield* endedOnce(jobId, "accepted")
+    }),
+  )
+
+  it.effect("a submission whose lease is swept before its final step is refused", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient
+      const { worker, jobId, submit } = yield* submitting()
+      // The worker is what it locks first, after its upload was examined under a live ticket.
+      const submitted = yield* whileLocked(
+        sql`SELECT 1 FROM workers WHERE id = ${worker.workerId} FOR UPDATE`,
+        (release) =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.forkChild(submit)
+            yield* someoneWaits
+            yield* elapse(120)
+            yield* sweep
+            expect(yield* outcomes(jobId)).toEqual(["1 expired"])
+            yield* release
+            return yield* Fiber.join(fiber)
+          }),
+      )
+      if (submitted._tag !== "Failure") throw new Error("an expired ticket was accepted")
+      expect(Cause.squash(submitted.cause)).toMatchObject({
+        _tag: "TicketNotLive",
+        reason: "expired",
+      })
+      yield* endedOnce(jobId, "expired")
+    }),
+  )
+
   it.effect("finalize racing the sweep: exactly one of them ends the ticket", () =>
     Effect.gen(function* () {
-      const seen = new Set<string>()
+      // Unsteered, for the orders nobody thought of. Which of them wins is up to the machine.
       for (let i = 0; i < 30; i++) {
-        const { model, workers, jobs } = yield* setup(1, 1)
-        const { worker, ticket } = yield* leased(workers[0])
-        const body = run(ticket, model, iso(yield* now))
+        const { jobId, submit } = yield* submitting()
         const [submitted] = yield* Effect.all(
           [
-            Effect.exit(submit(worker, ticket, body)),
+            submit,
             // The lease runs out at some point during the submission.
             Effect.promise(() => new Promise((r) => setTimeout(r, i * 2))).pipe(
               Effect.andThen(elapse(120)),
@@ -599,14 +690,8 @@ layer(Live)("tickets and intake", (it) => {
           ],
           { concurrency: "unbounded" },
         )
-        yield* sweep
-        const outcome = submitted._tag === "Success" ? "accepted" : "expired"
-        seen.add(outcome)
-        const jobId = jobs[0] ?? ""
-        expect(yield* outcomes(jobId)).toEqual([`1 ${outcome}`])
-        expect((yield* showJob(jobId)).receipts.length).toBe(outcome === "accepted" ? 1 : 0)
+        yield* endedOnce(jobId, submitted._tag === "Success" ? "accepted" : "expired")
       }
-      expect([...seen].sort()).toEqual(["accepted", "expired"])
     }),
   )
 

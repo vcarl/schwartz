@@ -113,9 +113,11 @@ CREATE TABLE enrollments (
     CHECK (state IN ('pending', 'confirmed', 'discarded', 'voided')),
   requested_at timestamptz NOT NULL,
   expires_at timestamptz NOT NULL,
+  ended_at timestamptz,
   assertion jsonb,
   FOREIGN KEY (token_sha, operator_id) REFERENCES enrollment_tokens (token_sha, operator_id),
-  CHECK ((state = 'confirmed') = (assertion IS NOT NULL))
+  CHECK ((state = 'confirmed') = (assertion IS NOT NULL)),
+  CHECK ((state IN ('discarded', 'voided')) = (ended_at IS NOT NULL))
 );
 CREATE INDEX enrollments_key ON enrollments (machine_key_id, requested_at);
 COMMENT ON TABLE enrollments IS

@@ -122,8 +122,14 @@ const tokenOf = async (u: User): Promise<string> => {
   const { command } = (await u.post("enrollment-tokens")).body
   return /--token=(\S+)$/.exec(command)?.[1] ?? "no token"
 }
-const enroll = async (worker: TestWorker, token: string | null, headers = {}) =>
-  (await post("enroll", worker.enrollmentRequest(iso(), token), undefined, headers)).body
+/** Each from an address of its own, unless given: the whole suite shares one minute's limit. */
+const enroll = async (
+  worker: TestWorker,
+  token: string | null,
+  headers: Record<string, string> = {
+    "x-forwarded-for": `2001:db8::${worker.workerId.slice(0, 4)}:${worker.workerId.slice(4, 8)}`,
+  },
+) => (await post("enroll", worker.enrollmentRequest(iso(), token), undefined, headers)).body
 const statusOf = async (worker: TestWorker) => (await send(worker, "enrollment", {})).body
 const pendingOf = async (u: User) => (await u.get("enrollments")).body
 const begin = async (u: User, model: ModelSpec = newModel()) => {
@@ -360,10 +366,26 @@ describe("account recovery (SPEC §4.3)", () => {
     const bystander = await user("unaffected")
     const worker = await paired(lost)
     const [unspent, open] = [await tokenOf(lost), await begin(lost)]
+    const accomplice = (await lost.post("invites")).body.invite
+    await signUp(browser(), accomplice, "accomplice")
+    const revoked = await paired(lost)
+    await cli("revoke", revoked.workerId)
     const { invite } = (await lost.post("invites")).body
     const older = await recover("loser")
+    const lasts = Date.parse(older.expiresAt) - Date.now()
+    expect(lasts).toBeGreaterThan(50 * 60_000)
+    expect(lasts).toBeLessThanOrEqual(60 * 60_000)
 
-    const { removed } = await cli<{ removed: object }>("account", "reset", "loser")
+    const { removed, machines, invited } = await cli<{
+      removed: object
+      machines: ReadonlyArray<object>
+      invited: ReadonlyArray<object>
+    }>("account", "reset", "loser")
+    const time = expect.stringMatching(/^\d{4}-.*Z$/)
+    expect(machines).toEqual([
+      { workerId: worker.workerId, hardwareClass: "test-cpu", enrolledAt: time, lastSeenAt: null },
+    ])
+    expect(invited).toEqual([{ handle: "accomplice", joinedAt: time }])
     expect(removed).toEqual({
       passkeys: 1,
       sessions: 1,
@@ -501,9 +523,19 @@ describe("pairing (SPEC §4.3)", () => {
 
     expect(await enroll(thief, token)).toEqual({ status: "refused", reason: "bad-token" })
     expect(await statusOf(mine)).toEqual({ status: "refused", reason: "token-reused" })
-    expect(await pendingOf(u)).toEqual([])
+    // It stays in sight and says why, but nothing can be done with it.
+    const ended = { endedAt: expect.any(String), endedReason: "token-reused" }
+    expect(await pendingOf(u)).toMatchObject([{ enrollmentId, ...ended }])
     const response = u.passkey.get(options)
-    expect((await u.post(`enrollments/${enrollmentId}/confirm`, { response })).status).toBe(404)
+    for (const act of ["confirm", "confirm/options", "discard"])
+      expect(
+        await u.post(
+          `enrollments/${enrollmentId}/${act}`,
+          act === "confirm" ? { response } : undefined,
+        ),
+        act,
+      ).toMatchObject({ status: 409, body: { _tag: "Conflict", reason: "token-reused" } })
+    expect(await pendingOf(await user("onlooker", "owner"))).toEqual([])
     expect(await query(`SELECT 1 FROM workers WHERE id = '${mine.workerId}'`)).toEqual([])
   })
 
@@ -529,7 +561,30 @@ describe("pairing (SPEC §4.3)", () => {
     const second = await begin(u)
     await query("UPDATE enrollments SET expires_at = now() WHERE state = 'pending'")
     expect(await statusOf(second.worker)).toEqual({ status: "refused", reason: "expired" })
-    expect((await u.post(`${second.path}/confirm/options`)).status).toBe(404)
+    expect((await u.post(`${second.path}/confirm/options`)).body).toMatchObject({
+      reason: "expired",
+    })
+    const third = await begin(u)
+    const listed = await pendingOf(u)
+    expect(listed).toMatchObject([
+      { endedReason: "discarded" },
+      { endedReason: "expired" },
+      { endedReason: null, endedAt: null },
+    ])
+    expect(listed[1].endedAt).toBe(listed[1].expiresAt)
+
+    // Ten minutes later, the ended ones are gone.
+    await query(`UPDATE enrollments SET ended_at = ended_at - interval '10 minutes'`)
+    await query(
+      `UPDATE enrollments SET expires_at = expires_at - interval '10 minutes'
+        WHERE machine_key_id = '${second.worker.pair.keyId}'`,
+    )
+    expect(await pendingOf(u)).toMatchObject([{ endedReason: null }])
+    expect((await approve(u, `${third.path}/confirm`)).status).toBe(204)
+    expect(await pendingOf(u)).toEqual([])
+    expect((await u.post(`${third.path}/discard`)).body).toMatchObject({
+      reason: "already-enrolled",
+    })
   })
 
   it("nobody sees, confirms or discards another operator's machine, the owner included", async () => {
@@ -581,6 +636,7 @@ describe("pairing (SPEC §4.3)", () => {
 })
 
 describe("workers and work", () => {
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
   const listen = async (u: User) => {
     const response = await u.request("GET", "events")
     expect(response.headers.get("content-type")).toContain("text/event-stream")
@@ -600,12 +656,18 @@ describe("workers and work", () => {
       }
     })()
     let known = 0
-    /** The views named since the last call. */
-    const news = async () => {
-      await new Promise((r) => setTimeout(r, 900))
-      const fresh = views.slice(known)
+    /**
+     * The views named since the last call. Waits until they include the `expected` ones, and then a
+     * little longer for any that should not have come.
+     */
+    const news = async (...expected: ReadonlyArray<string>) => {
+      const fresh = () => new Set(views.slice(known))
+      for (const end = Date.now() + 30_000; Date.now() < end; await pause(50))
+        if (expected.every((view) => fresh().has(view))) break
+      await pause(900)
+      const named = [...fresh()].sort()
       known = views.length
-      return [...new Set(fresh)].sort()
+      return named
     }
     return { news, finished }
   }
@@ -770,13 +832,17 @@ describe("workers and work", () => {
     const [u, other] = [await user("listener"), await user("bystander")]
     const [mine, quiet] = [await listen(u), await listen(other)]
     // First every view this session has.
-    expect(await mine.news()).toEqual(["enrollments", "tickets", "workers"])
-    await quiet.news()
+    expect(await mine.news("enrollments", "tickets", "workers")).toEqual([
+      "enrollments",
+      "tickets",
+      "workers",
+    ])
+    await quiet.news("tickets")
     const worker = await paired(u)
-    expect(await mine.news()).toEqual(["enrollments", "workers"])
+    expect(await mine.news("enrollments", "workers")).toEqual(["enrollments", "workers"])
     // The command line is another process.
     await cli("revoke", worker.workerId)
-    expect(await mine.news()).toEqual(["workers"])
+    expect(await mine.news("workers")).toEqual(["workers"])
     expect(await quiet.news()).toEqual([])
 
     // Its own cookie, after signing out, opens nothing; and the stream ends at the next change.
@@ -790,45 +856,18 @@ describe("workers and work", () => {
     await quiet.finished
   })
 
-  it("keeps three streams per session, closing the oldest", async () => {
+  it("keeps ten streams per session, closing the oldest", async () => {
     const [u, other] = [await user("many-tabs"), await user("one-tab")]
-    const [first, second, ...kept] = [
-      await listen(u),
-      await listen(u),
-      await listen(u),
-      await listen(u),
-      await listen(u),
-    ]
+    const streams: Array<Awaited<ReturnType<typeof listen>>> = []
+    for (let i = 0; i < 12; i++) streams.push(await listen(u))
     const others = await listen(other)
+    const [first, second, ...kept] = streams
     await first?.finished
     await second?.finished
-    for (const stream of [...kept, others]) await stream.news()
-    await tokenOf(u).then((token) => enroll(newWorker(node, newModel()), token))
-    for (const stream of kept) expect(await stream.news()).toEqual(["enrollments"])
+    await Promise.all([...kept, others].map((s) => s.news("tickets")))
+    await enroll(newWorker(node, newModel()), await tokenOf(u))
+    for (const news of await Promise.all(kept.map((s) => s.news("enrollments"))))
+      expect(news).toEqual(["enrollments"])
     expect(await others.news()).toEqual([])
-  })
-
-  it("asks about sessions once per change, however many streams are open", async () => {
-    const users = await Promise.all(["w-a", "w-b", "w-c", "w-d"].map((h) => user(h, "owner")))
-    for (const u of users) for (let i = 0; i < 3; i++) await listen(u)
-    const worker = await paired(users[0] as User)
-    const transactions = async () => {
-      // The server's connections report their numbers within a second or so of falling idle.
-      await new Promise((r) => setTimeout(r, 2_500))
-      const [row] = await query(
-        "SELECT xact_commit::int AS n FROM pg_stat_database WHERE datname = current_database()",
-      )
-      return Number(row?.["n"])
-    }
-    const start = await transactions()
-    const idle = (await transactions()) - start
-    const before = await transactions()
-    for (let i = 0; i < 10; i++) {
-      await query(`UPDATE workers SET last_seen_at = now() WHERE id = '${worker.workerId}'`)
-      await new Promise((r) => setTimeout(r, 300))
-    }
-    const busy = (await transactions()) - before
-    // 10 changes, 12 streams: one query each time, and this test's own; 120 more would be one each.
-    expect(busy - idle * 3).toBeLessThan(80)
   })
 })

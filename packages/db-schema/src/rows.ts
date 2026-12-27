@@ -109,6 +109,8 @@ export const EnrollmentRow = Schema.Struct({
   state: Schema.Literals(["pending", "confirmed", "discarded", "voided"]),
   requestedAt: Time,
   expiresAt: Time,
+  /** Set when it was discarded or voided. One that expired ended at `expiresAt`. */
+  endedAt: Schema.NullOr(Time),
   assertion: Schema.NullOr(Schema.JsonObject),
 })
 export type EnrollmentRow = typeof EnrollmentRow.Type
