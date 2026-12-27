@@ -103,20 +103,10 @@ const submit = async ({ worker, ticket, model }: Awaited<ReturnType<typeof lease
   return send(worker, "finalize", { envelope: worker.envelope(ticket, body) })
 }
 
-it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)", async () => {
-  const big = () => ({ ...newModel(), maxTokens: LIMITS.tokens, contextSize: LIMITS.tokens })
-  const [other, junk, dense] = [await leased(), await leased(big()), await leased(big())]
-
-  // Tiny values up to the size limit: gigabytes, if they were ever parsed.
-  const honest = run(junk.ticket, junk.model, iso())
-  const [header] = Buffer.from(encodeResult(honest).bytes).toString().split("\n")
-  const start = `${header}\n{"tokens":[`
-  const pairs = Math.floor((LIMITS.resultBytes - start.length - 5) / 3)
-  const hostile = Buffer.from(`${start}${"[],".repeat(pairs)}[]]}\n`)
-  const junkEnvelope = junk.worker.envelope(junk.ticket, honest)
-
-  // As many values as a ticket allows, in a body that passes every check.
-  const legal = run(dense.ticket, dense.model, iso())
+const big = () => ({ ...newModel(), maxTokens: LIMITS.tokens, contextSize: LIMITS.tokens })
+/** As many values as a big model's ticket allows, in a body that passes every check. */
+const slowest = ({ worker, ticket, model }: Awaited<ReturnType<typeof leased>>) => {
+  const legal = run(ticket, model, iso())
   const n = LIMITS.tokens
   const alternatives = Array(5).fill([0, 0])
   const full = {
@@ -130,8 +120,21 @@ it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)"
       },
     })),
   }
-  const { bytes, digest } = encodeResult(full)
-  const denseEnvelope = dense.worker.envelope(dense.ticket, full)
+  return { ...encodeResult(full), envelope: worker.envelope(ticket, full) }
+}
+
+it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)", async () => {
+  const [other, junk, dense] = [await leased(), await leased(big()), await leased(big())]
+
+  // Tiny values up to the size limit: gigabytes, if they were ever parsed.
+  const honest = run(junk.ticket, junk.model, iso())
+  const [header] = Buffer.from(encodeResult(honest).bytes).toString().split("\n")
+  const start = `${header}\n{"tokens":[`
+  const pairs = Math.floor((LIMITS.resultBytes - start.length - 5) / 3)
+  const hostile = Buffer.from(`${start}${"[],".repeat(pairs)}[]]}\n`)
+  const junkEnvelope = junk.worker.envelope(junk.ticket, honest)
+
+  const { bytes, digest, envelope: denseEnvelope } = slowest(dense)
 
   // Everyone's lease is short here, and preparing this took a while.
   const beating = setInterval(() => {
@@ -152,14 +155,14 @@ it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)"
     ).finally(() => {
       running = false
     })
-    let slowest = 0
+    let longest = 0
     while (running) {
       const asked = performance.now()
       expect((await other.beat()).status).toBe(200)
-      slowest = Math.max(slowest, performance.now() - asked)
+      longest = Math.max(longest, performance.now() - asked)
       await wait(0.05)
     }
-    expect(slowest).toBeLessThan(2_000)
+    expect(longest).toBeLessThan(2_000)
     const answers = await attacks
     for (const [i, { status, body }] of answers.entries())
       expect({ status, verdict: body?.verdict }).toEqual({
@@ -171,6 +174,39 @@ it("stays up and answers others while hostile bodies are finalized (SPEC §5.2)"
     clearInterval(beating)
   }
   expect(server?.exitCode).toBeNull()
+})
+
+it("a worker that hangs up on finalize still ends its ticket, after one body", async () => {
+  const attacker = await leased(big())
+  const honest = await leased()
+  const body = slowest(attacker)
+  const keep = setInterval(() => void honest.beat(), 1_000)
+  try {
+    await attacker.beat()
+    await upload(attacker.worker, attacker.ticket, body.digest, Buffer.from(body.bytes))
+    const finalize = (signal?: AbortSignal) =>
+      send(attacker.worker, "finalize", { envelope: body.envelope }, {}, signal)
+
+    const began = performance.now()
+    const hangUp = () =>
+      finalize(AbortSignal.timeout(100)).then(
+        () => "answered",
+        () => "hung up",
+      )
+    expect(await hangUp()).toBe("hung up")
+    const waited = submit(honest).then((answer) => ({ answer, ms: performance.now() - began }))
+    // Heartbeats keep the lease, and say when the ticket has ended.
+    while ((await attacker.beat()).status === 200) await Promise.all([hangUp(), hangUp()])
+    const oneBody = performance.now() - began
+
+    const { answer, ms } = await waited
+    expect(answer.body).toMatchObject({ verdict: "accepted" })
+    expect(ms).toBeLessThan(oneBody + 1_000)
+    expect((await finalize()).body).toMatchObject({ verdict: "accepted" })
+    expect(await cli("usage", attacker.jobId)).toMatchObject([{ outcome: "accepted" }])
+  } finally {
+    clearInterval(keep)
+  }
 })
 
 it("a restart longer than a lease costs no worker its ticket (SPEC §5.5)", async () => {

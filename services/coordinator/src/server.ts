@@ -17,7 +17,7 @@ import { ByteSize, Config, Effect, Layer, Schedule, Schema } from "effect"
 import { HttpIncomingMessage, HttpRouter } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { SqlClient } from "effect/sql"
-import { boundsOf, finalize } from "./intake.ts"
+import { boundsOf, finalize, Intake } from "./intake.ts"
 import { CoordinatorKey, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 import { heartbeat, lockLiveTicket, modelSpecOf, release, sweep, ticketFor } from "./tickets.ts"
@@ -127,6 +127,7 @@ export const layerServer = Layer.merge(
   }),
   Sweeper,
 ).pipe(
+  Layer.provide(Intake.layer),
   Layer.provideMerge(
     NodeHttpServer.layerConfig(() => createServer(), {
       host: Config.NonEmptyString("HOST").pipe(Config.withDefault("127.0.0.1")),
