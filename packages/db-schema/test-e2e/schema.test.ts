@@ -4,6 +4,7 @@ import { assert, expect, layer } from "@effect/vitest"
 import {
   digestOf,
   generateKeyPair,
+  hardwareIdOf,
   type LogEntry,
   type LogEvent,
   nextLogEntry,
@@ -15,7 +16,15 @@ import {
 } from "@schwartz/contracts"
 import { fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { Effect, Schema } from "effect"
-import { JobRow, LogEntryRow, migrate, TicketRow, UsageRecordRow } from "../src/index.ts"
+import {
+  EnrollmentRow,
+  JobRow,
+  LogEntryRow,
+  migrate,
+  PasskeyRow,
+  TicketRow,
+  UsageRecordRow,
+} from "../src/index.ts"
 import { layerTestDatabase } from "../src/testing.ts"
 
 const at = "2027-01-02T03:04:05.678Z"
@@ -197,6 +206,76 @@ layer(layerTestDatabase)("migration 1", (it) => {
       yield* sql`UPDATE tickets SET state = 'expired', ended_at = now() WHERE id = ${ticket.ticketId}`
       expect(yield* refused(addTicket(job, otherWorker, 1))).toContain("tickets_job_id_attempt_key")
       yield* addTicket(job, worker, 2)
+    }),
+  )
+
+  it.effect("admits one request per enrollment token, for the token's operator (SPEC §4.3)", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      const [{ operatorId }, other] = [yield* addWorker, yield* addWorker]
+      const tokenSha = hex()
+      yield* sql`INSERT INTO enrollment_tokens ${sql.insert({ tokenSha, operatorId, createdAt: at, expiresAt: at })}`
+      const { publicKey, keyId } = generateKeyPair()
+      const hardwareProfile = { chip: "c", cpuCores: 1, memoryBytes: 1, gpus: [], os: "o" }
+      const machine = {
+        machinePublicKey: publicKey,
+        machineKeyId: keyId,
+        platform: "linux",
+        hardwareProfile,
+        hardwareId: hardwareIdOf(hardwareProfile),
+        hardwareClass: "h",
+        workerBuild: hex(),
+      }
+      const insert = (over: object) =>
+        sql`INSERT INTO enrollments ${sql.insert({
+          id: randomUUID(),
+          tokenSha,
+          operatorId,
+          machine: sql.json(machine),
+          address: "127.0.0.1",
+          requestedAt: at,
+          expiresAt: at,
+          ...over,
+        })} RETURNING *`
+      expect(yield* refused(insert({ operatorId: other.operatorId }))).toContain("foreign key")
+      const [inserted] = yield* insert({})
+      const row = yield* Schema.decodeUnknownEffect(EnrollmentRow)(inserted)
+      expect(row).toMatchObject({ machineKeyId: keyId, machine, state: "pending" })
+      expect(yield* refused(insert({}))).toContain("enrollments_token_sha_key")
+      expect(yield* refused(sql`UPDATE enrollments SET state = 'confirmed'`)).toContain(
+        "check constraint",
+      )
+    }),
+  )
+
+  it.effect("reads a passkey back, and keeps owner invites off the console (SPEC §4.2)", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      const { operatorId } = yield* addWorker
+      const passkey = {
+        credentialId: "credential",
+        operatorId,
+        publicKey: new Uint8Array([1, 2, 255]),
+        counter: 2n ** 32n - 1n,
+        transports: ["internal", "hybrid"],
+        createdAt: at,
+      }
+      const [inserted] = yield* sql`INSERT INTO passkeys ${sql.insert(passkey)} RETURNING *`
+      const row = yield* Schema.decodeUnknownEffect(PasskeyRow)(inserted)
+      expect({ ...row, publicKey: Uint8Array.from(row.publicKey) }).toEqual({
+        ...passkey,
+        createdAt: new Date(at),
+      })
+      const invite = (createdBy: string | null) =>
+        sql`INSERT INTO invites ${sql.insert({
+          tokenSha: hex(),
+          role: "owner",
+          createdBy,
+          createdAt: at,
+          expiresAt: at,
+        })}`
+      yield* invite(null)
+      expect(yield* refused(invite(operatorId))).toContain("check constraint")
     }),
   )
 

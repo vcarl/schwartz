@@ -1,0 +1,150 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --fg: #1a1a1a;
+  --muted: #4d4d4d;
+  --line: #8a8a8a;
+  --accent: #0b4fbf;
+  --danger: #a30d0d;
+  --card: #f2f4f8;
+  --banner: #fff1c2;
+  font:
+    16px / 1.5 system-ui,
+    sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121316;
+    --fg: #ececec;
+    --muted: #b8b8b8;
+    --line: #7a7a7a;
+    --accent: #8ab4ff;
+    --danger: #ff9a9a;
+    --card: #1e2128;
+    --banner: #4a3b00;
+  }
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--line);
+}
+nav a {
+  margin-right: 1rem;
+  color: var(--accent);
+}
+nav a[aria-current="page"] {
+  color: var(--fg);
+  font-weight: 700;
+}
+main {
+  padding: 0 1rem 2rem;
+  max-width: 70rem;
+}
+h1:focus {
+  outline: none;
+}
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.25rem 0.75rem;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+button.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+label {
+  display: block;
+  margin: 0.5rem 0;
+}
+label input,
+label textarea {
+  display: block;
+  width: 100%;
+  max-width: 40rem;
+  box-sizing: border-box;
+  margin-top: 0.25rem;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+th,
+td {
+  border-bottom: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.5rem 1rem;
+  margin: 0.5rem 0;
+}
+.words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 2rem;
+  font-size: 2rem;
+  font-weight: 700;
+  padding: 0;
+  margin: 0.5rem 0;
+  list-style-position: inside;
+}
+.problem {
+  color: var(--danger);
+  font-weight: 600;
+}
+.hint {
+  color: var(--muted);
+}
+.ask {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.banner {
+  background: var(--banner);
+  margin: 0;
+  padding: 0.5rem 1rem;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.warning {
+  border: 3px solid var(--danger);
+}
+.warning strong {
+  color: var(--danger);
+}

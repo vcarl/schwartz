@@ -6,15 +6,14 @@ import {
   Digest,
   decodeStrict,
   digestOf,
-  type EnrollmentRecord,
   EnrollmentRequest,
   Handle,
   LIMITS,
   ModelSpec,
-  signObject,
   verifyObject,
   workerIdOf,
 } from "@schwartz/contracts"
+import type { Role } from "@schwartz/contracts/console"
 import { JobFile } from "@schwartz/contracts/job-file"
 import {
   GradeRow,
@@ -24,11 +23,13 @@ import {
   UsageRecordRow,
   WorkerRow,
 } from "@schwartz/db-schema"
-import { Effect, FileSystem, Schema } from "effect"
+import { Effect, FileSystem, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { admitWorker, machineOf } from "./enrollment.ts"
 import { appendLog, requireLoggedKey } from "./log.ts"
-import { CoordinatorKey, iso, now, OwnerError } from "./node.ts"
+import { CoordinatorKey, configuredOrigin, iso, now, OwnerError } from "./node.ts"
 import { nonEmpty, rowsOf } from "./sql.ts"
+import { newToken, shaOf } from "./token.ts"
 
 const readJson = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, path: string) =>
   Effect.gen(function* () {
@@ -41,62 +42,61 @@ const readJson = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, path: 
     return yield* decodeStrict(schema)(json)
   })
 
-/** The owner vouches for the operator and the machine: M0 has no identity proof or pairing. */
+/** The owner vouches for the operator and the machine, so nobody confirms the words (SPEC §4.3). */
 export const enroll = Effect.fnUntraced(function* (path: string, handleInput: string) {
   const sql = yield* SqlClient.SqlClient
   const key = yield* CoordinatorKey
   yield* requireLoggedKey
-  const operatorHandle = yield* decodeStrict(Handle)(handleInput)
+  const handle = yield* decodeStrict(Handle)(handleInput)
   const request = yield* readJson(EnrollmentRequest, path)
   if (!verifyObject(request.machinePublicKey, request))
     return yield* new OwnerError({ message: "the request's signature does not verify" })
   if (request.node !== key.keyId)
     return yield* new OwnerError({ message: "the request is for another node" })
-
-  const {
-    kind: _kind,
-    node: _node,
-    signedAt: _signedAt,
-    signature: _signature,
-    ...machine
-  } = request
-  const enrolledAt = iso(yield* now)
-  const record: EnrollmentRecord = signObject(key, {
-    kind: "enrollment",
-    workerId: workerIdOf(request.machineKeyId),
-    operatorHandle,
-    ...machine,
-    attestation: { tier: "none" },
-    fingerprintWords: null,
-    calibration: null,
-    operatorApproval: null,
-    enrolledAt,
-    coordinatorKeyId: key.keyId,
-  })
-  yield* sql.withTransaction(
+  return yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`INSERT INTO operators ${sql.insert({
         id: randomUUID(),
-        handle: operatorHandle,
-        admittedAt: enrolledAt,
+        handle,
+        admittedAt: iso(yield* now),
       })} ON CONFLICT (handle) DO NOTHING`
       const [operator] = yield* rowsOf(OperatorRow)(
-        sql`SELECT * FROM operators WHERE handle = ${operatorHandle}`,
+        sql`SELECT * FROM operators WHERE handle = ${handle}`,
       )
       if (operator === undefined) return yield* Effect.die("operator was not stored")
-      const added = yield* sql`INSERT INTO workers ${sql.insert({
-        id: record.workerId,
-        operatorId: operator.id,
-        machineKeyId: record.machineKeyId,
-        supplierAccount: operatorHandle,
-        enrollment: JSON.stringify(record),
-      })} ON CONFLICT DO NOTHING RETURNING id`
-      if (added.length === 0)
-        return yield* new OwnerError({ message: `worker ${record.workerId} is already enrolled` })
-      yield* appendLog({ type: "worker-enrolled", payload: record })
+      const record = yield* admitWorker(machineOf(request), operator, null)
+      return (
+        record ??
+        (yield* new OwnerError({
+          message: `worker ${workerIdOf(request.machineKeyId)} is already enrolled`,
+        }))
+      )
     }),
   )
-  return record
+})
+
+const INVITE_MS = 7 * 24 * 3600 * 1_000
+/** An invite to an existing account is full access to it, so it is short-lived (SPEC §4.3). */
+const RECOVERY_MS = 3600 * 1_000
+
+/** An invite is shown once, here; only its digest is kept (SPEC §4.2). */
+export const createInvite = Effect.fnUntraced(function* (
+  role: Role,
+  from: { readonly createdBy?: string; readonly forOperator?: string } = {},
+) {
+  const sql = yield* SqlClient.SqlClient
+  const invite = newToken()
+  const at = yield* now
+  const expiresAt = iso(at + (from.forOperator === undefined ? INVITE_MS : RECOVERY_MS))
+  yield* sql`INSERT INTO invites ${sql.insert({
+    tokenSha: shaOf(invite),
+    role,
+    createdBy: from.createdBy ?? null,
+    forOperator: from.forOperator ?? null,
+    createdAt: iso(at),
+    expiresAt,
+  })}`
+  return { invite, expiresAt }
 })
 
 /** The key is refused from now on. A ticket it holds runs out by itself. */
@@ -113,6 +113,87 @@ export const revoke = Effect.fnUntraced(function* (workerId: string) {
       const revoked = { workerId, machineKeyId: worker.machineKeyId }
       yield* appendLog({ type: "key-revoked", payload: revoked })
       return revoked
+    }),
+  )
+})
+
+const accountOf = Effect.fnUntraced(function* (handle: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [account] = yield* rowsOf(OperatorRow)(
+    sql`SELECT * FROM operators WHERE handle = ${handle} FOR UPDATE`,
+  )
+  return account ?? (yield* new OwnerError({ message: `no account ${handle}` }))
+})
+
+/**
+ * For the command line, the only place an owner can be invited. Give `role` for a new account, or
+ * `handle` to add a passkey to that one (SPEC §4.3).
+ */
+export const inviteWithLink = Effect.fnUntraced(function* (
+  newRole: Option.Option<Role>,
+  handle: Option.Option<string>,
+) {
+  if (Option.isSome(newRole) === Option.isSome(handle))
+    return yield* new OwnerError({ message: "give either --role or --for" })
+  const { origin } = yield* configuredOrigin
+  const account = Option.isSome(handle) ? yield* accountOf(handle.value) : null
+  const role = account?.role ?? Option.getOrThrow(newRole)
+  const { invite: token, expiresAt } = yield* createInvite(
+    role,
+    account === null ? {} : { forOperator: account.id },
+  )
+  const link = `${origin}/#/sign-up/${token}`
+  return { token, link, expiresAt, role, ...(account === null ? {} : { handle: account.handle }) }
+})
+
+/**
+ * Shuts everyone out of an account, for a lost or stolen passkey (SPEC §4.3): its passkeys and
+ * sessions, and whatever they could have left open. Its machines and the accounts it invited stay,
+ * and are listed: a thief may have added some, which only the owner can tell.
+ */
+export const resetAccount = Effect.fnUntraced(function* (handle: string) {
+  const sql = yield* SqlClient.SqlClient
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const { id } = yield* accountOf(handle)
+      // Passkeys first: a sign-in that holds one ends before its session is looked for.
+      const passkeys = yield* sql`DELETE FROM passkeys WHERE operator_id = ${id} RETURNING 1`
+      const sessions = yield* sql`DELETE FROM sessions WHERE operator_id = ${id} RETURNING 1`
+      const tokens = yield* sql`DELETE FROM enrollment_tokens
+        WHERE operator_id = ${id} AND used_at IS NULL RETURNING 1`
+      const pending =
+        yield* sql`UPDATE enrollments SET state = 'discarded', ended_at = ${iso(yield* now)}
+        WHERE operator_id = ${id} AND state = 'pending' RETURNING 1`
+      const invites = yield* sql`DELETE FROM invites
+        WHERE (created_by = ${id} OR for_operator = ${id}) AND used_by IS NULL RETURNING 1`
+      const machines = yield* rowsOf(WorkerRow)(
+        sql`SELECT * FROM workers WHERE operator_id = ${id} AND revoked_at IS NULL
+          ORDER BY enrollment->>'enrolledAt'`,
+      )
+      const invited = yield* rowsOf(OperatorRow)(
+        sql`SELECT o.* FROM invites i JOIN operators o ON o.id = i.used_by
+          WHERE i.created_by = ${id} ORDER BY o.admitted_at`,
+      )
+      return {
+        handle,
+        machines: machines.map((w) => ({
+          workerId: w.id,
+          hardwareClass: w.enrollment.hardwareClass,
+          enrolledAt: w.enrollment.enrolledAt,
+          lastSeenAt: w.lastSeenAt?.toISOString() ?? null,
+        })),
+        invited: invited.map((o) => ({
+          handle: o.handle,
+          joinedAt: o.admittedAt.toISOString(),
+        })),
+        removed: {
+          passkeys: passkeys.length,
+          sessions: sessions.length,
+          enrollmentTokens: tokens.length,
+          pendingMachines: pending.length,
+          invites: invites.length,
+        },
+      }
     }),
   )
 })

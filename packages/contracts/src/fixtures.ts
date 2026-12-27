@@ -21,6 +21,7 @@ export const fakeModelSpec: ModelSpec = {
   kind: "model-spec",
   name: "fake-model",
   weightsDigests: [named("weights")],
+  weightsSources: [],
   runtimeFamily: FAKE_RUNTIME.family,
   runtimeBuilds: [FAKE_RUNTIME.artifactDigest],
   chatTemplateDigest: named("chat template"),

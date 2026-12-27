@@ -4,7 +4,9 @@ import { digestOf } from "./canonical.ts"
 import { keyIdOf, workerIdOf } from "./keys.ts"
 import {
   Digest,
+  FingerprintWords,
   Handle,
+  HardwareProfile,
   KeyId,
   Label,
   ListOf,
@@ -13,18 +15,10 @@ import {
   PublicKey,
   Signature,
   Timestamp,
+  Token,
   WorkerId,
 } from "./primitives.ts"
-
-export const HardwareProfile = Schema.Struct({
-  chip: Label(128),
-  cpuCores: PositiveInt,
-  memoryBytes: PositiveInt,
-  /** Null when the runtime uses the CPU, or memory shared with it. */
-  gpu: Schema.NullOr(Schema.Struct({ model: Label(128), memoryBytes: PositiveInt })),
-  os: Label(64),
-})
-export type HardwareProfile = typeof HardwareProfile.Type
+import { fingerprintWordsOf } from "./words.ts"
 
 /**
  * Changes when the probed hardware does, which requires re-enrollment (SPEC §4.3). The OS version
@@ -54,10 +48,12 @@ const derivedIdsMatch = (m: {
     hardwareIdOf(m.hardwareProfile) === m.hardwareId) ||
   "Expected ids derived from the key and hardware profile"
 
-/** Signed by the machine key. The owner passes it to the coordinator by hand in M0. */
+/** Signed by the machine key. */
 export const EnrollmentRequest = Schema.Struct({
   kind: Schema.Literal("enrollment-request"),
   node: KeyId,
+  /** From the operator's console. Null only in a request the owner enrolls by hand. */
+  token: Schema.NullOr(Token),
   ...machine,
   signedAt: Timestamp,
   signature: Signature,
@@ -71,18 +67,63 @@ export const EnrollmentRecord = Schema.Struct({
   operatorHandle: Handle,
   ...machine,
   attestation: Schema.Struct({ tier: Schema.Literal("none") }),
-  /** Null until the pairing ceremony and calibration exist: nobody compared or measured anything. */
-  fingerprintWords: Schema.Null,
+  fingerprintWords: FingerprintWords,
+  /** Null until calibration jobs exist. */
   calibration: Schema.Null,
-  operatorApproval: Schema.Null,
+  /**
+   * Digest of the passkey assertion that confirmed the words. Null when the owner enrolled the
+   * machine by hand, so nobody compared them.
+   */
+  operatorApproval: Schema.NullOr(Digest),
   enrolledAt: Timestamp,
   coordinatorKeyId: KeyId,
   signature: Signature,
 }).check(
   Schema.makeFilter(derivedIdsMatch),
   Schema.makeFilter((r) => r.workerId === workerIdOf(r.machineKeyId)),
+  Schema.makeFilter(
+    (r) =>
+      r.fingerprintWords.join() === fingerprintWordsOf(r.machineKeyId).join() ||
+      "Expected the words of the machine key",
+  ),
 )
 export type EnrollmentRecord = typeof EnrollmentRecord.Type
+
+/** Where a machine's enrollment stands (SPEC §4.3). */
+export const EnrollmentStatus = Schema.Union([
+  /** Waiting for the operator, who compares these words with the console's. */
+  Schema.Struct({
+    status: Schema.Literal("pending"),
+    fingerprintWords: FingerprintWords,
+    expiresAt: Timestamp,
+  }),
+  Schema.Struct({ status: Schema.Literal("enrolled"), record: EnrollmentRecord }),
+  /** Final. The operator needs a new token. */
+  Schema.Struct({
+    status: Schema.Literal("refused"),
+    reason: Schema.Literals([
+      /** Unknown, expired or used before. Nothing says which. */
+      "bad-token",
+      /** A second request came with the same token. */
+      "token-reused",
+      "discarded",
+      /** Nobody confirmed the words in time. */
+      "expired",
+    ]),
+  }),
+])
+export type EnrollmentStatus = typeof EnrollmentStatus.Type
+
+/**
+ * The arguments that pair a machine, as the console shows them and `worker` takes them. Each value
+ * is joined with `=`, since a token may start with a dash.
+ */
+export const enrollArguments = (pairing: {
+  readonly coordinatorUrl: string
+  readonly coordinatorPublicKey: string
+  readonly token: string
+}): string =>
+  `enroll --coordinator=${pairing.coordinatorUrl} --coordinator-key=${pairing.coordinatorPublicKey} --token=${pairing.token}`
 
 /** A worker's current claim of what it offers, signed by its machine key. */
 export const Advertisement = Schema.Struct({

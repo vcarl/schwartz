@@ -146,23 +146,24 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 4.2 Operator identity proofing
 
-- Signup requires an invite code from the owner and a passkey.
+- Signup requires an invite code from the owner and a passkey. An invite is 128 random bits, works once, lasts 7 days and carries a role: `operator`, or `owner` for an invite made on the coordinator's command line.
 - Before a first enrollment the operator completes one identity check with the proofing provider (Stripe Identity). The coordinator stores the provider's verification id, the outcome, the time, and `identityHash = HMAC(networkSecret, normalized legal name ‖ date of birth ‖ document country)`. It stores no document image, number or address.
 - An account whose `identityHash` matches another live or revoked operator is refused and logged.
 - The operator chooses a public handle (no `@`, unique). Only the handle is published; the verified legal identity stays private and is what revocation acts on. Operators are pseudonymous to the public.
 
 ### 4.3 Passkeys and hardware-bound machine keys
 
-- **Passkeys** sign the operator in, with user verification, and approve exactly three things: enrollment, revocation of their own keys, and changes to account identity. They never approve individual jobs.
+- **Passkeys** sign the operator in, with user verification, and approve exactly three things: enrollment, revocation of their own keys, and changes to account identity. They never approve individual jobs. An account may hold several passkeys. If one is lost or stolen, the owner can remove an account's passkeys and end its sessions, and issue an invite, valid for one hour, that adds a new passkey to the same account; both are command-line actions. The reset lists the machines the account enrolled and the accounts it invited, so that the owner can revoke or reset any that a thief added.
 - **Machine keys** are P-256 and never leave the hardware:
-  - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4).
+  - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4). A Mac may also run the command-line worker, with a key file as on Linux; it is then **unattested**, labelled so everywhere, and treated exactly like an unattested Linux worker.
   - **Linux:** a TPM 2.0 resident key where a TPM exists, else a key file readable only by the daemon's user. The network cannot tell these apart in v1, so every Linux worker is **unattested**: admitted at that tier with the 10% recheck floor (§4.9).
+  - **Windows:** a Windows machine runs the Linux worker under WSL2 and enrolls as a Linux worker. There is no native Windows worker.
 - **Attestation tier** is a recorded, published property of each worker: `apple` or `none`. It is a trust label: it sets the recheck floor (4.10) and can be required by a model spec or job.
 - **Enrollment (headless-safe pairing).** Pairing always starts in the operator's signed-in session; the machine never presents a code for someone else to approve.
-  1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line.
-  2. On the machine (over SSH for a headless box, or in the Mac app), the operator runs the worker with that token. The worker creates its machine key, probes hardware, and posts an enrollment request signed by the machine key: token, public key, hardware profile, platform, worker build digest, and on macOS an App Attest attestation over the request's digest.
+  1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line, which also carries the coordinator's URL and public key; the worker saves both, so nothing else needs configuring.
+  2. On the machine (over SSH for a headless box, or in the Mac app), the operator runs the worker with that token. The worker creates its machine key, probes hardware, and posts an enrollment request signed by the machine key, then waits for the outcome: token, public key, hardware profile, platform, worker build digest, and on macOS an App Attest attestation over the request's digest.
   3. The coordinator consumes the token (one try; a second request with it voids the enrollment), verifies the signature and attestation, and pushes the pending worker to the console over its live stream.
-  4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the IP's coarse location.
+  4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the network address the request came from.
   5. The operator confirms the words match with a passkey assertion. Only then is the worker enrolled and logged. A mismatch or a 10-minute lapse discards it.
 - Why this is safe: a stolen token lets an attacker submit their own key, but the operator sees the attacker's fingerprint, not their machine's, and does not confirm. A phisher cannot send the operator a code to approve, because approval only ever follows a token the operator generated.
 - **Re-enrollment** happens on hardware change, key loss or app reinstall. A worker whose probed hardware differs from its enrolled profile is refused tickets until re-enrolled.
@@ -309,7 +310,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 ### 5.2 Trust boundaries
 
 1. **Worker → coordinator.** Everything a worker sends is hostile input: decoded with strict schemas, size-limited, checked against the ticket and registry. Workers have outbound HTTPS only; no inbound port.
-2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, checks the bytes it read and writes those same bytes to their content address, so a later overwrite of the upload changes nothing. Workers read inputs only through presigned GET URLs. Nothing under `incoming/` is ever served.
+2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, checks the bytes it read and writes those same bytes to their content address, so a later overwrite of the upload changes nothing. Workers read inputs only through presigned GET URLs. A worker does not let a node steer it into its operator's network: it talks to the coordinator and to storage only over HTTPS, follows no redirect from storage, and refuses a storage or weights address that is private, loopback, link-local or in the shared range 100.64.0.0/10. The exceptions: a coordinator that is itself on such an address may name others of the same kind, and a coordinator on localhost may use plain HTTP. Nothing under `incoming/` is ever served.
 3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback. A grade is written only when the answer's code started, its whole output was received, and the container runtime confirms that it ended by itself or at one of the sandbox's own limits. A failure before the code starts is an outage: it is retried for as long as it lasts and never counts against the answer. A failure after that is retried, and becomes a `scorer_error` grade after 5 tries.
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
@@ -337,7 +338,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 2. **Expansion.** The coordinator expands `release × active model specs × challenges` into jobs, each with the release's sample count and coordinator-chosen seeds, and adds canaries.
 3. **Matching.** A worker polls. The coordinator picks a queued job whose model spec the worker advertises as held, whose runtime build the worker has, whose memory fits, and whose attestation requirement the worker meets, preferring operators and regions under-represented for that cell.
 4. **Ticket.** The coordinator records the lease and returns a signed ticket. A Mac worker asserts over it.
-5. **Inputs.** The worker fetches input blobs by digest from the artifact store and verifies each hash. If the weights are not on disk, it downloads them from the source named in the model spec and verifies their digest before loading.
+5. **Inputs.** The worker fetches input blobs by digest from the artifact store and verifies each hash. If the weights are not on disk, it downloads them from a source named in the model spec (an HTTPS URL and size per weights file) and verifies their digest before loading. A download resumes after an interruption, checks free disk space first, and only covers specs the operator chose.
 6. **Execution.** The worker boots the runtime build, verifies the chat template digest, runs every input × sample, heartbeating, appending executions to an open result it can resume after a crash under the same ticket.
 7. **Seal and submit.** It seals the result (content-addressed), builds and signs the envelope, asks for a presigned URL, uploads, and calls finalize.
 8. **Intake.** The coordinator runs §5.3 and returns a signed receipt; the receipt is logged.
@@ -460,7 +461,7 @@ Grades, recheck outcomes and withdrawals are later log entries that reference th
 | `fingerprintWords` | The six words both sides compared |
 | `platform` | `macos` or `linux` |
 | `attestation` | `{ tier: "apple", appAttestKeyId, attestationDigest, appId }` or `{ tier: "none" }` |
-| `hardwareProfile`, `hardwareId`, `hardwareClass` | As probed (by the app on Macs) |
+| `hardwareProfile`, `hardwareId`, `hardwareClass` | As probed (by the app on Macs); the profile lists each GPU, sorted by model then memory |
 | `workerBuild` | Mac app or Linux image digest, on the manifest |
 | `calibration` | Digest of the calibration result |
 | `operatorApproval` | Digest of the passkey assertion that confirmed the fingerprint |
@@ -508,6 +509,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 | `heartbeat` | `ticketDigest`, `progress` (executions done) | The new lease deadline |
 | `release` | `ticketDigest`, `reason` | Nothing |
 | `upload` | `ticketDigest`, `resultDigest`, `size` | A presigned PUT URL for one object of that size under `incoming/` |
+| `models` | `runtimeBuilds` (digests it holds) | The model specs this worker could serve on its runtime builds, each with its sources and total size |
 | `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
 ## 7. The eval workload
@@ -525,7 +527,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 
 - **Cell** = (model spec, challenge, release). **One eval job is one cell**: every item of the challenge × the release's sample count, plus canaries.
 - A **complete result** holds every item and sample of its cell. An incomplete result never counts; failures inside a complete result (errors, malformed output, timeouts) are score 0, never filtered out.
-- The **eval verifier** grades every execution under the release's scorer digest at its current eval version. Format flaws earn 0.75. No LLM judge. Code-executing scorers run in the grading sandbox.
+- The **eval verifier** grades every execution under the release's scorer digest at its current eval version. Format flaws earn 0.75. No LLM judge. Code-executing scorers run in the grading sandbox. A run that exceeds its time limit is run once more before it is graded, because a paused host looks the same as slow code. Grading one result yields to others after 60 seconds and continues later, so no result can hold up the rest.
 - **Errata**: a scorer erratum makes the verifier re-grade all stored results under the new scorer digest and rebuild snapshots; no job is re-dispatched. An input erratum invalidates the affected cells' results for the new eval version and re-queues those jobs.
 - **Grading never trusts the worker.** Workers have no scorer code and no expected answers, and the result schema has no score field.
 
@@ -546,7 +548,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 4. They press *Add machine*, run the shown command on the machine (the Mac app accepts the token by link), and wait.
 5. The console shows the pending machine: six fingerprint words, hardware summary, platform, attestation tier. The machine's terminal or app window shows six words. They compare and confirm with their passkey.
 6. The worker runs its calibration job. On success it becomes `probation` and listed; the console shows its advertisement and which model specs it can serve and lacks weights for, with the download size of each. The worker downloads weights for specs the operator ticks, verifying digests.
-7. The worker starts polling. The operator can set availability windows or drain it from the console or the app.
+7. The worker starts polling. The operator can set availability windows or drain it from the console or the app. A drained worker finishes its current ticket and gets no new one until it is resumed.
 
 ### 8.2 Dispatch
 

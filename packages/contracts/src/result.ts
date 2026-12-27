@@ -8,11 +8,11 @@ import {
   digestBytes,
   pauseAfter,
 } from "./canonical.ts"
-import { HardwareProfile } from "./enrollment.ts"
 import {
   Count,
   Digest,
   DigestList,
+  HardwareProfile,
   KeyId,
   LIMITS,
   ListOf,

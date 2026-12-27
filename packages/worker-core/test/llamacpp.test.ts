@@ -1,7 +1,9 @@
 /** The llama.cpp runtime against the stand-in server; no model runs. */
 import { spawn } from "node:child_process"
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -28,13 +30,14 @@ import {
   addModelSpec,
   addWeights,
   buildDigest,
+  ggufSet,
   llamacppRuntimeLayer,
   maxBodySize,
   Runtime,
   readGgufHeader,
   runOnce,
 } from "../src/index.ts"
-import { listedBackend, withdrawalMs } from "../src/llamacpp.ts"
+import { listedDevices, withdrawalMs } from "../src/llamacpp.ts"
 import { lockHome } from "../src/lock.ts"
 import { startServer } from "../src/supervisor.ts"
 import { installStandIn, STAND_IN_TEMPLATE, standInGguf } from "../src/testing/index.ts"
@@ -140,6 +143,54 @@ it("advertises only specs whose weights are held and whose build matches", async
   // Hard link: the cache takes no space.
   const cached = join(home, "weights", modelSpec.weightsDigests[0] ?? "")
   expect(statSync(cached).ino).toBe(statSync(standIn.weightsFile).ino)
+})
+
+it("runs a model split over several files, and refuses an incomplete set", async () => {
+  const dir = temp()
+  const names = [1, 2, 3].map((n) => join(dir, `big-0000${n}-of-00003.gguf`))
+  names.forEach((name, no) => {
+    writeFileSync(name, standInGguf(undefined, { no, count: 3 }))
+  })
+  const files = ggufSet(names[0] ?? "")
+  expect(files).toEqual(names)
+  expect(() => ggufSet(names[1] ?? "")).toThrow(/first file/)
+  expect(() => ggufSet(join(dir, "big-00001-of-00004.gguf"))).toThrow(/00001-of-00004.*missing/)
+
+  const home = temp()
+  const digests: Array<string> = []
+  for (const file of files) digests.push(await addWeights(home, file))
+  const { layer, modelSpec } = await setUp(home)
+  // The spec may name them in any order; the header records that order (intake check 5).
+  const split = { ...modelSpec, weightsDigests: [...digests].reverse() }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* Runtime
+      const loaded = yield* runtime.load(split)
+      expect(loaded.weightsDigests).toEqual(split.weightsDigests)
+      expect((yield* runtime.complete(ask(split, "Repeat this word: plum"))).output).toBe("plum")
+      const incomplete = { ...split, weightsDigests: digests.slice(0, 2) }
+      expect(yield* Effect.flip(runtime.load(incomplete))).toMatchObject({
+        message: "the weights are not one complete set of GGUF files",
+        mismatch: true,
+      })
+    }).pipe(Effect.provide(layer)),
+  )
+})
+
+it("copies weights for a container, where the file is on another disk", async () => {
+  const home = temp()
+  const { weightsFile } = await installStandIn(temp())
+  const digest = await addWeights(home, weightsFile, true)
+  expect(readFileSync(join(home, "weights", digest)).equals(readFileSync(weightsFile))).toBe(true)
+  expect(lstatSync(join(home, "weights", digest)).isSymbolicLink()).toBe(false)
+})
+
+it("says how to make an unreadable file readable", async () => {
+  const { weightsFile } = await installStandIn(temp())
+  chmodSync(weightsFile, 0)
+  const said = /stand-in.gguf cannot be read by the worker.*chmod a\+r/
+  await expect(addWeights(temp(), weightsFile, true)).rejects.toThrow(said)
+  await expect(addModelSpec(temp(), weightsFile)).rejects.toThrow(said)
 })
 
 it("refuses weights that changed in the cache (SPEC §5.6)", async () => {
@@ -426,10 +477,19 @@ it("reads a GGUF header without a runtime, and refuses a cut one", () => {
   expect(() => readGgufHeader(path)).toThrow(/cut short/)
 })
 
-it("reads the backend from llama-server's device list", () => {
-  const list = (line: string) => listedBackend(`Available devices:\n${line}\n`)
-  expect(list("  MTL0: Apple M4 Max (49152 MiB, 49151 MiB free)")).toBe("metal")
-  expect(list("  CUDA0: NVIDIA GB10 (122502 MiB, 119000 MiB free)")).toBe("cuda")
-  expect(list("  Vulkan0: llvmpipe (LLVM 20) (1024 MiB, 1024 MiB free)")).toBe("cpu")
-  expect(list("  (none)")).toBe("cpu")
+it("reads the GPUs from llama-server's device list", () => {
+  const list = (line: string) => listedDevices(`Available devices:\n${line}\n`)
+  expect(list("  MTL0: Example Chip (49152 MiB, 49151 MiB free)")).toEqual([
+    { backend: "metal", name: "Example Chip" },
+  ])
+  expect(
+    list(
+      "  CUDA0: NVIDIA A (24000 MiB, 23000 MiB free)\n  CUDA1: NVIDIA A (24000 MiB, 1 MiB free)",
+    ),
+  ).toEqual([
+    { backend: "cuda", name: "NVIDIA A" },
+    { backend: "cuda", name: "NVIDIA A" },
+  ])
+  expect(list("  Vulkan0: llvmpipe (LLVM 20) (1024 MiB, 1024 MiB free)")).toEqual([])
+  expect(list("  (none)")).toEqual([])
 })

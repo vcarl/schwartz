@@ -14,7 +14,7 @@
     "boundaries": "node tools/boundaries/src/main.ts",
     "typecheck": "nx run-many -t typecheck",
     "test": "nx run-many -t test",
-    "e2e": "nx run-many -t e2e",
+    "e2e": "nx run-many -t e2e --parallel=1",
     "demo": "node tools/e2e/src/demo.ts",
     "smoke": "node tools/e2e/src/smoke.ts"
   },

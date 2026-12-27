@@ -12,7 +12,9 @@ import {
   addModel,
   addRuntime,
   enroll,
+  inviteWithLink,
   requeueJob,
+  resetAccount,
   revoke,
   showJob,
   usageOf,
@@ -49,6 +51,13 @@ const key = Effect.provide(CoordinatorKey.layer)
 const file = (name: string) => ({ file: Argument.String(name) })
 const jobId = { jobId: Argument.String("jobId") }
 
+const account = Command.make("account").pipe(
+  Command.withSubcommands([
+    Command.make("reset", { handle: Argument.String("handle") }, ({ handle }) =>
+      printed(resetAccount(handle)).pipe(database),
+    ),
+  ]),
+)
 const runtime = Command.make("runtime").pipe(
   Command.withSubcommands([
     Command.make("add", { digest: Argument.String("digest") }, ({ digest }) =>
@@ -83,9 +92,18 @@ const coordinator = Command.make("coordinator").pipe(
       { ...file("request.json"), operator: Flag.String("operator") },
       ({ file, operator }) => printed(enroll(file, operator)).pipe(database, key),
     ),
+    Command.make(
+      "invite",
+      {
+        role: Flag.Literals("role", ["owner", "operator"]).pipe(Flag.optional),
+        for: Flag.String("for").pipe(Flag.optional),
+      },
+      ({ role, for: handle }) => printed(inviteWithLink(role, handle)).pipe(database),
+    ),
     Command.make("revoke", { workerId: Argument.String("workerId") }, ({ workerId }) =>
       printed(revoke(workerId)).pipe(database),
     ),
+    account,
     runtime,
     model,
     job,

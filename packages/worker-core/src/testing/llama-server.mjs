@@ -14,6 +14,7 @@
  *   STAND_IN_FAIL_ON=text    answers HTTP 500 to a prompt that holds `text`
  *   STAND_IN_FAIL_ONCE=path  the two above happen once: the file at `path` records that it did
  *   STAND_IN_TEMPLATE=text   reports this chat template instead of its own
+ *   STAND_IN_DEVICES=lines   what --list-devices reports
  *   STAND_IN_IGNORE_SIGTERM  set: only SIGKILL stops it
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
@@ -29,12 +30,20 @@ if (args.includes("--version")) {
   process.exit(0)
 }
 if (args.includes("--list-devices")) {
-  process.stdout.write("Available devices:\n  (none)\n")
+  process.stdout.write(`Available devices:\n${env.STAND_IN_DEVICES || "  (none)"}\n`)
   process.exit(0)
 }
-if (args.includes("-m") && readFileSync(flag("-m")).subarray(0, 4).toString() !== "GGUF") {
-  process.stderr.write("error loading model: not a GGUF file\n")
-  process.exit(1)
+if (args.includes("-m")) {
+  // Like the real one, it finds the other files of a split model by the first one's name.
+  const [suffix, count = "1"] = /-00001-of-(\d{5})\.gguf$/.exec(flag("-m")) ?? []
+  for (let i = 1; i <= Number(count); i++) {
+    const file = suffix
+      ? flag("-m").replace(suffix, `-${String(i).padStart(5, "0")}-of-${count}.gguf`)
+      : flag("-m")
+    if (existsSync(file) && readFileSync(file).subarray(0, 4).toString() === "GGUF") continue
+    process.stderr.write("error loading model: not a GGUF file\n")
+    process.exit(1)
+  }
 }
 
 const TEMPLATE = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}\n{% endfor %}<|assistant|>"

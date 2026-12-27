@@ -16,6 +16,7 @@ import { Effect, Fiber, Layer, Logger } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   fakeRuntimeLayer,
+  HardwareChanged,
   loadMachine,
   maxBodySize,
   Runtime,
@@ -184,6 +185,42 @@ it("waits before polling again unless the last receipt was accepted", async () =
   expect(stub.kinds().filter((k) => k === "poll")).toHaveLength(1)
 })
 
+it.each([
+  ["revoked-key", /revoked.*stop the worker.*owner.*Add machine/i, 1],
+  ["unknown-key", /does not know this machine.*Add machine/i, 1],
+  ["wrong-node", /another node.*Add machine/i, 3],
+  ["clock-skew", /clock is 90 s behind.*time synchronization/i, 3],
+] as const)(
+  "says what to do when a poll is refused with %s, and stays up",
+  async (refusePoll, sentence, atLeast) => {
+    const logs: Array<string> = []
+    const capture = Logger.layer([
+      Logger.make(({ message }) => void logs.push([message].flat().join(" "))),
+    ])
+    const stub = makeStub({ refusePoll, clockAheadMs: 90_000 })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const daemon = yield* Effect.forkChild(
+          runForever({ ...stub.config, pollSeconds: 0.05 }).pipe(
+            Effect.provide(fake()),
+            Effect.provide(stub.client),
+            Effect.provide(capture),
+            maxBodySize,
+          ),
+        )
+        yield* Effect.sleep(700)
+        expect(daemon.pollUnsafe()).toBeUndefined() // still running
+        yield* Fiber.interrupt(daemon)
+      }),
+    )
+    const polls = stub.kinds().length
+    // Only a key that no longer counts makes it wait ten minutes.
+    if (atLeast === 1) expect(polls).toBe(1)
+    else expect(polls).toBeGreaterThanOrEqual(atLeast)
+    expect(logs[0]).toMatch(sentence)
+  },
+)
+
 afterEach(() => vi.useRealTimers())
 
 /** Runs `program` on a fake clock, stepping it until it ends. */
@@ -242,7 +279,9 @@ it("refuses to run on changed hardware, but not after an OS update (SPEC §4.3)"
   const home = mkdtempSync(join(tmpdir(), "worker-hw-"))
   loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
-  expect(() => loadMachine(home, config.coordinatorPublicKey, false, "cpu")).toThrow(/enroll/)
+  expect(() => loadMachine(home, config.coordinatorPublicKey, false, "cpu")).toThrow(
+    HardwareChanged,
+  )
 })
 
 it("releases at once when an input is refused, and keeps the signed query out of the logs", async () => {
@@ -252,8 +291,14 @@ it("releases at once when an input is refused, and keeps the signed query out of
   )
   expect(outcome).toMatchObject({
     outcome: "released",
-    reason: "input fetch refused with HTTP 403",
+    reason: "could not fetch an input",
   })
+})
+
+it("follows no redirect from storage, and does not say that there was one (SPEC §5.2)", async () => {
+  const { stub, program } = run({ storageRedirects: true })
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "released" })
+  expect(stub.requests.at(-1)?.body["reason"]).toBe("could not fetch an input")
 })
 
 it("logs each retry with the operation, status and host only", async () => {
@@ -280,7 +325,7 @@ it("releases a result whose upload keeps being refused, after asking for new URL
   stub.expireUploadUrls(10)
   expect(await Effect.runPromise(program)).toMatchObject({
     outcome: "released",
-    reason: "result upload refused with HTTP 403",
+    reason: "could not upload the result",
   })
   expect(stub.kinds().filter((k) => k === "upload")).toHaveLength(3)
 })
@@ -291,7 +336,7 @@ it("names the runtime's backend in the hardware class, and refuses another one (
   const enrolled = loadMachine(home, key, true, "metal")
   expect(enrolled.hardwareClass).toMatch(/GiB, metal$/)
   expect(loadMachine(home, key, false, "metal").hardwareClass).toBe(enrolled.hardwareClass)
-  expect(() => loadMachine(home, key, false, "cpu")).toThrow(/new WORKER_HOME/)
+  expect(() => loadMachine(home, key, false, "cpu")).toThrow(HardwareChanged)
 })
 
 it("init never replaces a saved hardware id (SPEC §4.3)", () => {

@@ -24,7 +24,7 @@ import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
 import { scorerDigest } from "@schwartz/scorers"
 import { ConfigProvider, Effect, Layer } from "effect"
-import { drain } from "../src/grade.ts"
+import { drain, gradeNext } from "../src/grade.ts"
 
 const endpoint = `http://127.0.0.1:${process.env["SCHWARTZ_S3_PORT"] ?? "58081"}`
 const env = {
@@ -115,7 +115,7 @@ const seed = (
       modelSpecDigest,
       workerId,
       hardwareId: hex(),
-      hardwareProfile: { chip: "fake", cpuCores: 1, memoryBytes: 1, gpu: null, os: "fake" },
+      hardwareProfile: { chip: "fake", cpuCores: 1, memoryBytes: 1, gpus: [], os: "fake" },
       runtime: FAKE_RUNTIME,
       weightsDigests: fakeModelSpec.weightsDigests,
       chatTemplateDigest: fakeModelSpec.chatTemplateDigest,
@@ -227,6 +227,74 @@ layer(
         expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
         expect((yield* grades(code.ticketId)).map((g) => g.score)).toEqual([1, 1])
       }),
+  )
+
+  it.effect(
+    "one result of 40 infinite loops yields, and the result behind it is graded in time (SPEC §7.2)",
+    () =>
+      Effect.gen(function* () {
+        const loops: JobFile = {
+          ...fakeCodeJobFile,
+          samples: 40,
+          items: [
+            {
+              key: "loop/forever",
+              input: fakeCodeJobFile.items[0]?.input as never,
+              scorer: { kind: "code-exec", language: "python", testCode: "pass\n", timeoutMs: 500 },
+            },
+          ],
+        }
+        const slow = yield* seed((e) => ({ ...e, output: "while True:\n    pass\n" }), loops)
+        const quick = yield* seed()
+        const worked = new Map<string, number>()
+        const began = Date.now()
+        const first = yield* gradeNext(new Set(), worked, 5_000)
+        expect(first).toMatchObject({ finished: false })
+        const second = yield* gradeNext(new Set(), worked, 5_000)
+        expect(second).toMatchObject({ finished: true })
+        expect(yield* grades(quick.ticketId)).toHaveLength(4)
+        expect(Date.now() - began).toBeLessThan(90_000)
+        const partial = yield* grades(slow.ticketId)
+        expect(partial.length).toBeGreaterThan(0)
+        expect(partial.length).toBeLessThan(40)
+        // The slow one continues later, keeping what it graded; a timeout was run twice first.
+        expect(yield* drain(new Map(), Number.POSITIVE_INFINITY, 5_000, worked)).toMatchObject({
+          failed: 0,
+        })
+        expect(yield* grades(slow.ticketId)).toHaveLength(40)
+      }),
+    180_000,
+  )
+
+  it.effect("re-reading graded executions does not use up the slice (SPEC §7.2)", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      const { ticketId } = yield* seed()
+      // Three of the four are graded already, as after an earlier slice.
+      const done = yield* sql<{ digest: string }>`
+        SELECT digest FROM executions WHERE ticket_id = ${ticketId} ORDER BY digest LIMIT 3`
+      for (const { digest } of done)
+        yield* sql`INSERT INTO grades ${sql.insert({ executionDigest: digest, scorerDigest: hex(), score: 0, detail: "earlier", gradedAt: at })}`
+      // A slice that is over before it begins still has to reach the new work.
+      const next = yield* gradeNext(new Set(), new Map(), 0)
+      expect(next).toMatchObject({ finished: true })
+      expect(yield* grades(ticketId)).toHaveLength(4)
+    }),
+  )
+
+  it.effect("failed tries survive a restart, so a hostile answer cannot be retried forever", () =>
+    Effect.gen(function* () {
+      const suicide = (e: Execution, i: number): Execution =>
+        i === 0
+          ? { ...e, output: "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n" }
+          : { ...e, output: "tangerine" }
+      const { ticketId } = yield* seed(suicide, fakeCodeJobFile)
+      // Each drain with a new map is a fresh `run --once`.
+      for (let i = 1; i < 5; i++)
+        expect(yield* drain(new Map(), Number.POSITIVE_INFINITY)).toEqual({ graded: 0, failed: 1 })
+      expect(yield* drain(new Map(), Number.POSITIVE_INFINITY)).toEqual({ graded: 1, failed: 0 })
+      expect((yield* grades(ticketId)).some((g) => g.detail?.startsWith("scorer_error"))).toBe(true)
+    }),
   )
 
   it.effect("a damaged result is skipped, the next one is graded, and the process says so", () =>

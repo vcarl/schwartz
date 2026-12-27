@@ -16,6 +16,7 @@ END $$;
 CREATE TABLE operators (
   id uuid PRIMARY KEY,
   handle text NOT NULL UNIQUE,
+  role text NOT NULL DEFAULT 'operator' CHECK (role IN ('owner', 'operator')),
   admitted_at timestamptz NOT NULL
 );
 
@@ -26,12 +27,106 @@ CREATE TABLE workers (
   supplier_account text NOT NULL,
   enrollment jsonb NOT NULL,
   advertisement jsonb,
+  last_seen_at timestamptz,
+  drained_at timestamptz,
+  drained_by uuid REFERENCES operators,
   revoked_at timestamptz,
+  CHECK ((drained_at IS NULL) = (drained_by IS NULL)),
   CHECK (id = left(machine_key_id, 12))
 );
 COMMENT ON COLUMN workers.supplier_account IS
   'Who would be paid; the operator handle unless set otherwise. Private to the node (SPEC §2).';
 COMMENT ON COLUMN workers.advertisement IS 'The current one; null until the first poll (SPEC §6.5).';
+COMMENT ON COLUMN workers.last_seen_at IS 'Its last signed request; null before the first.';
+COMMENT ON COLUMN workers.drained_at IS
+  'Set while it gets no new ticket. It finishes the one it holds (SPEC §8.1).';
+
+CREATE TABLE invites (
+  token_sha digest PRIMARY KEY,
+  role text NOT NULL CHECK (role IN ('owner', 'operator')),
+  created_by uuid REFERENCES operators,
+  for_operator uuid REFERENCES operators,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  used_by uuid REFERENCES operators,
+  CHECK (role = 'operator' OR created_by IS NULL),
+  CHECK (for_operator IS NULL OR created_by IS NULL)
+);
+COMMENT ON COLUMN invites.token_sha IS
+  'Invites, sessions and enrollment tokens are stored only as the SHA-256 of their text.';
+COMMENT ON COLUMN invites.created_by IS
+  'Null when made on the command line, the only place an owner can be invited (SPEC §4.2).';
+
+COMMENT ON COLUMN invites.for_operator IS
+  'Set when it adds a passkey to this account instead of making one (SPEC §4.3).';
+
+CREATE TABLE passkeys (
+  credential_id text PRIMARY KEY,
+  operator_id uuid NOT NULL REFERENCES operators,
+  public_key bytea NOT NULL,
+  counter bigint NOT NULL CHECK (counter >= 0),
+  transports text[] NOT NULL,
+  created_at timestamptz NOT NULL
+);
+CREATE INDEX passkeys_operator ON passkeys (operator_id);
+
+CREATE TABLE challenges (
+  challenge text PRIMARY KEY,
+  purpose text NOT NULL
+    CHECK (purpose IN ('sign-up', 'sign-in', 'confirm-enrollment', 'revoke-worker')),
+  operator_id uuid REFERENCES operators,
+  subject text,
+  expires_at timestamptz NOT NULL,
+  CHECK ((purpose IN ('sign-up', 'sign-in')) = (operator_id IS NULL)),
+  CHECK ((purpose = 'sign-in') = (subject IS NULL))
+);
+COMMENT ON TABLE challenges IS 'WebAuthn challenges not yet answered. Each is deleted by its first answer.';
+COMMENT ON COLUMN challenges.subject IS
+  'What the answer approves: the handle, the enrollment id or the worker id.';
+
+CREATE TABLE sessions (
+  token_sha digest PRIMARY KEY,
+  operator_id uuid NOT NULL REFERENCES operators,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL
+);
+
+CREATE TABLE enrollment_tokens (
+  token_sha digest PRIMARY KEY,
+  operator_id uuid NOT NULL REFERENCES operators,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  used_at timestamptz,
+  UNIQUE (token_sha, operator_id)
+);
+COMMENT ON COLUMN enrollment_tokens.used_at IS
+  'The first request that carried it, even one that was refused (SPEC §4.3).';
+
+CREATE TABLE enrollments (
+  id uuid PRIMARY KEY,
+  token_sha digest NOT NULL UNIQUE,
+  operator_id uuid NOT NULL,
+  machine_key_id digest GENERATED ALWAYS AS (machine->>'machineKeyId') STORED NOT NULL,
+  machine jsonb NOT NULL,
+  address text NOT NULL,
+  state text NOT NULL DEFAULT 'pending'
+    CHECK (state IN ('pending', 'confirmed', 'discarded', 'voided')),
+  requested_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  ended_at timestamptz,
+  assertion jsonb,
+  FOREIGN KEY (token_sha, operator_id) REFERENCES enrollment_tokens (token_sha, operator_id),
+  CHECK ((state = 'confirmed') = (assertion IS NOT NULL)),
+  CHECK ((state IN ('discarded', 'voided')) = (ended_at IS NOT NULL))
+);
+CREATE INDEX enrollments_key ON enrollments (machine_key_id, requested_at);
+COMMENT ON TABLE enrollments IS
+  'Machines that asked to join (SPEC §4.3). Unique token_sha: a token admits one request.';
+COMMENT ON COLUMN enrollments.machine IS 'The request without its token, signature and time.';
+COMMENT ON COLUMN enrollments.state IS
+  'A pending one past expires_at is over. Voided: a second request came with its token.';
+COMMENT ON COLUMN enrollments.assertion IS
+  'The passkey assertion that confirmed the words. Private: the record holds its digest (SPEC §6.4).';
 
 CREATE TABLE runtime_builds (
   digest digest PRIMARY KEY,
@@ -104,6 +199,7 @@ CREATE TABLE tickets (
 );
 CREATE UNIQUE INDEX tickets_one_live_per_job ON tickets (job_id) WHERE state = 'live';
 CREATE UNIQUE INDEX tickets_one_live_per_worker ON tickets (worker_id) WHERE state = 'live';
+CREATE INDEX tickets_worker ON tickets (worker_id, issued_at);
 CREATE INDEX tickets_lease ON tickets (lease_expires_at) WHERE state = 'live';
 COMMENT ON COLUMN tickets.accepted_at IS 'The first heartbeat, which accepts the ticket (SPEC §4.6).';
 COMMENT ON COLUMN tickets.lease_expires_at IS
@@ -172,6 +268,32 @@ CREATE INDEX usage_records_job ON usage_records (job_id);
 COMMENT ON TABLE usage_records IS
   'Private to the node (SPEC §6.7). A correction names the record it replaces, for the same ticket.';
 
+CREATE FUNCTION announce() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  CASE TG_TABLE_NAME
+    WHEN 'enrollments' THEN PERFORM pg_notify('console', 'enrollments:' || NEW.operator_id);
+    WHEN 'workers' THEN PERFORM pg_notify('console', 'workers:' || NEW.operator_id);
+    WHEN 'tickets' THEN
+      PERFORM pg_notify('console', view || ':' || w.operator_id)
+        FROM workers w, unnest(ARRAY['tickets', 'workers']) view WHERE w.id = NEW.worker_id;
+    WHEN 'jobs' THEN PERFORM pg_notify('console', 'jobs:');
+    WHEN 'usage_records' THEN PERFORM pg_notify('console', 'usage:');
+  END CASE;
+  RETURN NULL;
+END $$;
+COMMENT ON FUNCTION announce IS
+  'Says which console view changed, and for which operator (SPEC §9.2). A trigger, so that the command line announces too.';
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON enrollments
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON workers
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON tickets
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT OR UPDATE ON jobs
+  FOR EACH ROW EXECUTE FUNCTION announce();
+CREATE TRIGGER announce AFTER INSERT ON usage_records
+  FOR EACH ROW EXECUTE FUNCTION announce();
+
 CREATE TRIGGER append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON log_entries
   FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
 CREATE TRIGGER append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON receipts
@@ -184,8 +306,16 @@ CREATE TRIGGER append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON usage_records
   FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
 `
 
+/** The verifier's failed sandbox tries per answer, kept across restarts (SPEC §5.2 boundary 3). */
+const VERIFIER_DDL = `
+CREATE TABLE scorer_tries (
+  key digest PRIMARY KEY,
+  tries integer NOT NULL CHECK (tries > 0)
+);
+`
+
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   // The driver takes one statement per query; a DO block is one statement.
-  yield* sql.unsafe(`DO $migration$ BEGIN ${DDL} END $migration$`)
+  yield* sql.unsafe(`DO $migration$ BEGIN ${DDL} ${VERIFIER_DDL} END $migration$`)
 })

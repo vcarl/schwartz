@@ -34,7 +34,7 @@ const profile: HardwareProfile = {
   chip: "Fake Chip",
   cpuCores: 4,
   memoryBytes: 8 * 2 ** 30,
-  gpu: null,
+  gpus: [],
   os: "linux",
 }
 const hardwareClass = "fake-chip-8gb-cpu"
@@ -67,6 +67,7 @@ export class TestWorker {
         signObject(worker.key, {
           kind: "enrollment-request",
           node: scenario.node,
+          token: null,
           machinePublicKey: worker.key.publicKey,
           machineKeyId: worker.key.keyId,
           platform: "linux",
@@ -117,7 +118,8 @@ export class TestWorker {
 
   /** Polls until a ticket arrives. */
   async assignment(): Promise<Assignment> {
-    for (let i = 0; i < 60; i++) {
+    const until = Date.now() + 120_000
+    while (Date.now() < until) {
       const { status, body } = await this.poll()
       if (status !== 200) throw new Error(`poll answered ${status}: ${JSON.stringify(body)}`)
       const { assignment } = body as { assignment: unknown }

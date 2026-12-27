@@ -5,14 +5,20 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   type Assignment,
+  type AvailableModels,
   canonicalBytes,
   digestBytes,
   digestOf,
+  type EnrollmentRequest,
+  type EnrollmentStatus,
+  type EnrollmentStatusRequest,
   generateKeyPair,
   INTAKE_CHECKS,
   type KeyPair,
   LIMITS,
   type ModelSpec,
+  type RateLimited,
+  RequestRefused,
   SchwartzApi,
   signObject,
   TicketNotLive,
@@ -37,11 +43,23 @@ export interface Options {
   readonly finalizeOutage?: number
   readonly finalizeHangs?: number
   /** Statuses for the first input GETs, in order. */
+  /** Storage answers every request with a redirect. */
+  readonly storageRedirects?: boolean
   readonly inputStatuses?: ReadonlyArray<number>
   /** The model spec the ticket names, in place of the fake one. */
   readonly modelSpec?: ModelSpec
   /** One input, one sample. */
   readonly single?: boolean
+  /** How far the node's clock is ahead of ours. */
+  readonly clockAheadMs?: number
+  readonly models?: AvailableModels["models"]
+  readonly onEnroll?: (
+    request: EnrollmentRequest,
+  ) => Effect.Effect<EnrollmentStatus, RequestRefused | RateLimited>
+  readonly onEnrollment?: (
+    request: EnrollmentStatusRequest,
+  ) => Effect.Effect<EnrollmentStatus, RequestRefused>
+  readonly refusePoll?: RequestRefused["reason"]
   /** The poll assigns nothing. */
   readonly idle?: () => boolean
 }
@@ -55,6 +73,7 @@ export const makeStub = (options: Options = {}) => {
     machine,
     home,
     crashAfter: 0,
+    fetch: (() => new Promise(() => {})) as unknown as typeof globalThis.fetch,
     coordinatorUrl: "http://stub.test",
     coordinatorPublicKey: coordinator.publicKey,
     pollSeconds: 1,
@@ -117,8 +136,22 @@ export const makeStub = (options: Options = {}) => {
 
   const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
     handlers
+      .handle("enroll", ({ payload }) => {
+        requests.push({ kind: "enroll", body: payload })
+        return options.onEnroll?.(payload) ?? Effect.die("unused")
+      })
+      .handle("enrollment", ({ payload }) => {
+        requests.push({ kind: "enrollment", body: payload })
+        return options.onEnrollment?.(payload) ?? Effect.die("unused")
+      })
+      .handle("models", ({ payload }) => {
+        requests.push({ kind: "models", body: payload })
+        return Effect.succeed({ models: options.models ?? [] })
+      })
       .handle("poll", ({ payload }) => {
         requests.push({ kind: "poll", body: payload })
+        if (options.refusePoll)
+          return Effect.fail(new RequestRefused({ reason: options.refusePoll }))
         return Effect.succeed({ assignment: options.idle?.() ? null : assignment })
       })
       .handle("heartbeat", ({ payload }) => {
@@ -174,6 +207,8 @@ export const makeStub = (options: Options = {}) => {
     const request = new Request(input, init)
     const { pathname } = new URL(request.url)
     if (pathname.startsWith("/s3/")) {
+      if (options.storageRedirects)
+        return new Response(null, { status: 307, headers: { location: "http://127.0.0.1/" } })
       if (request.method === "PUT") {
         if (putFailures > 0) {
           putFailures -= 1
@@ -192,11 +227,15 @@ export const makeStub = (options: Options = {}) => {
     const kind = pathname.split("/").at(-1) ?? ""
     if (take(hangs, kind)) return new Promise<Response>(() => {})
     if (take(failures, kind)) throw new TypeError("fetch failed")
-    return handler(request)
+    const response = await handler(request)
+    const headers = new Headers(response.headers)
+    headers.set("date", new Date(Date.now() + (options.clockAheadMs ?? 0)).toUTCString())
+    return new Response(response.body, { status: response.status, headers })
   }
 
   return {
     config,
+    coordinator,
     ticket,
     requests,
     uploads,

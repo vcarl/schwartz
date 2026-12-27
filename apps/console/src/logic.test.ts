@@ -1,0 +1,85 @@
+import { describe, expect, it } from "vitest"
+import {
+  ago,
+  canResume,
+  describeError,
+  inviteFromHash,
+  isUnauthorized,
+  msUntilNextExpiry,
+  remaining,
+  ticketsByOutcome,
+  workerState,
+} from "./logic.ts"
+
+const now = Date.parse("2026-12-27T12:00:00.000Z")
+
+describe("logic", () => {
+  it("names each console error in words, and a cancelled passkey prompt", () => {
+    expect(describeError({ _tag: "Conflict", reason: "handle-taken" })).toMatch(/taken/)
+    expect(describeError({ _tag: "InviteRefused" })).toMatch(/invite/)
+    expect(describeError({ name: "NotAllowedError" })).toMatch(/cancelled/)
+    expect(describeError(new Error("x"))).toMatch(/wrong/)
+    expect(isUnauthorized({ _tag: "Unauthorized" })).toBe(true)
+  })
+  it("reads the invite only from a sign-up hash", () => {
+    expect(inviteFromHash("#/sign-up/abc_-1")).toBe("abc_-1")
+    expect(inviteFromHash("#/machines")).toBeNull()
+    expect(inviteFromHash("#/sign-up/a b")).toBeNull()
+  })
+  it("says how long a token has left and when a worker was seen", () => {
+    expect(remaining("2026-12-27T12:09:00.000Z", now)).toBe("in 9 min")
+    expect(remaining("2026-12-27T12:00:30.000Z", now)).toBe("in 30 s")
+    expect(remaining("2026-12-27T11:59:00.000Z", now)).toBe("expired")
+    expect(ago(null, now)).toBe("never")
+    expect(ago("2026-12-27T11:55:00.000Z", now)).toBe("5 min ago")
+  })
+  it("a drained worker with a ticket is draining; a revoked one is revoked", () => {
+    const w = { revokedAt: null, drainedAt: "t", currentTicket: {}, advertisement: null } as never
+    expect(workerState(w)).toBe("draining")
+    expect(workerState({ ...(w as object), revokedAt: "t" } as never)).toBe("revoked")
+    expect(
+      workerState({
+        revokedAt: null,
+        drainedAt: null,
+        currentTicket: null,
+        advertisement: null,
+      } as never),
+    ).toBe("waiting")
+  })
+  it("an operator cannot resume what the owner drained", () => {
+    const op = { handle: "ada", role: "operator" } as const
+    expect(canResume({ drainedBy: "owner" }, op)).toBe(false)
+    expect(canResume({ drainedBy: "ada" }, op)).toBe(true)
+    expect(canResume({ drainedBy: "ada" }, { handle: "owner", role: "owner" })).toBe(true)
+    expect(describeError({ _tag: "Forbidden", reason: "owner-only" })).toMatch(/owner/)
+  })
+  it("an ended machine says what happened, and a reused token warns", () => {
+    expect(describeError({ _tag: "Conflict", reason: "expired" })).toMatch(/in time/)
+    expect(describeError({ _tag: "Conflict", reason: "discarded" })).toMatch(/discarded/)
+    expect(describeError({ _tag: "Conflict", reason: "token-reused" })).toMatch(/someone else/)
+  })
+  it("asks again when the nearest waiting machine expires", () => {
+    const row = (endedAt: string | null, expiresAt: string) => ({ endedAt, expiresAt })
+    expect(
+      msUntilNextExpiry(
+        [
+          row(null, "2026-12-27T12:05:00.000Z"),
+          row(null, "2026-12-27T12:02:00.000Z"),
+          row("2026-12-27T11:00:00.000Z", "2026-12-27T11:01:00.000Z"),
+        ],
+        now,
+      ),
+    ).toBe(120_000)
+    expect(msUntilNextExpiry([row(null, "2026-12-27T11:00:00.000Z")], now)).toBe(0)
+    expect(
+      msUntilNextExpiry([row("2026-12-27T11:00:00.000Z", "2026-12-27T11:01:00.000Z")], now),
+    ).toBeNull()
+  })
+  it("sums tickets per outcome", () => {
+    const row = (outcome: string, tickets: number) => ({ outcome, tickets }) as never
+    expect(ticketsByOutcome([row("accepted", 2), row("rejected", 1), row("accepted", 3)])).toEqual([
+      ["accepted", 5],
+      ["rejected", 1],
+    ])
+  })
+})

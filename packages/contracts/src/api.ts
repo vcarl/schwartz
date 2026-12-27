@@ -1,7 +1,7 @@
 /** The worker HttpApi: every request is an object signed by the machine key (SPEC §6.8). */
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api"
-import { Advertisement } from "./enrollment.ts"
+import { Advertisement, EnrollmentRequest, EnrollmentStatus } from "./enrollment.ts"
 import { ModelSpec } from "./model-spec.ts"
 import {
   Count,
@@ -10,6 +10,7 @@ import {
   LIMITS,
   ListOf,
   PositiveInt,
+  RateLimited,
   Signature,
   Text,
   Timestamp,
@@ -30,6 +31,12 @@ const request = <const K extends string, F extends Schema.Struct.Fields>(kind: K
     signature: Signature,
   })
 
+/** Asks how this key's latest enrollment stands. */
+export const EnrollmentStatusRequest = request("enrollment", {})
+export type EnrollmentStatusRequest = typeof EnrollmentStatusRequest.Type
+/** Which model specs could this worker serve on these builds? For choosing what to download. */
+export const ModelsRequest = request("models", { runtimeBuilds: ListOf(Digest, 64) })
+export type ModelsRequest = typeof ModelsRequest.Type
 export const PollRequest = request("poll", { advertisement: Advertisement })
 export type PollRequest = typeof PollRequest.Type
 export const HeartbeatRequest = request("heartbeat", { ticketDigest: Digest, progress: Count })
@@ -57,6 +64,20 @@ export const Assignment = Schema.Struct({
   inputs: ListOf(Schema.Struct({ digest: Digest, url: PresignedUrl }), LIMITS.inputs),
 })
 export type Assignment = typeof Assignment.Type
+
+/** The model specs a worker could serve, newest first. */
+export const AvailableModels = Schema.Struct({
+  models: ListOf(
+    Schema.Struct({
+      /** Its digest is `digestOf(modelSpec)`. `weightsSources` says where to download from. */
+      modelSpec: ModelSpec,
+      /** Of all its weights files. Null unless every one of them has a source. */
+      totalBytes: Schema.NullOr(PositiveInt),
+    }),
+    1_000,
+  ),
+})
+export type AvailableModels = typeof AvailableModels.Type
 
 /**
  * The request did not come from an enrolled key in good standing, for this node, now; or it asks to
@@ -88,6 +109,25 @@ const errors = [RequestRefused, TicketNotLive] as const
 
 export const WorkerGroup = HttpApiGroup.make("worker")
   .add(
+    /**
+     * Send it once: a second request with the same token voids the enrollment (SPEC §4.3). If the
+     * answer is lost, ask `enrollment`, which refuses with `unknown-key` if this never arrived.
+     */
+    HttpApiEndpoint.post("enroll", "/enroll", {
+      payload: EnrollmentRequest,
+      success: EnrollmentStatus,
+      error: [RequestRefused, RateLimited],
+    }),
+    HttpApiEndpoint.post("enrollment", "/enrollment", {
+      payload: EnrollmentStatusRequest,
+      success: EnrollmentStatus,
+      error: RequestRefused,
+    }),
+    HttpApiEndpoint.post("models", "/models", {
+      payload: ModelsRequest,
+      success: AvailableModels,
+      error: RequestRefused,
+    }),
     HttpApiEndpoint.post("poll", "/poll", {
       payload: PollRequest,
       success: Schema.Struct({ assignment: Schema.NullOr(Assignment) }),

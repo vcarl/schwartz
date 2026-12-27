@@ -7,6 +7,9 @@ import { digest, now } from "./support.ts"
 
 const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
   handlers
+    .handle("enroll", () => Effect.die("unused"))
+    .handle("enrollment", () => Effect.die("unused"))
+    .handle("models", () => Effect.die("unused"))
     .handle("poll", () => Effect.succeed({ assignment: null }))
     .handle("heartbeat", () => Effect.succeed({ leaseExpiresAt: now }))
     .handle("release", () => Effect.void)

@@ -127,6 +127,7 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
       .replace(/\.gguf$/, "")
       .slice(0, 128),
     weightsDigests: [header.weightsDigest],
+    weightsSources: [],
     runtimeFamily: "llamacpp",
     runtimeBuilds: [runtimeBuild],
     chatTemplateDigest: header.chatTemplateDigest,
