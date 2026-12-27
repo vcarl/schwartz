@@ -76,11 +76,11 @@ export const newWorker = (node: string, model: ModelSpec) => {
     pair,
     workerId,
     advertisement,
-    enrollmentRequest: (signedAt: string): EnrollmentRequest =>
+    enrollmentRequest: (signedAt: string, token: string | null = null): EnrollmentRequest =>
       signObject(pair, {
         kind: "enrollment-request",
         node,
-        token: null,
+        token,
         machinePublicKey: pair.publicKey,
         machineKeyId: pair.keyId,
         platform: "linux",
@@ -189,10 +189,10 @@ export const client = (
   to: () => { readonly base: string; readonly node: string },
   sent: Array<string> = [],
 ) => {
-  const post = async (path: string, body: unknown, signal?: AbortSignal) => {
+  const post = async (path: string, body: unknown, signal?: AbortSignal, headers = {}) => {
     const response = await fetch(`${to().base}/v1/worker/${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
       signal: signal ?? null,
     })

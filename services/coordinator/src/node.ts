@@ -5,7 +5,8 @@ import {
   importPrivateKey,
   type KeyPair,
 } from "@schwartz/contracts"
-import { Clock, Config, Context, Data, Effect, FileSystem, Layer, Schema } from "effect"
+import { Clock, Config, Context, Data, Effect, FileSystem, Layer, Option, Schema } from "effect"
+import { HttpServer } from "effect/http"
 
 /** Something the owner has to fix. The message is all they need. */
 export class OwnerError extends Data.TaggedError("OwnerError")<{ readonly message: string }> {}
@@ -60,6 +61,48 @@ export class Settings extends Context.Service<Settings, Config.Success<typeof se
   "@schwartz/coordinator/Settings",
 ) {
   static readonly layer = Layer.effect(Settings, settings)
+}
+
+/** A bare origin, such as `https://example.org`. */
+const originFrom = Effect.fnUntraced(function* (name: string, fallback: string) {
+  const text = Option.getOrElse(yield* Config.option(Config.NonEmptyString(name)), () => fallback)
+  const url = URL.parse(text)
+  if (url === null || url.origin !== text || !/^https?:$/.test(url.protocol))
+    return yield* new OwnerError({
+      message: `${name} must be an origin such as https://example.org`,
+    })
+  return url
+})
+
+/** The addresses this node answers on. */
+export class Site extends Context.Service<
+  Site,
+  {
+    /** `ORIGIN`: the console's, which passkeys are bound to. */
+    readonly origin: URL
+    /** `PUBLIC_URL`: the coordinator as workers reach it. */
+    readonly publicUrl: URL
+    /** `TRUSTED_PROXY`: the address of the reverse proxy in front of this node, if there is one. */
+    readonly trustedProxy: string | null
+  }
+>()("@schwartz/coordinator/Site") {
+  static readonly layer = Layer.effect(
+    Site,
+    Effect.gen(function* () {
+      const { address } = yield* HttpServer.HttpServer
+      const port = "port" in address ? address.port : 0
+      const origin = yield* originFrom("ORIGIN", `http://localhost:${port}`)
+      if (origin.protocol !== "https:" && origin.hostname !== "localhost")
+        return yield* new OwnerError({ message: "ORIGIN must be https, unless it is localhost" })
+      return {
+        origin,
+        publicUrl: yield* originFrom("PUBLIC_URL", origin.origin),
+        trustedProxy: Option.getOrNull(
+          yield* Config.option(Config.NonEmptyString("TRUSTED_PROXY")),
+        ),
+      }
+    }),
+  )
 }
 
 export const iso = (ms: number): string => new Date(ms).toISOString()

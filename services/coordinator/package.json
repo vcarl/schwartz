@@ -11,9 +11,11 @@
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
+    "@effect/sql-pg": "catalog:",
     "@schwartz/artifact-store": "workspace:*",
     "@schwartz/contracts": "workspace:*",
     "@schwartz/db-schema": "workspace:*",
+    "@simplewebauthn/server": "catalog:",
     "effect": "catalog:"
   },
   "devDependencies": {
