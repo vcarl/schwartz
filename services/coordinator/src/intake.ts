@@ -1,0 +1,290 @@
+/** Intake (SPEC §5.3): the checks, the receipt, and the end of the ticket. */
+
+import { ArtifactStore, keys } from "@schwartz/artifact-store"
+import {
+  buildRequest,
+  type DecodedResult,
+  decodeCanonical,
+  decodeResult,
+  digestOf,
+  type Envelope,
+  hardwareIdOf,
+  INTAKE_CHECKS,
+  InputBlob,
+  type IntakeCheck,
+  LIMITS,
+  MAX_CLOCK_SKEW_MS,
+  type ModelSpec,
+  privacyProblems,
+  type Receipt,
+  RequestRefused,
+  type ResultBody,
+  signObject,
+  type Ticket,
+  verifyObject,
+} from "@schwartz/contracts"
+import type { WorkerRow } from "@schwartz/db-schema"
+import { Effect, Semaphore } from "effect"
+import { SqlClient } from "effect/sql"
+import { appendLog, lockLog } from "./log.ts"
+import { CoordinatorKey, iso, now } from "./node.ts"
+import { nonEmpty } from "./sql.ts"
+import { endTicket, lockLiveTicket, lockWorker, modelSpecOf } from "./tickets.ts"
+
+interface Failure {
+  readonly check: IntakeCheck
+  readonly reason: string
+}
+
+export interface Expected {
+  readonly ticket: Ticket
+  readonly ticketDigest: string
+  readonly spec: ModelSpec
+  /** By digest, for every input the ticket names. */
+  readonly inputs: ReadonlyMap<string, InputBlob>
+  /** As enrolled. */
+  readonly hardwareId: string
+  /** Coordinator time, in ms. */
+  readonly at: number
+}
+
+/** Check 4: the body is the one the envelope names, and it answers this ticket. */
+const bodyProblem = (
+  result: DecodedResult,
+  envelope: Envelope,
+  { ticket, ticketDigest, hardwareId }: Expected,
+): string | undefined => {
+  const { header } = result
+  if (result.digest !== envelope.resultDigest) return "the body does not hash to its digest"
+  if (result.executions.length !== envelope.executionCount)
+    return "the envelope's execution count is wrong"
+  if (header.ticketDigest !== ticketDigest) return "ticketDigest is not this ticket's"
+  if (header.jobId !== ticket.jobId) return "jobId is not the ticket's"
+  if (header.modelSpecDigest !== ticket.modelSpecDigest)
+    return "modelSpecDigest is not the ticket's"
+  if (header.workerId !== ticket.workerId) return "workerId is not the ticket's"
+  if (header.hardwareId !== hardwareId || hardwareIdOf(header.hardwareProfile) !== hardwareId)
+    return "the hardware is not the enrolled hardware"
+  return undefined
+}
+
+/** Check 5. A ticket only ever names a runtime build that is on the manifest. */
+const runtimeProblem = ({ header }: ResultBody, { ticket, spec }: Expected): string | undefined => {
+  if (header.runtime.artifactDigest !== ticket.runtimeBuild)
+    return "the runtime is not the ticket's runtime build"
+  if (header.runtime.family !== spec.runtimeFamily)
+    return "the runtime family is not the model spec's"
+  if (digestOf(header.weightsDigests) !== digestOf(spec.weightsDigests))
+    return "the weights are not the model spec's"
+  if (header.chatTemplateDigest !== spec.chatTemplateDigest)
+    return "the chat template is not the model spec's"
+  return undefined
+}
+
+/** Check 6: every (input, sample) once, with the ticket's seed and the request we would send. */
+const executionsProblem = (
+  { executions }: ResultBody,
+  { ticket, spec, inputs }: Expected,
+): string | undefined => {
+  const seeds = new Map(ticket.inputs.map((digest, i) => [digest, ticket.seeds[i]]))
+  const seen = new Set<string>()
+  for (const [i, e] of executions.entries()) {
+    const input = inputs.get(e.inputDigest)
+    const seed = seeds.get(e.inputDigest)?.[e.sample]
+    if (input === undefined || seed === undefined)
+      return `execution ${i} is for an input or sample the ticket does not have`
+    const cell = `${e.inputDigest} ${e.sample}`
+    if (seen.has(cell)) return `execution ${i} repeats an input and sample`
+    seen.add(cell)
+    if (e.seed !== seed) return `execution ${i} does not have the ticket's seed`
+    if (e.requestDigest !== buildRequest(spec, input, seed).digest)
+      return `execution ${i} does not have the expected request digest`
+  }
+  const wanted = ticket.inputs.length * ticket.samples
+  return seen.size === wanted ? undefined : `${wanted - seen.size} executions are missing`
+}
+
+/**
+ * Check 8. The worker's clock may be off by as much as its requests may (SPEC §6.8). The runtime
+ * must have reported tokens and speeds wherever there was something to measure.
+ */
+const timingProblem = (
+  { header, executions }: ResultBody,
+  { ticket, at }: Expected,
+): string | undefined => {
+  const started = Date.parse(header.startedAt)
+  const finished = Date.parse(header.finishedAt)
+  if (started > finished) return "finishedAt is before startedAt"
+  if (started < Date.parse(ticket.issuedAt) - MAX_CLOCK_SKEW_MS)
+    return "startedAt is before the lease"
+  if (finished > at + MAX_CLOCK_SKEW_MS) return "finishedAt is in the future"
+  for (const [i, { finishReason, rawOutput, timing, tokens }] of executions.entries()) {
+    if (finishReason === "error") continue
+    if (rawOutput !== "" && tokens.ids.length === 0)
+      return `execution ${i} has output but no tokens`
+    if (tokens.ids.length > 1 && Object.values(timing).includes(null))
+      return `execution ${i} has no timing`
+  }
+  return undefined
+}
+
+/** Checks 4 to 8 on the uploaded bytes. `result` is set once check 4 shows it is this ticket's. */
+export const examine = Effect.fnUntraced(function* (
+  bytes: Uint8Array,
+  envelope: Envelope,
+  expected: Expected,
+): Effect.fn.Return<{ readonly failure: Failure | null; readonly result: DecodedResult | null }> {
+  const decoded = yield* decodeResult(bytes).pipe(
+    Effect.catch((e) => Effect.succeed({ reason: e.message })),
+  )
+  if ("reason" in decoded)
+    return { failure: { check: "body", reason: decoded.reason }, result: null }
+  const mismatch = bodyProblem(decoded, envelope, expected)
+  if (mismatch !== undefined) return { failure: { check: "body", reason: mismatch }, result: null }
+  const checks = [
+    ["runtime", () => runtimeProblem(decoded, expected)],
+    ["executions", () => executionsProblem(decoded, expected)],
+    ["privacy", () => privacyProblems(decoded).slice(0, 10).join("; ") || undefined],
+    ["timing", () => timingProblem(decoded, expected)],
+  ] as const
+  for (const [check, problem] of checks) {
+    const reason = problem()
+    if (reason !== undefined) return { failure: { check, reason }, result: decoded }
+  }
+  return { failure: null, result: decoded }
+})
+
+/** Reads the upload once, and keeps the bytes it checked if they pass (SPEC §5.2). */
+const examineUpload = Effect.fnUntraced(function* (
+  envelope: Envelope,
+  ticket: Ticket,
+  hardwareId: string,
+) {
+  const store = yield* ArtifactStore
+  const upload = yield* store.get(keys.incoming(envelope.ticketDigest), LIMITS.resultBytes).pipe(
+    Effect.catchTags({
+      ObjectNotFound: () => Effect.succeed("nothing was uploaded"),
+      ObjectTooLarge: () => Effect.succeed(`larger than ${LIMITS.resultBytes} bytes`),
+    }),
+  )
+  if (typeof upload === "string")
+    return { failure: { check: "body", reason: upload } satisfies Failure, result: null }
+
+  const spec = yield* modelSpecOf(ticket.modelSpecDigest)
+  const inputs = yield* Effect.forEach(
+    ticket.inputs,
+    (digest) =>
+      store.get(keys.input(digest), LIMITS.blobBytes).pipe(
+        Effect.flatMap(decodeCanonical(InputBlob, LIMITS.blobBytes)),
+        Effect.map((input) => [digest, input] as const),
+      ),
+    { concurrency: 16 },
+  )
+  const examined = yield* examine(upload, envelope, {
+    ticket,
+    ticketDigest: envelope.ticketDigest,
+    spec,
+    inputs: new Map(inputs),
+    hardwareId,
+    at: yield* now,
+  })
+  if (examined.failure === null) yield* store.put(keys.result(envelope.resultDigest), upload)
+  return examined
+})
+
+// ponytail: at most two uploads (128 MiB each) in memory; raise it when finalize calls queue up.
+const uploads = Semaphore.makeUnsafe(2)
+
+/** Check 9 (SPEC §4.6). Exact, because acceptances hold the log lock and so never overlap. */
+const replayed = Effect.fnUntraced(function* (result: DecodedResult) {
+  const sql = yield* SqlClient.SqlClient
+  const used = yield* sql`
+    SELECT 1 FROM receipts WHERE verdict = 'accepted' AND result_digest = ${result.digest}
+    UNION ALL
+    SELECT 1 FROM executions WHERE digest IN ${sql.in(result.executionDigests)}
+    LIMIT 1`
+  return used.length > 0
+})
+
+/**
+ * Rules on a submission. Checks 1 and 2 refuse it and change nothing; any later failure rejects it.
+ * Check 2 runs twice: first so that nobody without a live ticket costs us an upload, then in the
+ * transaction that ends the ticket, which is the one that counts.
+ */
+export const finalize = Effect.fnUntraced(function* (worker: WorkerRow, envelope: Envelope) {
+  const sql = yield* SqlClient.SqlClient
+  const key = yield* CoordinatorKey
+  if (
+    envelope.machineKeyId !== worker.machineKeyId ||
+    !verifyObject(worker.enrollment.machinePublicKey, envelope)
+  )
+    return yield* new RequestRefused({ reason: "bad-signature" })
+  const early = yield* sql.withTransaction(lockLiveTicket(worker.id, envelope.ticketDigest))
+  const examined = yield* uploads.withPermit(
+    examineUpload(envelope, early.row.ticket, worker.enrollment.hardwareId),
+  )
+
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* lockWorker(worker.id)
+      const { row, at } = yield* lockLiveTicket(worker.id, envelope.ticketDigest)
+      const logIndex = ((yield* lockLog)?.index ?? -1) + 1
+      const { result } = examined
+      const failure: Failure | null =
+        examined.failure === null && result !== null && (yield* replayed(result))
+          ? { check: "replay", reason: "the result or one of its executions was already accepted" }
+          : examined.failure
+      const verdict = failure === null ? "accepted" : "rejected"
+      const reason = failure?.reason.slice(0, 900).toWellFormed() ?? null
+
+      const receipt: Receipt = signObject(key, {
+        kind: "receipt",
+        resultDigest: envelope.resultDigest,
+        ticketDigest: envelope.ticketDigest,
+        verdict,
+        checks:
+          failure === null
+            ? INTAKE_CHECKS
+            : INTAKE_CHECKS.slice(0, INTAKE_CHECKS.indexOf(failure.check)),
+        failedCheck: failure?.check ?? null,
+        reason,
+        requester: row.ticket.requester,
+        receivedAt: iso(at),
+        logIndex,
+        coordinatorKeyId: key.keyId,
+      })
+      yield* appendLog({
+        type: "receipt",
+        payload: {
+          receiptDigest: digestOf(receipt),
+          resultDigest: envelope.resultDigest,
+          ticketDigest: envelope.ticketDigest,
+          workerId: worker.id,
+          verdict,
+        },
+      })
+      yield* sql`INSERT INTO receipts ${sql.insert({
+        ticketId: row.id,
+        receipt: JSON.stringify(receipt),
+      })}`
+      if (failure === null && result !== null)
+        yield* sql`INSERT INTO executions ${sql.insert(
+          nonEmpty(
+            result.executions.map((e, i) => ({
+              digest: result.executionDigests[i],
+              ticketId: row.id,
+              inputDigest: e.inputDigest,
+              sample: e.sample,
+            })),
+          ),
+        )}`
+      yield* endTicket(row, {
+        outcome: verdict,
+        reason: failure === null ? null : `${failure.check}: ${reason}`,
+        at,
+        result,
+      })
+      return receipt
+    }),
+  )
+})

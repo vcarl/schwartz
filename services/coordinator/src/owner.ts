@@ -1,0 +1,255 @@
+/** What the owner does from the command line (SPEC §5.2): the registry, the manifest and jobs. */
+import { randomUUID } from "node:crypto"
+import { ArtifactStore, keys } from "@schwartz/artifact-store"
+import {
+  canonicalBytes,
+  Digest,
+  decodeStrict,
+  digestOf,
+  type EnrollmentRecord,
+  EnrollmentRequest,
+  Handle,
+  LIMITS,
+  ModelSpec,
+  signObject,
+  verifyObject,
+  workerIdOf,
+} from "@schwartz/contracts"
+import { JobFile } from "@schwartz/contracts/job-file"
+import {
+  GradeRow,
+  JobRow,
+  OperatorRow,
+  ReceiptRow,
+  UsageRecordRow,
+  WorkerRow,
+} from "@schwartz/db-schema"
+import { Effect, FileSystem, Schema } from "effect"
+import { SqlClient } from "effect/sql"
+import { appendLog, requireLoggedKey } from "./log.ts"
+import { CoordinatorKey, iso, now, OwnerError } from "./node.ts"
+import { nonEmpty, rowsOf } from "./sql.ts"
+
+const readJson = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, path: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const text = yield* fs.readFileString(path)
+    const json = yield* Effect.try({
+      try: (): unknown => JSON.parse(text),
+      catch: () => new OwnerError({ message: `${path} is not JSON` }),
+    })
+    return yield* decodeStrict(schema)(json)
+  })
+
+/** The owner vouches for the operator and the machine: M0 has no identity proof or pairing. */
+export const enroll = Effect.fnUntraced(function* (path: string, handleInput: string) {
+  const sql = yield* SqlClient.SqlClient
+  const key = yield* CoordinatorKey
+  yield* requireLoggedKey
+  const operatorHandle = yield* decodeStrict(Handle)(handleInput)
+  const request = yield* readJson(EnrollmentRequest, path)
+  if (!verifyObject(request.machinePublicKey, request))
+    return yield* new OwnerError({ message: "the request's signature does not verify" })
+  if (request.node !== key.keyId)
+    return yield* new OwnerError({ message: "the request is for another node" })
+
+  const {
+    kind: _kind,
+    node: _node,
+    signedAt: _signedAt,
+    signature: _signature,
+    ...machine
+  } = request
+  const enrolledAt = iso(yield* now)
+  const record: EnrollmentRecord = signObject(key, {
+    kind: "enrollment",
+    workerId: workerIdOf(request.machineKeyId),
+    operatorHandle,
+    ...machine,
+    attestation: { tier: "none" },
+    fingerprintWords: null,
+    calibration: null,
+    operatorApproval: null,
+    enrolledAt,
+    coordinatorKeyId: key.keyId,
+  })
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`INSERT INTO operators ${sql.insert({
+        id: randomUUID(),
+        handle: operatorHandle,
+        admittedAt: enrolledAt,
+      })} ON CONFLICT (handle) DO NOTHING`
+      const [operator] = yield* rowsOf(OperatorRow)(
+        sql`SELECT * FROM operators WHERE handle = ${operatorHandle}`,
+      )
+      if (operator === undefined) return yield* Effect.die("operator was not stored")
+      const added = yield* sql`INSERT INTO workers ${sql.insert({
+        id: record.workerId,
+        operatorId: operator.id,
+        machineKeyId: record.machineKeyId,
+        supplierAccount: operatorHandle,
+        enrollment: JSON.stringify(record),
+      })} ON CONFLICT DO NOTHING RETURNING id`
+      if (added.length === 0)
+        return yield* new OwnerError({ message: `worker ${record.workerId} is already enrolled` })
+      yield* appendLog({ type: "worker-enrolled", payload: record })
+    }),
+  )
+  return record
+})
+
+/** The key is refused from now on. A ticket it holds runs out by itself. */
+export const revoke = Effect.fnUntraced(function* (workerId: string) {
+  const sql = yield* SqlClient.SqlClient
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const [worker] = yield* rowsOf(WorkerRow)(
+        sql`UPDATE workers SET revoked_at = ${iso(yield* now)}
+          WHERE id = ${workerId} AND revoked_at IS NULL RETURNING *`,
+      )
+      if (worker === undefined)
+        return yield* new OwnerError({ message: `no unrevoked worker ${workerId}` })
+      const revoked = { workerId, machineKeyId: worker.machineKeyId }
+      yield* appendLog({ type: "key-revoked", payload: revoked })
+      return revoked
+    }),
+  )
+})
+
+/** Adds a runtime build to the manifest. Adding it again changes nothing. */
+export const addRuntime = Effect.fnUntraced(function* (input: string) {
+  const sql = yield* SqlClient.SqlClient
+  const digest = yield* decodeStrict(Digest)(input)
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const added = yield* sql`INSERT INTO runtime_builds ${sql.insert({
+        digest,
+        addedAt: iso(yield* now),
+      })} ON CONFLICT DO NOTHING RETURNING digest`
+      if (added.length > 0) yield* appendLog({ type: "runtime-build-added", payload: { digest } })
+    }),
+  )
+  return { digest }
+})
+
+/** Adding the same spec again changes nothing. */
+export const addModel = Effect.fnUntraced(function* (path: string) {
+  const sql = yield* SqlClient.SqlClient
+  const spec = yield* readJson(ModelSpec, path)
+  const digest = digestOf(spec)
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const added = yield* sql`INSERT INTO model_specs ${sql.insert({
+        digest,
+        spec: JSON.stringify(spec),
+        addedAt: iso(yield* now),
+      })} ON CONFLICT DO NOTHING RETURNING digest`
+      if (added.length > 0) yield* appendLog({ type: "model-spec-added", payload: { digest } })
+    }),
+  )
+  return { modelSpecDigest: digest }
+})
+
+/** Queues a job. The same requester and reference again returns the first job (SPEC §6.7). */
+export const addJob = Effect.fnUntraced(function* (path: string) {
+  const sql = yield* SqlClient.SqlClient
+  const store = yield* ArtifactStore
+  const job = yield* readJson(JobFile, path)
+  const inputs = job.items.map((item) => ({
+    digest: digestOf(item.input),
+    bytes: canonicalBytes(item.input),
+  }))
+  if (inputs.some((i) => i.bytes.length > LIMITS.blobBytes))
+    return yield* new OwnerError({ message: `an input is larger than ${LIMITS.blobBytes} bytes` })
+  const [model] = yield* sql<{ tokenLimit: number }>`
+    SELECT (spec->>'maxTokens')::integer AS token_limit
+    FROM model_specs WHERE digest = ${job.modelSpecDigest}`
+  if (model === undefined)
+    return yield* new OwnerError({ message: `no model spec ${job.modelSpecDigest}` })
+
+  yield* Effect.forEach(inputs, (i) => store.put(keys.input(i.digest), i.bytes), {
+    concurrency: 16,
+    discard: true,
+  })
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const id = randomUUID()
+      const added = yield* sql`INSERT INTO jobs ${sql.insert({
+        id,
+        requester: job.requester,
+        requesterReference: job.requesterReference,
+        workload: job.workload,
+        purpose: job.purpose,
+        modelSpecDigest: job.modelSpecDigest,
+        release: JSON.stringify(job.release),
+        requiresAttestation: job.requiresAttestation,
+        samples: job.samples,
+        tokenLimit: model.tokenLimit,
+        deadline: job.terms.deadline,
+        serviceClass: job.terms.serviceClass,
+        queuedAt: iso(yield* now),
+      })} ON CONFLICT (requester, requester_reference) DO NOTHING RETURNING id`
+      if (added.length === 0) {
+        const [first] = yield* rowsOf(JobRow)(
+          sql`SELECT * FROM jobs WHERE requester = ${job.requester}
+            AND requester_reference = ${job.requesterReference}`,
+        )
+        return first === undefined ? yield* Effect.die("job was not stored") : { jobId: first.id }
+      }
+      yield* sql`INSERT INTO job_items ${sql.insert(
+        nonEmpty(
+          job.items.map((item, position) => ({
+            jobId: id,
+            position,
+            itemKey: item.key,
+            inputDigest: digestOf(item.input),
+            scorer: JSON.stringify(item.scorer),
+          })),
+        ),
+      )}`
+      return { jobId: id }
+    }),
+  )
+})
+
+const jobOf = Effect.fnUntraced(function* (id: string) {
+  const sql = yield* SqlClient.SqlClient
+  const [job] = yield* rowsOf(JobRow)(sql`SELECT * FROM jobs WHERE id::text = ${id}`)
+  return job ?? (yield* new OwnerError({ message: `no job ${id}` }))
+})
+
+const GradeOfItem = Schema.Struct({
+  ...GradeRow.fields,
+  ticketId: Schema.String,
+  itemKey: Schema.String,
+  sample: Schema.Int,
+})
+
+export const showJob = Effect.fnUntraced(function* (id: string) {
+  const sql = yield* SqlClient.SqlClient
+  const { state, attempts } = yield* jobOf(id)
+  const receipts = yield* rowsOf(ReceiptRow)(
+    sql`SELECT r.* FROM receipts r JOIN tickets t ON t.id = r.ticket_id
+      WHERE t.job_id = ${id} ORDER BY t.attempt`,
+  )
+  const grades = yield* rowsOf(GradeOfItem)(
+    sql`SELECT g.*, e.ticket_id, e.sample, i.item_key
+      FROM grades g
+      JOIN executions e ON e.digest = g.execution_digest
+      JOIN tickets t ON t.id = e.ticket_id
+      JOIN job_items i ON i.job_id = t.job_id AND i.input_digest = e.input_digest
+      WHERE t.job_id = ${id} ORDER BY t.attempt, i.position, e.sample, g.scorer_digest`,
+  )
+  return { jobId: id, state, attempts, receipts: receipts.map((r) => r.receipt), grades }
+})
+
+export const usageOf = Effect.fnUntraced(function* (id: string) {
+  const sql = yield* SqlClient.SqlClient
+  yield* jobOf(id)
+  const rows = yield* rowsOf(UsageRecordRow)(
+    sql`SELECT * FROM usage_records WHERE job_id = ${id}
+      ORDER BY (record->>'attempt')::integer, record->>'recordedAt'`,
+  )
+  return rows.map((r) => r.record)
+})
