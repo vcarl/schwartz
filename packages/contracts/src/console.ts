@@ -79,6 +79,8 @@ export const WorkerSummary = Schema.Struct({
   lastSeenAt: Schema.NullOr(Timestamp),
   /** Set while it gets no new ticket; it finishes the one it holds (SPEC §8.1). */
   drainedAt: Schema.NullOr(Timestamp),
+  /** Who drained it. Null exactly when `drainedAt` is. */
+  drainedBy: Schema.NullOr(Handle),
   revokedAt: Schema.NullOr(Timestamp),
   /** The current one (SPEC §6.5). Null before the first poll. */
   advertisement: Schema.NullOr(
@@ -114,6 +116,7 @@ export const TicketSummary = Schema.Struct({
   attempt: PositiveInt,
   workerId: WorkerId,
   operatorHandle: Handle,
+  hardwareClass: Label(128),
   model: ModelRef,
   executions: PositiveInt,
   state: Schema.Literals(["live", "accepted", "rejected", "expired", "released", "cancelled"]),
@@ -317,16 +320,17 @@ const SignedInGroup = HttpApiGroup.make("console")
     }),
     /** An operator's own workers; every worker for the owner. Revoked ones too. */
     HttpApiEndpoint.get("workers", "/workers", { success: Schema.Array(WorkerSummary) }),
-    /** Only for one's own workers, the owner included. */
+    /** An operator's own workers, any for the owner. The owner's drain replaces an operator's. */
     HttpApiEndpoint.post("drain", "/workers/:workerId/drain", {
       ...worker,
       success: HttpApiSchema.NoContent,
       error: [NotFound, Conflict],
     }),
+    /** Refuses an operator with `owner-only` when the owner drained the worker. */
     HttpApiEndpoint.post("resume", "/workers/:workerId/resume", {
       ...worker,
       success: HttpApiSchema.NoContent,
-      error: [NotFound, Conflict],
+      error: [Forbidden, NotFound, Conflict],
     }),
     /** The owner may revoke any worker, an operator their own. */
     HttpApiEndpoint.post("revokeOptions", "/workers/:workerId/revoke/options", {

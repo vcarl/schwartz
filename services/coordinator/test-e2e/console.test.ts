@@ -82,8 +82,14 @@ afterAll(async () => {
   await Effect.runPromise(Scope.close(scope, Exit.void))
 })
 
+interface Invite {
+  readonly token: string
+  readonly link: string
+  readonly expiresAt: string
+  readonly role: string
+}
 const invited = async (role: "owner" | "operator" = "operator") =>
-  (await cli<{ invite: string }>("invite", "--role", role)).invite
+  (await runCli<Invite>({ ...env, ORIGIN: origin() }, "invite", "--role", role)).token
 
 const signUp = async (
   b: Browser,
@@ -158,6 +164,20 @@ describe("accounts (SPEC §4.2)", () => {
       `SELECT entry->'payload' AS payload FROM log_entries WHERE entry->>'type' = 'operator-admitted'`,
     )
     expect(entry).toEqual({ payload: { handle: "ada" } })
+  })
+
+  it("prints an invite with its link, and makes none it cannot link to", async () => {
+    const ask = (over: Env) => runCli<Invite>({ ...env, ...over }, "invite", "--role", "owner")
+    const { token, link, expiresAt, role } = await ask({ ORIGIN: "https://console.example" })
+    expect(link).toBe(`https://console.example/#/sign-up/${token}`)
+    expect(role).toBe("owner")
+    expect(Date.parse(expiresAt) - Date.now()).toBeGreaterThan(6.9 * 24 * 3600 * 1_000)
+    expect((await ask({ ORIGIN: undefined, PORT: "8123" })).link).toMatch(
+      /^http:\/\/localhost:8123\/#/,
+    )
+    const [before] = await query("SELECT count(*)::int AS n FROM invites")
+    await expect(ask({ ORIGIN: undefined, PORT: "0" })).rejects.toThrow()
+    expect(await query("SELECT count(*)::int AS n FROM invites")).toEqual([before])
   })
 
   it("refuses an expired or invented invite, and a handle that is taken", async () => {
@@ -489,6 +509,7 @@ describe("workers and work", () => {
     expect(mine).toMatchObject({
       workerId: worker.workerId,
       drainedAt: expect.any(String),
+      drainedBy: "ann",
       advertisement: { models: [{ name: model.name }] },
       currentTicket: { ticketId: held.ticketId, model: { name: model.name }, executions: 4 },
     })
@@ -513,6 +534,7 @@ describe("workers and work", () => {
     expect(shown).toMatchObject([
       {
         ticketId: next.ticketId,
+        hardwareClass: "test-cpu",
         receipt: { verdict: "rejected", failedCheck: "body", reason: null },
       },
       { ticketId: held.ticketId, receipt: { verdict: "accepted", failedCheck: null } },
@@ -575,6 +597,31 @@ describe("workers and work", () => {
     expect((await ann.post(`workers/${worker.workerId}/resume`)).body).toMatchObject({
       reason: "worker-revoked",
     })
+  })
+
+  it("only the owner undoes the owner's drain", async () => {
+    const [op, owner] = [await user("driver"), await user("dispatcher", "owner")]
+    const { workerId } = await paired(op)
+    const drainedBy = async () => (await op.get("workers")).body[0].drainedBy
+    const act = async (u: User, verb: string) =>
+      (await u.post(`workers/${workerId}/${verb}`)).status
+    expect(await drainedBy()).toBeNull()
+    expect(await act(op, "drain")).toBe(204)
+    expect(await drainedBy()).toBe("driver")
+    // The owner's drain takes over the operator's, and the operator cannot take it back.
+    expect(await act(owner, "drain")).toBe(204)
+    expect(await act(op, "drain")).toBe(204)
+    expect(await drainedBy()).toBe("dispatcher")
+    expect(await op.post(`workers/${workerId}/resume`)).toMatchObject({
+      status: 403,
+      body: { reason: "owner-only" },
+    })
+    expect(await drainedBy()).toBe("dispatcher")
+    expect(await act(owner, "resume")).toBe(204)
+    expect(await drainedBy()).toBeNull()
+    expect(await act(op, "drain")).toBe(204)
+    expect(await act(owner, "resume")).toBe(204)
+    expect(await drainedBy()).toBeNull()
   })
 
   it("the owner invites operators and requeues a job that ran out of attempts", async () => {
