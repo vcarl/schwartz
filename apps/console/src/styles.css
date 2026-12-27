@@ -142,3 +142,9 @@ td {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+.warning {
+  border: 3px solid var(--danger);
+}
+.warning strong {
+  color: var(--danger);
+}
