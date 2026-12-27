@@ -153,7 +153,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 4.3 Passkeys and hardware-bound machine keys
 
-- **Passkeys** sign the operator in, with user verification, and approve exactly three things: enrollment, revocation of their own keys, and changes to account identity. They never approve individual jobs. An account may hold several passkeys. If one is lost or stolen, the owner can remove an account's passkeys and end its sessions, and issue an invite that adds a new passkey to the same account; both are command-line actions.
+- **Passkeys** sign the operator in, with user verification, and approve exactly three things: enrollment, revocation of their own keys, and changes to account identity. They never approve individual jobs. An account may hold several passkeys. If one is lost or stolen, the owner can remove an account's passkeys and end its sessions, and issue an invite, valid for one hour, that adds a new passkey to the same account; both are command-line actions. The reset lists the machines the account enrolled and the accounts it invited, so that the owner can revoke or reset any that a thief added.
 - **Machine keys** are P-256 and never leave the hardware:
   - **macOS:** a Secure Enclave key created by the Mac app. Attested (4.4). A Mac may also run the command-line worker, with a key file as on Linux; it is then **unattested**, labelled so everywhere, and treated exactly like an unattested Linux worker.
   - **Linux:** a TPM 2.0 resident key where a TPM exists, else a key file readable only by the daemon's user. The network cannot tell these apart in v1, so every Linux worker is **unattested**: admitted at that tier with the 10% recheck floor (§4.9).
