@@ -33,9 +33,10 @@ const once = drain(new Map(), Number.POSITIVE_INFINITY).pipe(
 // A database or store outage is logged and retried with backoff (1 s up to 30 s); the process stays up.
 const forever = Effect.gen(function* () {
   const failures = new Map<string, number>()
+  const worked = new Map<string, number>()
   let backoff = 1
   while (true) {
-    const pass = yield* Effect.result(drain(failures, RETRY_MS))
+    const pass = yield* Effect.result(drain(failures, RETRY_MS, undefined, worked))
     if (pass._tag === "Success") backoff = 1
     else {
       process.stderr.write(

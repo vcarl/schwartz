@@ -8,18 +8,18 @@ const config = { kind: "exact-match", expected: "tangerine" } as const
 describe("scoring rules version (SPEC §7.1)", () => {
   // Golden: if this fails you changed a digest input or a scorer's behavior; bump the version.
   it("pins the scorer digest to the rules version", () => {
-    expect(SCORING_RULES_VERSION).toBe(3)
+    expect(SCORING_RULES_VERSION).toBe(4)
     expect(scorerDigest(config)).toBe(
-      "52809a2e7196de043ee16d69d4a2e8d7055ddc641b9b8e323ad9fe0471f3c0b8",
+      "958b2ed06d2ab7362ce90c06d34801c4d66cf5127680beec6c34495336fe2af0",
     )
   })
   it("binds a code-exec digest to the sandbox image, an exact-match one to none", () => {
     const code = { kind: "code-exec", language: "python", testCode: "pass" } as const
     expect(scorerDigest(code)).toBe(
-      digestOf({ config: code, scoringRulesVersion: 3, sandboxImageDigest: SANDBOX_IMAGE }),
+      digestOf({ config: code, scoringRulesVersion: 4, sandboxImageDigest: SANDBOX_IMAGE }),
     )
     expect(scorerDigest(config)).toBe(
-      digestOf({ config, scoringRulesVersion: 3, sandboxImageDigest: null }),
+      digestOf({ config, scoringRulesVersion: 4, sandboxImageDigest: null }),
     )
   })
   it("a different config has a different digest", () => {
