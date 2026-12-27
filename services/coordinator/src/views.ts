@@ -45,6 +45,7 @@ const WorkerView = Schema.Struct({
   advertisement: Schema.NullOr(Advertisement),
   lastSeenAt: Schema.NullOr(Time),
   drainedAt: Schema.NullOr(Time),
+  drainedBy: Schema.NullOr(Schema.String),
   revokedAt: Schema.NullOr(Time),
   ticket: Schema.NullOr(Ticket),
   progress: Schema.NullOr(Schema.Int),
@@ -58,9 +59,10 @@ export const workers = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   const rows = yield* rowsOf(WorkerView)(sql`
     SELECT o.handle AS operator_handle, w.enrollment, w.advertisement,
-      w.last_seen_at, w.drained_at, w.revoked_at, t.ticket, t.progress, t.lease_expires_at, ended.*
+      w.last_seen_at, w.drained_at, d.handle AS drained_by, w.revoked_at, t.ticket, t.progress, t.lease_expires_at, ended.*
     FROM workers w
     JOIN operators o ON o.id = w.operator_id
+    LEFT JOIN operators d ON d.id = w.drained_by
     LEFT JOIN tickets t ON t.worker_id = w.id AND t.state = 'live'
     CROSS JOIN LATERAL (
       SELECT count(*) FILTER (WHERE e.state = 'accepted')::integer AS accepted,
@@ -91,6 +93,7 @@ export const workers = Effect.gen(function* () {
       enrolledAt: enrollment.enrolledAt,
       lastSeenAt: time(r.lastSeenAt),
       drainedAt: time(r.drainedAt),
+      drainedBy: r.drainedBy,
       revokedAt: time(r.revokedAt),
       advertisement:
         ad === null
@@ -121,6 +124,7 @@ export const workers = Effect.gen(function* () {
 
 const TicketView = Schema.Struct({
   operatorHandle: Schema.String,
+  hardwareClass: Schema.String,
   attempt: Schema.Int,
   ticket: Ticket,
   modelName: Schema.NullOr(Schema.String),
@@ -133,7 +137,7 @@ export const tickets = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   const { role } = yield* CurrentOperator
   const rows = yield* rowsOf(TicketView)(sql`
-    SELECT o.handle AS operator_handle, t.attempt, t.ticket, m.spec->>'name' AS model_name,
+    SELECT o.handle AS operator_handle, w.enrollment->>'hardwareClass' AS hardware_class, t.attempt, t.ticket, m.spec->>'name' AS model_name,
       t.state, t.ended_at, r.receipt
     FROM tickets t
     JOIN workers w ON w.id = t.worker_id
@@ -143,12 +147,22 @@ export const tickets = Effect.gen(function* () {
     WHERE ${yield* visible}
     ORDER BY t.issued_at DESC, t.id LIMIT ${NEWEST}`)
   return rows.map(
-    ({ operatorHandle, attempt, ticket, modelName, state, endedAt, receipt }): TicketSummary => ({
+    ({
+      operatorHandle,
+      hardwareClass,
+      attempt,
+      ticket,
+      modelName,
+      state,
+      endedAt,
+      receipt,
+    }): TicketSummary => ({
       ticketId: ticket.ticketId,
       jobId: ticket.jobId,
       attempt,
       workerId: ticket.workerId,
       operatorHandle,
+      hardwareClass,
       model: { digest: ticket.modelSpecDigest, name: modelName },
       executions: ticket.inputs.length * ticket.samples,
       state,

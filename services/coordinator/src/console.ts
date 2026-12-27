@@ -68,25 +68,37 @@ const ownerOnly = Effect.gen(function* () {
   return me
 })
 
-/** An unrevoked worker of this session's operator; with `any`, the owner may name any worker. */
-const workerOf = Effect.fnUntraced(function* (workerId: string, any: boolean) {
+/** An unrevoked worker that this session may act on: the owner any, an operator their own. */
+const workerOf = Effect.fnUntraced(function* (workerId: string) {
   const sql = yield* SqlClient.SqlClient
   const { operatorId, role } = yield* CurrentOperator
   const [worker] = yield* rowsOf(WorkerRow)(sql`SELECT * FROM workers WHERE id = ${workerId}`)
-  if (worker === undefined || (worker.operatorId !== operatorId && !(any && role === "owner")))
+  if (worker === undefined || (worker.operatorId !== operatorId && role !== "owner"))
     return yield* new NotFound()
   if (worker.revokedAt !== null) return yield* new Conflict({ reason: "worker-revoked" })
   return worker
 })
 
-/** Draining twice keeps the first time. */
-const setDrained = Effect.fnUntraced(function* (workerId: string, drained: boolean) {
+/** Draining twice keeps the first time. The owner's name replaces an operator's, never the reverse. */
+const drain = Effect.fnUntraced(function* (workerId: string) {
   const sql = yield* SqlClient.SqlClient
-  yield* workerOf(workerId, false)
-  const at = drained ? iso(yield* now) : null
-  yield* sql`UPDATE workers
-    SET drained_at = CASE WHEN ${drained}::boolean THEN coalesce(drained_at, ${at}::timestamptz) END
+  const { operatorId, role } = yield* CurrentOperator
+  yield* workerOf(workerId)
+  yield* sql`UPDATE workers SET drained_at = coalesce(drained_at, ${iso(yield* now)}),
+      drained_by = CASE WHEN drained_by IS NULL OR ${role === "owner"}::boolean
+        THEN ${operatorId}::uuid ELSE drained_by END
     WHERE id = ${workerId}`
+})
+
+/** One statement, so that an operator cannot undo a drain that the owner is just making. */
+const resume = Effect.fnUntraced(function* (workerId: string) {
+  const sql = yield* SqlClient.SqlClient
+  const { operatorId, role } = yield* CurrentOperator
+  yield* workerOf(workerId)
+  const resumed = yield* sql`UPDATE workers SET drained_at = NULL, drained_by = NULL
+    WHERE id = ${workerId} AND (${role === "owner"}::boolean
+      OR drained_by IS NULL OR drained_by = ${operatorId}) RETURNING id`
+  if (resumed.length === 0) return yield* new Forbidden({ reason: "owner-only" })
 })
 
 const revocation = (operatorId: string, workerId: string) =>
@@ -126,19 +138,19 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (handlers) =>
       ),
     )
     .handle("workers", () => answer(workers))
-    .handle("drain", ({ params }) => answer(setDrained(params.workerId, true)))
-    .handle("resume", ({ params }) => answer(setDrained(params.workerId, false)))
+    .handle("drain", ({ params }) => answer(drain(params.workerId)))
+    .handle("resume", ({ params }) => answer(resume(params.workerId)))
     .handle("revokeOptions", ({ params }) =>
       Effect.gen(function* () {
         const { operatorId } = yield* CurrentOperator
-        yield* workerOf(params.workerId, true)
+        yield* workerOf(params.workerId)
         return yield* passkeyOptions(revocation(operatorId, params.workerId))
       }).pipe(answer),
     )
     .handle("revoke", ({ params: { workerId }, payload }) =>
       Effect.gen(function* () {
         const { operatorId } = yield* CurrentOperator
-        yield* workerOf(workerId, true)
+        yield* workerOf(workerId)
         yield* verifyAssertion(payload.response, revocation(operatorId, workerId))
         yield* revoke(workerId).pipe(
           Effect.catchTag("OwnerError", () => new Conflict({ reason: "worker-revoked" })),

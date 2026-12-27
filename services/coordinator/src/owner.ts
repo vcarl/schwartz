@@ -27,7 +27,7 @@ import { Effect, FileSystem, Schema } from "effect"
 import { SqlClient } from "effect/sql"
 import { admitWorker, machineOf } from "./enrollment.ts"
 import { appendLog, requireLoggedKey } from "./log.ts"
-import { CoordinatorKey, iso, now, OwnerError } from "./node.ts"
+import { CoordinatorKey, configuredOrigin, iso, now, OwnerError } from "./node.ts"
 import { nonEmpty, rowsOf } from "./sql.ts"
 import { newToken, shaOf } from "./token.ts"
 
@@ -108,6 +108,13 @@ export const revoke = Effect.fnUntraced(function* (workerId: string) {
       return revoked
     }),
   )
+})
+
+/** For the command line, the only place an owner can be invited. */
+export const inviteWithLink = Effect.fnUntraced(function* (role: Role) {
+  const { origin } = yield* configuredOrigin
+  const { invite: token, expiresAt } = yield* createInvite(role, null)
+  return { token, link: `${origin}/#/sign-up/${token}`, expiresAt, role }
 })
 
 /** Adds a runtime build to the manifest. Adding it again changes nothing. */

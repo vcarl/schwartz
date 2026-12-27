@@ -29,7 +29,9 @@ CREATE TABLE workers (
   advertisement jsonb,
   last_seen_at timestamptz,
   drained_at timestamptz,
+  drained_by uuid REFERENCES operators,
   revoked_at timestamptz,
+  CHECK ((drained_at IS NULL) = (drained_by IS NULL)),
   CHECK (id = left(machine_key_id, 12))
 );
 COMMENT ON COLUMN workers.supplier_account IS
