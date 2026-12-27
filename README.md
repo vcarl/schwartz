@@ -18,6 +18,7 @@ pnpm fix          # apply formatting, lint fixes and import sorting
 | `pnpm boundaries` | Workspace dependency rules derived from the spec (`tools/boundaries`) |
 | `pnpm typecheck` | TypeScript 7, strict, per project (Nx-cached) |
 | `pnpm test` | Vitest per project (Nx-cached) |
+| `pnpm e2e` | Tests in `test-e2e/`; start the stack first: `docker compose up -d --wait` |
 
 ## Layout
 

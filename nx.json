@@ -18,6 +18,9 @@
     "test": {
       "cache": true,
       "inputs": ["default", "^production"]
+    },
+    "e2e": {
+      "cache": false
     }
   }
 }
