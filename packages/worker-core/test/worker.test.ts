@@ -1,0 +1,129 @@
+import {
+  buildRequest,
+  decodeResult,
+  digestBytes,
+  digestOf,
+  generateKeyPair,
+  type InputBlob,
+  verifyObject,
+} from "@schwartz/contracts"
+import { fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
+import { Effect, Fiber, Layer } from "effect"
+import { expect, it } from "vitest"
+import { fakeRuntimeLayer, maxBodySize, Runtime, runOnce } from "../src/index.ts"
+import { RuntimeError } from "../src/runtime.ts"
+import { makeStub, type Options } from "./stub.ts"
+
+const fake = (delayMs = 0) => fakeRuntimeLayer({ delayMs, abortAfter: 0 })
+
+const run = (options: Options = {}, runtime: Layer.Layer<Runtime> = fake()) => {
+  const stub = makeStub(options)
+  const program = runOnce(stub.config).pipe(
+    Effect.provide(runtime),
+    Effect.provide(stub.client),
+    maxBodySize,
+  )
+  return { stub, program }
+}
+
+it("runs a ticket and uploads a signed result that decodes and matches the ticket (SPEC §4.7)", async () => {
+  const { stub, program } = run()
+  stub.failNext(2) // dropped connections are retried
+  const outcome = await Effect.runPromise(program)
+  expect(outcome).toMatchObject({ outcome: "receipt", receipt: { verdict: "accepted" } })
+
+  expect(stub.kinds()).toEqual(["poll", "heartbeat", "upload", "finalize"])
+  for (const r of stub.requests)
+    expect(verifyObject(stub.config.machine.pair.publicKey, r.body as never)).toBe(true)
+  const finalize = stub.requests.at(-1)?.body as {
+    envelope: { resultDigest: string; executionCount: number }
+  }
+  const bytes = [...stub.uploads.values()][0] ?? new Uint8Array()
+  expect(digestBytes(bytes)).toBe(finalize.envelope.resultDigest)
+  const result = await Effect.runPromise(decodeResult(bytes))
+  expect(result.header.ticketDigest).toBe(digestOf(stub.ticket))
+  expect(finalize.envelope.executionCount).toBe(4)
+  // Seeds come from the ticket, and the request digest is the one intake rebuilds (SPEC §5.6).
+  const item = fakeJobFile.items[1]?.input as InputBlob
+  expect(result.executions[3]).toMatchObject({
+    inputDigest: stub.ticket.inputs[1],
+    sample: 1,
+    seed: 4,
+    requestDigest: buildRequest(fakeModelSpec, item, 4).digest,
+  })
+})
+
+it.each([
+  ["a ticket signed by another key", { signWith: generateKeyPair() }],
+  [
+    "a ticket for another worker",
+    { tamper: (t: Record<string, unknown>) => ({ ...t, workerId: "0".repeat(12) }) },
+  ],
+  [
+    "a ticket for another node",
+    { tamper: (t: Record<string, unknown>) => ({ ...t, node: "ab".repeat(32) }) },
+  ],
+])("drops %s without a heartbeat, release or upload (SPEC §4.6)", async (_, options) => {
+  const { stub, program } = run(options)
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "dropped" })
+  expect(stub.kinds()).toEqual(["poll"])
+})
+
+it("advertises the model specs it holds and releases a ticket for another", async () => {
+  const held = digestOf(fakeModelSpec)
+  const ok = run()
+  await Effect.runPromise(ok.program)
+  expect(ok.stub.requests[0]?.body).toMatchObject({ advertisement: { modelSpecs: [held] } })
+
+  const other = run({ tamper: (t) => ({ ...t, modelSpecDigest: "cd".repeat(32) }) })
+  expect(await Effect.runPromise(other.program)).toMatchObject({
+    outcome: "released",
+    reason: "model spec not held",
+  })
+})
+
+it("releases a ticket whose input does not hash to its digest", async () => {
+  const { stub, program } = run({ tamperInput: true })
+  expect(await Effect.runPromise(program)).toMatchObject({
+    outcome: "released",
+    reason: "input digest mismatch",
+  })
+  expect(stub.kinds()).toEqual(["poll", "heartbeat", "release"])
+})
+
+it("releases rather than seals a result holding a host path (SPEC §5.6)", async () => {
+  const leaky = Layer.effect(Runtime)(
+    Effect.gen(function* () {
+      const base = yield* Runtime
+      return {
+        ...base,
+        complete: () => Effect.fail(new RuntimeError({ message: "cannot open /home/bob/m.gguf" })),
+      }
+    }),
+  ).pipe(Layer.provide(fake()))
+  const { stub, program } = run({}, leaky)
+  const outcome = await Effect.runPromise(program)
+  expect(outcome).toMatchObject({ outcome: "released" })
+  expect(JSON.stringify(outcome)).not.toContain("bob")
+  expect(stub.kinds()).toEqual(["poll", "heartbeat", "release"])
+})
+
+it("heartbeats in the background and drops the result once the lease is gone (SPEC §4.6)", async () => {
+  const { stub, program } = run({ leaseMs: 600, loseLeaseAt: 3 }, fake(300))
+  expect(await Effect.runPromise(program)).toMatchObject({ outcome: "dropped" })
+  expect(stub.kinds().filter((k) => k === "heartbeat")).toHaveLength(3)
+  expect(stub.kinds()).not.toContain("upload")
+})
+
+it("releases the held ticket when interrupted, as on SIGTERM", async () => {
+  const { stub, program } = run({}, fake(300))
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(program)
+      yield* Effect.sleep(200)
+      yield* Fiber.interrupt(fiber)
+    }),
+  )
+  expect(stub.kinds()).toEqual(["poll", "heartbeat", "release"])
+  expect(stub.requests.at(-1)?.body).toMatchObject({ reason: "worker shutting down" })
+})
