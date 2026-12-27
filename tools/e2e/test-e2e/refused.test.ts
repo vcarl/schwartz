@@ -1,9 +1,9 @@
 /** SPEC §5.3: what the coordinator refuses (checks 1-2: error, no receipt) or rejects (3-9: receipt). */
 import { digestOf, verifyObject } from "@schwartz/contracts"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { ACCEPT_SECONDS, type Scenario, startScenario } from "../src/harness.ts"
-import { executionCount, grades, receipts, tickets } from "../src/queries.ts"
-import { receiptOf, TestWorker } from "../src/worker-api.ts"
+import { ACCEPT_SECONDS, LEASE_SECONDS, type Scenario, startScenario } from "../src/harness.ts"
+import { executionCount, grades, jobState, receipts, tickets } from "../src/queries.ts"
+import { acceptedReceipt, receiptOf, TestWorker } from "../src/worker-api.ts"
 
 let s: Scenario
 let close: (() => Promise<void>) | undefined
@@ -12,6 +12,14 @@ beforeEach(async () => {
   ;({ scenario: s, close } = await startScenario())
 })
 afterEach(() => close?.())
+
+/** The ended ticket put the job back in the queue, and a poll leases it under a new ticket. */
+const requeued = async (worker: TestWorker, jobId: string, endedTicketId: string) => {
+  expect(await jobState(s, jobId)).toMatchObject({ state: "queued" })
+  const again = await worker.assignment()
+  expect(again.ticket.jobId).toBe(jobId)
+  expect(again.ticket.ticketId).not.toBe(endedTicketId)
+}
 
 /** Nothing was accepted, nothing was graded. */
 const nothingAccepted = async () => {
@@ -23,7 +31,7 @@ const nothingAccepted = async () => {
 describe("a result that must not be accepted", () => {
   it("is rejected at check body when the uploaded bytes differ from the signed digest", async () => {
     const worker = await TestWorker.make(s, "a")
-    await s.addJob("job-1")
+    const jobId = await s.addJob("job-1")
     const { ticket, ...assignment } = await worker.assignment()
     const result = worker.result({ ticket, ...assignment })
     const changed = Buffer.from(result.bytes).toString().replace("tangerine", "tangerinX")
@@ -37,6 +45,7 @@ describe("a result that must not be accepted", () => {
     expect(receipt.checks).toEqual(["envelope", "ticket"])
     expect(verifyObject(s.coordinatorPublicKey, receipt)).toBe(true)
     expect((await tickets(s))[0]?.state).toBe("rejected")
+    expect(await jobState(s, jobId)).toMatchObject({ state: "queued" })
     await nothingAccepted()
   })
 
@@ -45,7 +54,7 @@ describe("a result that must not be accepted", () => {
     await s.addJob("job-1")
     const assignment = await worker.assignment()
     const result = worker.result(assignment)
-    expect(receiptOf(await worker.submit(assignment.ticket, result)).verdict).toBe("accepted")
+    acceptedReceipt(await worker.submit(assignment.ticket, result))
 
     const again = await worker.submit(assignment.ticket, result)
     expect(again).toEqual({ status: 409, body: { _tag: "TicketNotLive", reason: "ended" } })
@@ -58,7 +67,7 @@ describe("a result that must not be accepted", () => {
     await s.addJob("job-1")
     const first = await worker.assignment()
     const old = worker.result(first)
-    expect(receiptOf(await worker.submit(first.ticket, old)).verdict).toBe("accepted")
+    acceptedReceipt(await worker.submit(first.ticket, old))
 
     await s.addJob("job-2")
     const second = await worker.assignment()
@@ -104,7 +113,7 @@ describe("a result that must not be accepted", () => {
 
   it("is refused as expired when submitted after its lease ran out", async () => {
     const worker = await TestWorker.make(s, "a")
-    await s.addJob("job-1")
+    const jobId = await s.addJob("job-1")
     const assignment = await worker.assignment()
     const result = worker.result(assignment)
     await new Promise((r) => setTimeout(r, (ACCEPT_SECONDS + 2) * 1000))
@@ -117,6 +126,61 @@ describe("a result that must not be accepted", () => {
       expired,
     )
     expect(await receipts(s)).toEqual([])
+    await nothingAccepted()
+    await requeued(worker, jobId, assignment.ticket.ticketId)
+  })
+
+  it("is refused as expired when the lease lapses after a valid upload, and the job is leased again", async () => {
+    const worker = await TestWorker.make(s, "a")
+    const jobId = await s.addJob("job-1")
+    const assignment = await worker.assignment()
+    const result = worker.result(assignment)
+    expect((await worker.heartbeat(assignment.ticket)).status).toBe(200)
+    const slot = await worker.upload(assignment.ticket, result.digest, result.bytes.length)
+    expect(slot.status).toBe(200)
+    const put = await fetch((slot.body as { url: string }).url, {
+      method: "PUT",
+      body: result.bytes,
+    })
+    expect(put.ok).toBe(true)
+    await new Promise((r) => setTimeout(r, (LEASE_SECONDS + 2) * 1000))
+
+    expect(await worker.finalize(assignment.ticket, result.digest, result.executionCount)).toEqual({
+      status: 409,
+      body: { _tag: "TicketNotLive", reason: "expired" },
+    })
+    expect(await receipts(s)).toEqual([])
+    await nothingAccepted()
+    await requeued(worker, jobId, assignment.ticket.ticketId)
+  })
+
+  it("is refused as ended when a used ticket goes straight to finalize", async () => {
+    const worker = await TestWorker.make(s, "a")
+    await s.addJob("job-1")
+    const assignment = await worker.assignment()
+    const result = worker.result(assignment)
+    acceptedReceipt(await worker.submit(assignment.ticket, result))
+
+    expect(await worker.finalize(assignment.ticket, result.digest, result.executionCount)).toEqual({
+      status: 409,
+      body: { _tag: "TicketNotLive", reason: "ended" },
+    })
+    expect((await receipts(s)).filter((r) => r.verdict === "accepted")).toHaveLength(1)
+  })
+
+  it("is refused when another key claims an enrolled worker's key id", async () => {
+    const real = await TestWorker.make(s, "a")
+    const attacker = (await TestWorker.make(s, "b", false)).impersonate(real)
+    await s.addJob("job-1")
+    const assignment = await real.assignment()
+    const result = real.result(assignment)
+
+    const refused = { status: 403, body: { _tag: "RequestRefused", reason: "bad-signature" } }
+    expect(await attacker.poll()).toEqual(refused)
+    expect(
+      await attacker.finalize(assignment.ticket, result.digest, result.executionCount),
+    ).toEqual(refused)
+    expect((await tickets(s)).map((t) => t.state)).toEqual(["live"])
     await nothingAccepted()
   })
 })
