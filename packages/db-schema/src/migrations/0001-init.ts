@@ -59,13 +59,17 @@ CREATE TABLE jobs (
   service_class text NOT NULL CHECK (service_class IN ('firm', 'interruptible')),
   state text NOT NULL DEFAULT 'queued'
     CHECK (state IN ('queued', 'leased', 'accepted', 'abandoned')),
-  attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  attempt_limit integer NOT NULL DEFAULT 5,
   queued_at timestamptz NOT NULL,
-  UNIQUE (requester, requester_reference)
+  UNIQUE (requester, requester_reference),
+  CHECK (attempts <= attempt_limit)
 );
 CREATE INDEX jobs_queue ON jobs (queued_at) WHERE state = 'queued';
 COMMENT ON COLUMN jobs.attempts IS
-  'Tickets issued so far. After 5 the job is abandoned and waits for the owner (SPEC §4.6).';
+  'Tickets issued so far. Never falls: ticket attempt numbers come from it.';
+COMMENT ON COLUMN jobs.attempt_limit IS
+  'At this many attempts the job is abandoned; the owner''s re-queue raises it by 5 (SPEC §4.6).';
 COMMENT ON COLUMN jobs.queued_at IS 'When it last entered the queue.';
 
 CREATE TABLE job_items (
@@ -85,7 +89,7 @@ CREATE TABLE tickets (
   id uuid PRIMARY KEY,
   job_id uuid NOT NULL REFERENCES jobs,
   worker_id text NOT NULL REFERENCES workers,
-  attempt integer NOT NULL CHECK (attempt BETWEEN 1 AND 5),
+  attempt integer NOT NULL CHECK (attempt >= 1),
   digest digest NOT NULL UNIQUE,
   ticket jsonb NOT NULL,
   issued_at timestamptz NOT NULL,
@@ -104,6 +108,13 @@ CREATE INDEX tickets_lease ON tickets (lease_expires_at) WHERE state = 'live';
 COMMENT ON COLUMN tickets.accepted_at IS 'The first heartbeat, which accepts the ticket (SPEC §4.6).';
 COMMENT ON COLUMN tickets.lease_expires_at IS
   'acceptBy until the first heartbeat, then moved by each one; never past expiresAt.';
+
+CREATE TABLE coordinator_alive (
+  only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+  at timestamptz NOT NULL
+);
+COMMENT ON TABLE coordinator_alive IS
+  'When the coordinator last wrote here. It writes every second, so a gap is an outage (SPEC §5.5).';
 
 CREATE TABLE log_entries (
   index integer GENERATED ALWAYS AS ((entry->>'index')::integer) STORED PRIMARY KEY,
