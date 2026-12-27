@@ -45,15 +45,20 @@ CREATE TABLE invites (
   token_sha digest PRIMARY KEY,
   role text NOT NULL CHECK (role IN ('owner', 'operator')),
   created_by uuid REFERENCES operators,
+  for_operator uuid REFERENCES operators,
   created_at timestamptz NOT NULL,
   expires_at timestamptz NOT NULL,
-  used_by uuid UNIQUE REFERENCES operators,
-  CHECK (role = 'operator' OR created_by IS NULL)
+  used_by uuid REFERENCES operators,
+  CHECK (role = 'operator' OR created_by IS NULL),
+  CHECK (for_operator IS NULL OR created_by IS NULL)
 );
 COMMENT ON COLUMN invites.token_sha IS
   'Invites, sessions and enrollment tokens are stored only as the SHA-256 of their text.';
 COMMENT ON COLUMN invites.created_by IS
   'Null when made on the command line, the only place an owner can be invited (SPEC §4.2).';
+
+COMMENT ON COLUMN invites.for_operator IS
+  'Set when it adds a passkey to this account instead of making one (SPEC §4.3).';
 
 CREATE TABLE passkeys (
   credential_id text PRIMARY KEY,

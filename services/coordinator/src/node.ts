@@ -1,4 +1,5 @@
 /** This node's signing key (SPEC §5.5) and its lease settings (SPEC §4.6). */
+import { isIP } from "node:net"
 import {
   exportPrivateKey,
   generateKeyPair,
@@ -94,6 +95,51 @@ export const configuredOrigin = Effect.gen(function* () {
   return origin
 })
 
+/** One spelling per address: an IPv4 one may arrive written as IPv6. */
+export const plainAddress = (address: string): string => {
+  const text = address.trim().replace(/^::ffff:(?=\d+\.)/i, "")
+  return isIP(text) === 6 ? (URL.parse(`http://[${text}]`)?.hostname.slice(1, -1) ?? text) : text
+}
+
+/**
+ * `TRUSTED_PROXY`: the address of the reverse proxy in front of this node, or `none`. A node with
+ * an https origin has to say: this process serves plain HTTP, so something stands in front of it.
+ */
+const trustedProxy = Effect.fnUntraced(function* (origin: URL) {
+  const value = Option.getOrNull(yield* Config.option(Config.NonEmptyString("TRUSTED_PROXY")))
+  if (value === "none" || (value === null && origin.protocol !== "https:")) return null
+  if (value === null || isIP(value) === 0)
+    return yield* new OwnerError({
+      message:
+        "TRUSTED_PROXY must be the IP address that your HTTPS proxy connects from (127.0.0.1 if " +
+        "it runs on this machine), or `none`. Without it every visitor seems to come from the " +
+        "proxy, and shares one rate limit: a few requests from one of them lock everyone out.",
+    })
+  return plainAddress(value)
+})
+
+/** SPEC §5.2: workers talk to a node only over HTTPS, unless it is on localhost. */
+const requireHttps = Effect.fnUntraced(function* (name: string, url: URL, allowHttp: boolean) {
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && (local || allowHttp)))
+    return yield* new OwnerError({
+      message: `${name} must be https, unless it is localhost. For development, set ALLOW_HTTP=1`,
+    })
+})
+
+/** What `ArtifactStore` puts in presigned URLs, for workers to use. */
+const storageUrl = Effect.gen(function* () {
+  const text = yield* Config.NonEmptyString("S3_PUBLIC_ENDPOINT").pipe(
+    Config.orElse(() => Config.NonEmptyString("S3_ENDPOINT")),
+  )
+  return (
+    URL.parse(text) ??
+    (yield* new OwnerError({
+      message: "S3_PUBLIC_ENDPOINT must be a URL such as https://s3.example.org",
+    }))
+  )
+})
+
 /** The addresses this node answers on. */
 export class Site extends Context.Service<
   Site,
@@ -102,7 +148,7 @@ export class Site extends Context.Service<
     readonly origin: URL
     /** `PUBLIC_URL`: the coordinator as workers reach it. */
     readonly publicUrl: URL
-    /** `TRUSTED_PROXY`: the address of the reverse proxy in front of this node, if there is one. */
+    /** The only peer whose `X-Forwarded-For` counts. */
     readonly trustedProxy: string | null
   }
 >()("@schwartz/coordinator/Site") {
@@ -112,13 +158,15 @@ export class Site extends Context.Service<
       const { address } = yield* HttpServer.HttpServer
       const port = "port" in address ? address.port : 0
       const origin = yield* consoleOrigin(port)
-      return {
-        origin,
-        publicUrl: yield* originFrom("PUBLIC_URL", origin.origin),
-        trustedProxy: Option.getOrNull(
-          yield* Config.option(Config.NonEmptyString("TRUSTED_PROXY")),
-        ),
-      }
+      const publicUrl = yield* originFrom("PUBLIC_URL", origin.origin)
+      const allowHttp = Option.contains(yield* Config.option(Config.String("ALLOW_HTTP")), "1")
+      if (allowHttp)
+        yield* Effect.logWarning(
+          "ALLOW_HTTP=1: traffic with workers may be unencrypted. Use it for development only.",
+        )
+      yield* requireHttps("PUBLIC_URL", publicUrl, allowHttp)
+      yield* requireHttps("S3_PUBLIC_ENDPOINT", yield* storageUrl, allowHttp)
+      return { origin, publicUrl, trustedProxy: yield* trustedProxy(origin) }
     }),
   )
 }

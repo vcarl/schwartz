@@ -85,15 +85,21 @@ const consume = Effect.fnUntraced(function* (clientDataJSON: string) {
 /** The library leaves some fields undefined, which JSON has no word for. */
 const json = (options: object): Schema.JsonObject => JSON.parse(JSON.stringify(options))
 
-/** For a new account under this handle. */
+/** For the account under this handle, which may hold passkeys already. */
 export const registrationOptions = Effect.fnUntraced(function* (handle: string) {
+  const sql = yield* SqlClient.SqlClient
   const { origin } = yield* Site
+  const held = yield* rowsOf(PasskeyRow)(
+    sql`SELECT p.* FROM passkeys p JOIN operators o ON o.id = p.operator_id
+      WHERE o.handle = ${handle}`,
+  )
   const options = yield* Effect.promise(() =>
     generateRegistrationOptions({
       rpName: "schwartz",
       rpID: origin.hostname,
       userName: handle,
       attestationType: "none",
+      excludeCredentials: held.map((p) => ({ id: p.credentialId })),
       authenticatorSelection: { residentKey: "required", userVerification: "required" },
     }),
   )
@@ -176,5 +182,5 @@ export const verifyAssertion = Effect.fnUntraced(function* (input: unknown, appr
   if (!result.verified) return yield* failed("not-verified")
   yield* sql`UPDATE passkeys SET counter = ${result.authenticationInfo.newCounter}
     WHERE credential_id = ${id}`
-  return { operatorId: passkey.operatorId, assertion }
+  return { operatorId: passkey.operatorId, credentialId: id, assertion }
 })

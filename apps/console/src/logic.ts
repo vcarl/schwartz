@@ -5,6 +5,7 @@ const reason = (e: { readonly reason?: unknown }) => String(e.reason)
 
 const CONFLICTS: Record<string, string> = {
   "handle-taken": "That handle is taken. Pick another.",
+  "other-handle": "This invite is for an existing account. Enter that account's handle.",
   "passkey-registered": "This passkey is already registered to an account.",
   "already-enrolled": "This machine is already enrolled.",
   "worker-revoked": "That worker is revoked and cannot change.",
