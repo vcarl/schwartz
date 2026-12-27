@@ -1,11 +1,13 @@
 /** Real Docker (SPEC §5.2 boundary 3). Needs the pinned image; no compose stack. */
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { existsSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Effect, Exit } from "effect"
 import { afterAll, describe, expect, it } from "vitest"
-import { DEFAULT_TIMEOUT_MS, scoreCodeExec } from "../src/code-exec.ts"
-import { score } from "../src/index.ts"
+import { DEFAULT_TIMEOUT_MS, MAX_TRIES, scoreCodeExec } from "../src/code-exec.ts"
+import { removeLeftovers, SANDBOX_IMAGE, score } from "../src/index.ts"
 
 const run = (code: string, test: string, timeoutMs = DEFAULT_TIMEOUT_MS) =>
   Effect.runPromise(scoreCodeExec(code, test, timeoutMs))
@@ -87,6 +89,70 @@ describe("Docker unavailable", () => {
     } finally {
       if (saved === undefined) delete process.env["DOCKER_HOST"]
       else process.env["DOCKER_HOST"] = saved
+    }
+  })
+})
+
+describe("a Docker failure is not a verdict on the answer (SPEC §5.2 boundary 3)", () => {
+  const withEnv = async <A>(env: Record<string, string>, f: () => Promise<A>) => {
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]))
+    Object.assign(process.env, env)
+    try {
+      return await f()
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  }
+  const attempt = (code: string) =>
+    Effect.runPromise(Effect.result(scoreCodeExec(code, "pass\n", 2_000)))
+
+  it("retries a start that fails, and gives scorer_error only after 5 tries", async () => {
+    const real = execFileSync("which", ["docker"], { encoding: "utf8" }).trim()
+    const dir = mkdtempSync(join(tmpdir(), "docker-shim-"))
+    writeFileSync(
+      join(dir, "docker"),
+      `#!/bin/sh\nif [ "$1" = start ]; then echo "shim: start refused" >&2; exit 1; fi\nexec ${real} "$@"\n`,
+    )
+    chmodSync(join(dir, "docker"), 0o755)
+    const tried = await withEnv({ PATH: `${dir}:${process.env["PATH"]}` }, async () => {
+      const out = []
+      for (let i = 0; i < MAX_TRIES; i++) out.push(await attempt("x = 1"))
+      return out
+    })
+    expect(tried.slice(0, -1).map((r) => r._tag)).toEqual(Array(MAX_TRIES - 1).fill("Failure"))
+    const last = tried.at(-1)
+    expect(last?._tag === "Success" && last.success).toMatchObject({
+      score: 0,
+      failure: "scorer_error",
+    })
+    expect((await attempt("x = 1"))._tag).toBe("Success") // the shim is gone: graded for real
+  })
+
+  it("does not count a daemon that is down as a try", async () => {
+    await withEnv({ DOCKER_HOST: "unix:///nonexistent/docker.sock" }, async () => {
+      for (let i = 0; i < MAX_TRIES + 2; i++) expect((await attempt("y = 2"))._tag).toBe("Failure")
+    })
+    const after = await attempt("y = 2")
+    expect(after._tag === "Success" && after.success).toMatchObject({ score: 1 })
+  })
+
+  it("removes containers of a crashed verifier, never a live one's", async () => {
+    const make = (name: string) => docker("create", "--name", name, SANDBOX_IMAGE, "true")
+    const dead = `schwartz-scorer-99999999-${randomUUID()}`
+    const live = `schwartz-scorer-${process.pid}-${randomUUID()}`
+    make(dead)
+    make(live)
+    try {
+      await Effect.runPromise(removeLeftovers)
+      const names = leftovers()
+      expect(names).toContain(live)
+      expect(names).not.toContain(dead)
+    } finally {
+      docker("rm", "-f", live)
+      docker("rm", "-f", dead)
     }
   })
 })

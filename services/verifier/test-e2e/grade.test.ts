@@ -196,28 +196,37 @@ layer(
     }),
   )
 
-  it.effect("grades code in the sandbox; Docker being down is an outage that writes nothing", () =>
-    Effect.gen(function* () {
-      const answer = (e: Execution, i: number): Execution =>
-        i === 0
-          ? { ...e, output: "def add(a, b):\n    return a + b\n" }
-          : { ...e, output: "tangerine" }
-      const { ticketId } = yield* seed(answer, fakeCodeJobFile)
-      const saved = process.env["DOCKER_HOST"]
-      process.env["DOCKER_HOST"] = "unix:///nonexistent/docker.sock"
-      const down = yield* Effect.exit(sweep).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            if (saved === undefined) delete process.env["DOCKER_HOST"]
-            else process.env["DOCKER_HOST"] = saved
-          }),
-        ),
-      )
-      expect(down._tag).toBe("Failure")
-      expect(yield* grades(ticketId)).toEqual([])
-      expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
-      expect((yield* grades(ticketId)).map((g) => g.score)).toEqual([1, 1])
-    }),
+  it.effect(
+    "with Docker down a code result is set aside and the results behind it are graded",
+    () =>
+      Effect.gen(function* () {
+        const answer = (e: Execution, i: number): Execution =>
+          i === 0
+            ? { ...e, output: "def add(a, b):\n    return a + b\n" }
+            : { ...e, output: "tangerine" }
+        // Queued first, so the verifier meets it first.
+        const code = yield* seed(answer, fakeCodeJobFile)
+        const plain = yield* seed()
+        const saved = process.env["DOCKER_HOST"]
+        process.env["DOCKER_HOST"] = "unix:///nonexistent/docker.sock"
+        const failures = new Map<string, number>()
+        const down = yield* drain(failures, 60_000).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (saved === undefined) delete process.env["DOCKER_HOST"]
+              else process.env["DOCKER_HOST"] = saved
+            }),
+          ),
+        )
+        expect(down).toEqual({ graded: 1, failed: 1 })
+        expect(yield* grades(plain.ticketId)).toHaveLength(4)
+        // The exact-match item of the code job was graded as far as it could be; no wrong 0 for code.
+        const partial = yield* grades(code.ticketId)
+        expect(partial.every((g) => g.score === 1)).toBe(true)
+        expect(failures.size).toBe(1)
+        expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
+        expect((yield* grades(code.ticketId)).map((g) => g.score)).toEqual([1, 1])
+      }),
   )
 
   it.effect("a damaged result is skipped, the next one is graded, and the process says so", () =>

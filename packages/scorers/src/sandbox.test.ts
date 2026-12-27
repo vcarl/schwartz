@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { SANDBOX_IMAGE, sandboxArgs } from "./sandbox.ts"
+import { createArgs, SANDBOX_IMAGE } from "./sandbox.ts"
 
-describe("sandboxArgs", () => {
-  const argv = sandboxArgs("n1", 2.5, ["python3", "-"])
+describe("createArgs", () => {
+  const argv = createArgs("n1", 2.5, ["python3", "-"])
 
   it("pins the image by digest", () => {
     expect(SANDBOX_IMAGE).toMatch(/^python@sha256:[0-9a-f]{64}$/)
@@ -12,7 +12,6 @@ describe("sandboxArgs", () => {
   it("applies every isolation flag before the image", () => {
     const flags = argv.slice(0, argv.indexOf(SANDBOX_IMAGE)).join(" ")
     for (const f of [
-      "--rm",
       "--name n1",
       "--network none",
       "--read-only",
