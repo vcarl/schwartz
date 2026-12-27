@@ -15,7 +15,7 @@ import {
 import { FAKE_RUNTIME } from "@schwartz/contracts/fixtures"
 import { makeTestDatabase } from "@schwartz/db-schema/testing"
 import { Effect, Exit, Scope } from "effect"
-import { afterAll, beforeAll, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import {
   client,
   type Env,
@@ -43,7 +43,7 @@ let node = ""
 const { send, poll } = client(() => ({ base, node }))
 const cli = <A>(...args: ReadonlyArray<string>) => runCli<A>(env, ...args)
 
-/** Stands between the server and Postgres, so that a test can cut the line. */
+/** Stands between a server and Postgres, so that a test can cut the line. */
 const sockets = new Set<Socket>()
 let online = true
 const proxy = createServer((near) => {
@@ -67,22 +67,24 @@ const proxy = createServer((near) => {
 
 beforeAll(async () => {
   const url = await Effect.runPromise(Scope.provide(makeTestDatabase, scope))
-  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r))
-  const address = proxy.address()
-  if (address === null || typeof address === "string") throw new Error("no port")
   env = {
     ...process.env,
     ...s3,
-    DATABASE_URL: url.replace(/:\d+\//, `:${address.port}/`),
+    DATABASE_URL: url,
     COORDINATOR_KEY_FILE: join(directory, "coordinator.pem"),
-    ACCEPT_SECONDS: String(LEASE_SECONDS),
-    LEASE_SECONDS: String(LEASE_SECONDS),
   }
   node = (await cli<{ keyId: string }>("keygen")).keyId
   await cli("migrate")
   await cli("runtime", "add", FAKE_RUNTIME.artifactDigest)
+  // Leases as in production: building a 100 MB body blocks this process, its heartbeats included,
+  // for longer than a short lease.
   ;({ server, base } = await serve({ ...env, NODE_OPTIONS: "--max-old-space-size=1024" }))
 })
+const stop = async () => {
+  const stopped = new Promise((resolve) => server?.once("exit", resolve))
+  server?.kill("SIGTERM")
+  await stopped
+}
 afterAll(async () => {
   server?.kill("SIGTERM")
   await Effect.runPromise(Scope.close(scope, Exit.void))
@@ -143,7 +145,6 @@ it("takes the largest and the most hostile bodies in 1 GiB of heap, and answers 
     await leased(big(), 14),
     await leased(big(), 3),
   ]
-  // Everyone's lease is short here, and preparing this takes a while.
   const beating = setInterval(() => {
     for (const l of [other, junk, costly, large]) void l.beat()
   }, 1_000)
@@ -232,25 +233,41 @@ it("a worker that hangs up on finalize still ends its ticket, after one body", a
   }
 })
 
-it("a restart longer than a lease costs no worker its ticket (SPEC §5.5)", async () => {
-  const held = await leased()
-  const stopped = new Promise((resolve) => server?.once("exit", resolve))
-  server?.kill("SIGTERM")
-  await stopped
-  await wait(LEASE_SECONDS + 2)
-  ;({ server, base } = await serve(env))
-  await wait(2) // at least one sweep
-  expect((await submit(held)).body).toMatchObject({ verdict: "accepted" })
-  expect(await cli("usage", held.jobId)).toMatchObject([{ outcome: "accepted" }])
-})
+describe("with short leases, and Postgres behind the proxy", () => {
+  const start = async () => {
+    const address = proxy.address()
+    if (address === null || typeof address === "string") throw new Error("no port")
+    ;({ server, base } = await serve({
+      ...env,
+      DATABASE_URL: env["DATABASE_URL"]?.replace(/:\d+\//, `:${address.port}/`),
+      ACCEPT_SECONDS: String(LEASE_SECONDS),
+      LEASE_SECONDS: String(LEASE_SECONDS),
+    }))
+  }
+  beforeAll(async () => {
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r))
+    await stop()
+    await start()
+  })
 
-it("neither does a Postgres outage longer than a lease (SPEC §5.5)", async () => {
-  const held = await leased()
-  online = false
-  for (const socket of sockets) socket.destroy()
-  await wait(LEASE_SECONDS + 2)
-  expect((await held.beat()).status).toBe(500)
-  online = true
-  await expect.poll(async () => (await held.beat()).status, { timeout: 10_000 }).toBe(200)
-  expect((await submit(held)).body).toMatchObject({ verdict: "accepted" })
+  it("a restart longer than a lease costs no worker its ticket (SPEC §5.5)", async () => {
+    const held = await leased()
+    await stop()
+    await wait(LEASE_SECONDS + 2)
+    await start()
+    await wait(2) // at least one sweep
+    expect((await submit(held)).body).toMatchObject({ verdict: "accepted" })
+    expect(await cli("usage", held.jobId)).toMatchObject([{ outcome: "accepted" }])
+  })
+
+  it("neither does a Postgres outage longer than a lease (SPEC §5.5)", async () => {
+    const held = await leased()
+    online = false
+    for (const socket of sockets) socket.destroy()
+    await wait(LEASE_SECONDS + 2)
+    expect((await held.beat()).status).toBe(500)
+    online = true
+    await expect.poll(async () => (await held.beat()).status, { timeout: 10_000 }).toBe(200)
+    expect((await submit(held)).body).toMatchObject({ verdict: "accepted" })
+  })
 })
