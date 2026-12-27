@@ -15,20 +15,11 @@ import {
   signObject,
   workerIdOf,
 } from "@schwartz/contracts"
+import { hardwareClassOf, probeHardware } from "./hardware.ts"
 
 const KEY_FILE = "machine-key.pem"
 const HARDWARE_FILE = "hardware-id"
 const CLASS_FILE = "hardware-class"
-const GIB = 2 ** 30
-
-/** SPEC §4.3: chip, memory, cores and OS version, nothing that names the host or its owner. */
-export const probeHardware = (): HardwareProfile => ({
-  chip: (os.cpus()[0]?.model.trim() || "unknown").slice(0, 128),
-  cpuCores: os.availableParallelism(),
-  memoryBytes: os.totalmem(),
-  gpus: [],
-  os: `${os.type()} ${os.release()}`.slice(0, 64),
-})
 
 export interface Machine {
   readonly pair: KeyPair
@@ -40,6 +31,15 @@ export interface Machine {
   readonly hardwareClass: string
   /** Names only this host knows; a result holding one is not sealed. */
   readonly privateNames: ReadonlyArray<string>
+}
+
+/** Empty in a container whose user has no name. */
+const userName = (): string => {
+  try {
+    return os.userInfo().username
+  } catch {
+    return ""
+  }
 }
 
 export class HardwareChanged extends Error {
@@ -65,10 +65,9 @@ export const loadMachine = (
     writeFileSync(path, exportPrivateKey(generateKeyPair()), { mode: 0o600, flag: "wx" })
   }
   const pair = importPrivateKey(readFileSync(path, "utf8"))
-  const hardwareProfile = probeHardware()
+  const hardwareProfile = probeHardware(backend)
   const hardwareId = hardwareIdOf(hardwareProfile)
-  const memory = `${Math.round(hardwareProfile.memoryBytes / GIB)} GiB`
-  const hardwareClass = `${hardwareProfile.chip.slice(0, 80)}, ${memory}, ${backend}`
+  const hardwareClass = hardwareClassOf(hardwareProfile, backend)
   // SPEC §4.3: results carry the hardware id the machine enrolled with, and usage records its class.
   // What was saved is never replaced: the coordinator keeps this key's enrollment as it was.
   const enrolled = [
@@ -89,7 +88,7 @@ export const loadMachine = (
     hardwareProfile,
     hardwareId,
     hardwareClass,
-    privateNames: [os.hostname(), os.userInfo().username, os.homedir()],
+    privateNames: [os.hostname(), userName(), os.homedir()],
   }
 }
 
@@ -141,7 +140,10 @@ export const advertisement = (
     modelSpecs,
     region: "ZZ",
     availability: { status: "online" as const },
-    maxMemoryForJobs: m.hardwareProfile.memoryBytes,
+    // A model has to fit in the GPUs, where there are any.
+    maxMemoryForJobs:
+      m.hardwareProfile.gpus.reduce((sum, gpu) => sum + gpu.memoryBytes, 0) ||
+      m.hardwareProfile.memoryBytes,
     signedAt: now(),
   })
 
