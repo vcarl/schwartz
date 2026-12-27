@@ -36,7 +36,8 @@ const inMachine = (command: string, pathAdded = true): Proc =>
   spawnCommand(
     "docker",
     [
-      ...["exec", "-w", "/root"],
+      // The wrapper passes ALLOW_HTTP on from its caller: the node here is plain http.
+      ...["exec", "-w", "/root", "-e", "ALLOW_HTTP=1"],
       ...(pathAdded ? ["-e", `PATH=${PATH_IN_MACHINE}`] : []),
       ...[MACHINE, "sh", "-c", command],
     ],
