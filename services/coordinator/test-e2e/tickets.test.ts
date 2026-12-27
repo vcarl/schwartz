@@ -26,7 +26,7 @@ import { layerTestDatabase } from "@schwartz/db-schema/testing"
 import { ConfigProvider, Effect, Layer } from "effect"
 import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
-import { finalize } from "../src/intake.ts"
+import { finalize, Intake } from "../src/intake.ts"
 import { logCoordinatorKey } from "../src/log.ts"
 import { CoordinatorKey, iso, now, Settings } from "../src/node.ts"
 import {
@@ -56,6 +56,7 @@ const Live = Layer.effectDiscard(
     Layer.mergeAll(
       layerTestDatabase,
       NodeServices.layer,
+      Intake.layer,
       Layer.succeed(CoordinatorKey, coordinator),
       ArtifactStore.layer.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(s3)))),
       Settings.layer.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({})))),
@@ -282,7 +283,16 @@ layer(Live)("tickets and intake", (it) => {
       const beat = (l: typeof beating) => heartbeat(l.worker.workerId, l.digest, 1)
       expect(yield* beat(early)).toBe(iso((yield* now) + 60_000))
       expect(digestOf(yield* poll(beating.worker))).toBe(beating.digest)
+      const leaseOf = Effect.fnUntraced(function* (l: typeof beating) {
+        const sql = yield* SqlClient.SqlClient
+        const [row] = yield* sql<{ leaseExpiresAt: Date }>`
+          SELECT lease_expires_at FROM tickets WHERE digest = ${l.digest}`
+        return row?.leaseExpiresAt.toISOString()
+      })
       yield* sweep
+      // A lease already renewed does not gain the outage as well; one never accepted had 100 s left.
+      expect(yield* leaseOf(early)).toBe(iso((yield* now) + 60_000))
+      expect(yield* leaseOf(beating)).toBe(iso((yield* now) + 100_000))
       expect(yield* beat(beating)).toBe(iso((yield* now) + 60_000))
       const body = run(beating.ticket, model, iso(yield* now))
       expect((yield* submit(beating.worker, beating.ticket, body)).verdict).toBe("accepted")

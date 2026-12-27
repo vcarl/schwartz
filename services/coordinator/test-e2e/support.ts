@@ -185,17 +185,24 @@ export const client = (
   to: () => { readonly base: string; readonly node: string },
   sent: Array<string> = [],
 ) => {
-  const post = async (path: string, body: unknown) => {
+  const post = async (path: string, body: unknown, signal?: AbortSignal) => {
     const response = await fetch(`${to().base}/v1/worker/${path}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      signal: signal ?? null,
     })
     const text = await response.text()
     sent.push(text)
     return { status: response.status, body: text === "" ? null : JSON.parse(text) }
   }
-  const send = (worker: TestWorker, kind: string, fields: object, over: object = {}) =>
+  const send = (
+    worker: TestWorker,
+    kind: string,
+    fields: object,
+    over: object = {},
+    signal?: AbortSignal,
+  ) =>
     post(
       kind,
       signObject(worker.pair, {
@@ -206,6 +213,7 @@ export const client = (
         ...fields,
         ...over,
       }),
+      signal,
     )
   const poll = (worker: TestWorker, over: object = {}) =>
     send(worker, "poll", { advertisement: worker.advertisement(iso()) }, over)

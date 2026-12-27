@@ -26,7 +26,7 @@ import {
   verifyObject,
 } from "@schwartz/contracts"
 import { ReceiptRow, type WorkerRow } from "@schwartz/db-schema"
-import { Effect, Semaphore } from "effect"
+import { Context, Effect, Exit, Fiber, FiberMap, Layer, Option, Semaphore } from "effect"
 import { SqlClient } from "effect/sql"
 import { appendLog, lockLog } from "./log.ts"
 import { CoordinatorKey, iso, now } from "./node.ts"
@@ -203,11 +203,23 @@ const examineUpload = Effect.fnUntraced(function* (
 })
 
 /**
- * Intake handles one submission at a time, from its download to its receipt: a decoded body can
- * take hundreds of megabytes. Copies of one finalize therefore queue, and find the first's receipt.
- * ponytail: one at a time for the whole node; decode in worker threads when submissions queue up.
+ * Where submissions run. One at a time for the whole node, from its download to its receipt, since
+ * a decoded body can take hundreds of megabytes; and at most one running or waiting per worker.
+ * They run in fibers of their own: a worker that hangs up stops nothing, so its ticket still ends.
+ * ponytail: decode in worker threads, several at once, when submissions queue up.
  */
-const intake = Semaphore.makeUnsafe(1)
+export class Intake extends Context.Service<
+  Intake,
+  {
+    readonly turn: Semaphore.Semaphore
+    readonly byWorker: FiberMap.FiberMap<string, Receipt>
+  }
+>()("@schwartz/coordinator/Intake") {
+  static readonly layer = Layer.effect(
+    Intake,
+    Effect.all({ turn: Semaphore.make(1), byWorker: FiberMap.make<string, Receipt>() }),
+  )
+}
 
 /** The receipt already issued for this ticket and result, if there is one (SPEC §6.8). */
 const issuedReceipt = Effect.fnUntraced(function* (workerId: string, envelope: Envelope) {
@@ -241,12 +253,27 @@ export const finalize = Effect.fnUntraced(function* (worker: WorkerRow, envelope
     !verifyObject(worker.enrollment.machinePublicKey, envelope)
   )
     return yield* new RequestRefused({ reason: "bad-signature" })
-  const issued = yield* issuedReceipt(worker.id, envelope)
-  if (issued !== undefined) return issued
-  // Nobody without a live ticket may wait in line.
   const sql = yield* SqlClient.SqlClient
-  yield* sql.withTransaction(lockLiveTicket(worker.id, envelope.ticketDigest))
-  return yield* intake.withPermit(rule(worker, envelope))
+  const { turn, byWorker } = yield* Intake
+  while (true) {
+    const issued = yield* issuedReceipt(worker.id, envelope)
+    if (issued !== undefined) return issued
+    // Nobody without a live ticket may wait in line.
+    yield* sql.withTransaction(lockLiveTicket(worker.id, envelope.ticketDigest))
+    const earlier = yield* FiberMap.get(byWorker, worker.id)
+    if (Option.isSome(earlier)) {
+      // Then look again: it issued this receipt, or ended this ticket, or failed and we may try.
+      yield* Fiber.await(earlier.value)
+      continue
+    }
+    const mine = yield* FiberMap.run(byWorker, worker.id, turn.withPermit(rule(worker, envelope)), {
+      onlyIfMissing: true,
+    })
+    // Another request started one since we looked: `run` returned an interrupted fiber.
+    const exit = mine.pollUnsafe()
+    if (exit !== undefined && Exit.hasInterrupts(exit)) continue
+    return yield* Fiber.join(mine)
+  }
 })
 
 /** Check 2 runs before the download, since time has passed, and again in the final transaction. */

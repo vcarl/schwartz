@@ -54,9 +54,14 @@ const lapsed = Effect.fnUntraced(function* (row: TicketRow, at: number) {
  * Records that the coordinator is up at the time it returns. If it was not, first extends every
  * lease that was live when it went silent by the length of the silence (SPEC §5.5). The record is
  * in Postgres, so this covers a restart and a Postgres outage alike.
+ *
+ * No lease comes out longer than one granted now. That shortens nothing it owes: a lease granted
+ * before the outage had at most a full grant left when it began. It matters for a lease granted
+ * after the outage but before this ran, which would otherwise gain the whole outage.
  */
 export const keepAlive = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
+  const { acceptMs, leaseMs } = yield* Settings
   return yield* sql.withTransaction(
     Effect.gen(function* () {
       const alive = yield* aliveAt
@@ -64,9 +69,11 @@ export const keepAlive = Effect.gen(function* () {
       const silence = alive === null ? 0 : at - alive
       if (alive !== null && silence > OUTAGE_MS) {
         yield* sql`UPDATE tickets
-          SET lease_expires_at = least(
+          SET lease_expires_at = greatest(lease_expires_at, least(
             lease_expires_at + ${silence}::double precision * interval '1 millisecond',
-            (ticket->>'expiresAt')::timestamptz)
+            CASE WHEN accepted_at IS NULL THEN ${iso(at + acceptMs)}::timestamptz
+              ELSE ${iso(at + leaseMs)}::timestamptz END,
+            (ticket->>'expiresAt')::timestamptz))
           WHERE state = 'live' AND lease_expires_at > ${iso(alive)}`
         yield* Effect.logWarning(`the coordinator was down for ${silence} ms from ${iso(alive)}`)
       }
