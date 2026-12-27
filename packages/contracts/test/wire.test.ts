@@ -248,7 +248,7 @@ describe("request building (SPEC §5.6)", () => {
   it("is pinned byte for byte", () => {
     const { bytes, digest: d } = buildRequest(fakeModelSpec, input, 42)
     expect(new TextDecoder().decode(bytes)).toBe(
-      '{"logprobs":true,"max_tokens":64,"messages":[{"content":"Answer with the answer only.","role":"system"},{"content":"hi","role":"user"}],"min_p":0,"model":"fake-model","seed":42,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"top_k":0,"top_logprobs":5,"top_p":1}',
+      '{"logprobs":true,"max_tokens":64,"messages":[{"content":"Answer with the answer only.","role":"system"},{"content":"hi","role":"user"}],"min_p":0,"model":"fake-model","seed":42,"stream":false,"temperature":0,"top_k":0,"top_logprobs":5,"top_p":1}',
     )
     expect(d).toBe(digestBytes(bytes))
     expect(buildRequest(fakeModelSpec, input, 43).digest).not.toBe(d)

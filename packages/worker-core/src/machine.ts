@@ -18,6 +18,7 @@ import {
 
 const KEY_FILE = "machine-key.pem"
 const HARDWARE_FILE = "hardware-id"
+const CLASS_FILE = "hardware-class"
 const GIB = 2 ** 30
 
 /** SPEC §4.3: chip, memory, cores and OS version, nothing that names the host or its owner. */
@@ -46,6 +47,8 @@ export const loadMachine = (
   home: string,
   coordinatorPublicKey: string,
   create: boolean,
+  /** The runtime's backend, which the hardware class names (SPEC §4.11). */
+  backend: string,
 ): Machine => {
   const path = join(home, KEY_FILE)
   if (!existsSync(path)) {
@@ -55,26 +58,31 @@ export const loadMachine = (
   }
   const pair = importPrivateKey(readFileSync(path, "utf8"))
   const hardwareProfile = probeHardware()
-  // SPEC §4.3: results carry the hardware id the machine enrolled with; any other fails intake.
-  const idPath = join(home, HARDWARE_FILE)
   const hardwareId = hardwareIdOf(hardwareProfile)
-  // The saved id is never replaced: the coordinator keeps refusing this key at the old one.
-  if (existsSync(idPath) ? readFileSync(idPath, "utf8") !== hardwareId : !create)
-    throw new Error(
-      "the hardware changed since this WORKER_HOME was enrolled; set a new WORKER_HOME, run `init` there and enroll that",
+  const memory = `${Math.round(hardwareProfile.memoryBytes / GIB)} GiB`
+  const hardwareClass = `${hardwareProfile.chip.slice(0, 80)}, ${memory}, ${backend}`
+  // SPEC §4.3: results carry the hardware id the machine enrolled with, and usage records its class.
+  // What was saved is never replaced: the coordinator keeps this key's enrollment as it was.
+  const enrolled = [
+    [join(home, HARDWARE_FILE), hardwareId],
+    [join(home, CLASS_FILE), hardwareClass],
+  ] as const
+  if (
+    enrolled.some(([path, now]) =>
+      existsSync(path) ? readFileSync(path, "utf8") !== now : !create,
     )
-  if (create && !existsSync(idPath)) writeFileSync(idPath, hardwareId)
+  )
+    throw new Error(
+      "the hardware or the runtime's backend changed since this WORKER_HOME was enrolled; set a new WORKER_HOME, run `init` there with the same RUNTIME and enroll that",
+    )
+  if (create) for (const [path, now] of enrolled) if (!existsSync(path)) writeFileSync(path, now)
   return {
     pair,
     workerId: workerIdOf(pair.keyId),
     node: keyIdOf(coordinatorPublicKey),
     hardwareProfile,
     hardwareId,
-    hardwareClass:
-      `${hardwareProfile.chip}, ${Math.round(hardwareProfile.memoryBytes / GIB)} GiB, cpu`.slice(
-        0,
-        128,
-      ),
+    hardwareClass,
     privateNames: [os.hostname(), os.userInfo().username, os.homedir()],
   }
 }

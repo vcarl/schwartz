@@ -4,12 +4,13 @@
  * (`tools/server/server-task.cpp`, `server-context.cpp`). Any node runs it, wherever it is copied.
  *
  * It answers like the fake runtime: the word after "Repeat this word: ", else "I do not know", one
- * token per character. A prompt holding "[[think]]" gets a line of reasoning first.
+ * token per character. A prompt holding "[[think]]" gets a line of reasoning first. An emoji takes
+ * two tokens, and like the real server it reports only the second.
  *
  * Switches (environment):
  *   STAND_IN_BOOT_MS         /health says 503 for this long, as while a model loads
  *   STAND_IN_TOKEN_MS        time per generated token
- *   STAND_IN_CRASH_ON=text   dies in the middle of the answer to a prompt that holds `text`
+ *   STAND_IN_CRASH_ON=text   dies while it answers a prompt that holds `text`
  *   STAND_IN_TEMPLATE=text   reports this chat template instead of its own
  *   STAND_IN_IGNORE_SIGTERM  set: only SIGKILL stops it
  */
@@ -65,67 +66,58 @@ const complete = async (body, res) => {
   if (promptTokens + 1 > Number(flag("-c") || 4096))
     return reply(res, 400, failure(400, "exceed_context_size_error", "request exceeds the context"))
   const answer = /^Repeat this word: (.+)$/m.exec(prompt)?.[1] ?? "I do not know"
-  // The tags are tokens too, but the server strips their text and so never reports them.
-  const thoughts = prompt.includes("[[think]]") ? [null, ..."Hmm.", null] : []
-  const all = [
-    ...thoughts.map((c) => ({ kind: "reasoning_content", c })),
-    ...[...answer].map((c) => ({ kind: "content", c })),
-  ]
-  const generated = all.slice(0, body.max_tokens)
-  const stopped = generated.length === all.length && generated.length < body.max_tokens
-  // The end-of-turn token counts as generated, and is not reported either.
-  const completionTokens = generated.length + (stopped ? 1 : 0)
-  const usage = {
-    completion_tokens: completionTokens,
-    prompt_tokens: promptTokens,
-    total_tokens: promptTokens + completionTokens,
-    prompt_tokens_details: { cached_tokens: 0 },
-  }
-  const timings = {
-    cache_n: 0,
-    prompt_n: promptTokens,
-    prompt_ms: promptTokens,
-    prompt_per_second: 1000,
-    predicted_n: completionTokens,
-    predicted_ms: completionTokens * 20,
-    predicted_per_second: 50,
-  }
-  const finish = stopped ? "stop" : "length"
-  if (!body.stream)
-    return reply(res, 200, {
-      object: "chat.completion",
-      model: body.model,
-      choices: [
-        { index: 0, finish_reason: finish, message: { role: "assistant", content: answer } },
-      ],
-      usage,
-      timings,
+  // Special tokens: they have ids but spell nothing.
+  const [open, close, end] = [1, 2, 3].map((id) => ({ id, c: "" }))
+  const spell = (text) =>
+    [...text].flatMap((c) => {
+      const token = { id: c.codePointAt(0), c }
+      return c.length > 1 ? [null, token] : [token]
     })
-
-  res.writeHead(200, { "content-type": "text/event-stream" })
-  const send = (choices, extra = {}) =>
-    res.write(
-      `data: ${JSON.stringify({
-        choices,
-        created: 0,
-        id: "chatcmpl-stand-in",
-        model: body.model,
-        object: "chat.completion.chunk",
-        ...extra,
-      })}\n\n`,
-    )
-  const delta = (d, logprobs = {}) => [{ finish_reason: null, index: 0, delta: d, ...logprobs }]
-  send(delta({ role: "assistant", content: null }))
-  for (const [i, { kind, c }] of generated.entries()) {
-    if (env.STAND_IN_CRASH_ON && prompt.includes(env.STAND_IN_CRASH_ON) && i === 2) process.abort()
-    if (env.STAND_IN_TOKEN_MS) await sleep(Number(env.STAND_IN_TOKEN_MS))
-    if (c !== null)
-      send(delta({ [kind]: c }, { logprobs: { content: [entry(c.codePointAt(0), c)] } }))
-    else await sleep(0)
-  }
-  send([{ finish_reason: finish, index: 0, delta: {} }])
-  send([], { usage, timings })
-  res.end("data: [DONE]\n\n")
+  const thinks = prompt.includes("[[think]]")
+  const thoughts = thinks ? [open, ...spell("Hmm."), close] : []
+  const all = [...thoughts, ...spell(answer), end]
+  const generated = all.slice(0, body.max_tokens)
+  const textOf = (tokens) => tokens.map((t) => t?.c ?? "").join("")
+  if (env.STAND_IN_TOKEN_MS) await sleep(Number(env.STAND_IN_TOKEN_MS) * generated.length)
+  if (env.STAND_IN_CRASH_ON && prompt.includes(env.STAND_IN_CRASH_ON)) process.abort()
+  const content = textOf(generated.slice(thoughts.length))
+  const reported = generated.filter((t) => t !== null).map((t) => entry(t.id, t.c))
+  return reply(res, 200, {
+    choices: [
+      {
+        finish_reason: generated.length === all.length ? "stop" : "length",
+        index: 0,
+        message: {
+          role: "assistant",
+          content,
+          ...(thinks ? { reasoning_content: textOf(generated.slice(0, thoughts.length)) } : {}),
+        },
+        ...(body.logprobs ? { logprobs: { content: reported } } : {}),
+      },
+    ],
+    created: 0,
+    id: "chatcmpl-stand-in",
+    model: body.model,
+    object: "chat.completion",
+    system_fingerprint: "b1-000000000",
+    usage: {
+      completion_tokens: generated.length,
+      prompt_tokens: promptTokens,
+      total_tokens: promptTokens + generated.length,
+      prompt_tokens_details: { cached_tokens: 0 },
+    },
+    timings: {
+      cache_n: 0,
+      prompt_n: promptTokens,
+      prompt_ms: promptTokens,
+      prompt_per_token_ms: 1,
+      prompt_per_second: 1000,
+      predicted_n: generated.length,
+      predicted_ms: generated.length * 20,
+      predicted_per_token_ms: 20,
+      predicted_per_second: 50,
+    },
+  })
 }
 
 createServer(async (req, res) => {

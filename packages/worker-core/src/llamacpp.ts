@@ -3,11 +3,11 @@ import { execFile } from "node:child_process"
 import { realpathSync } from "node:fs"
 import { request as httpRequest, type IncomingMessage } from "node:http"
 import { join, sep } from "node:path"
+import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { digestBytes, digestOf, type ModelSpec, type RuntimeRef } from "@schwartz/contracts"
 import { Effect, Exit, Layer, Schedule, Schema, Scope } from "effect"
-import { BadAnswer, Broken, errorType, readCompletion } from "./completion.ts"
-import { UNPUBLISHED_WORKER_BUILD } from "./fake-runtime.ts"
+import { answerBytesLimit, BadAnswer, Broken, errorType, parseCompletion } from "./completion.ts"
 import { Runtime, RuntimeError, RuntimeGone } from "./runtime.ts"
 import { type Server, startServer } from "./supervisor.ts"
 import { buildDigest, hashFile, heldModelSpecs, weightsPath } from "./weights.ts"
@@ -25,8 +25,8 @@ export interface LlamacppOptions {
 const FAMILY = "llamacpp"
 const BOOT_MS = 300_000
 const PROBE_MS = 120_000
-/** No event for this long means that the server hangs. A long prompt on a CPU takes minutes. */
-const STALL_MS = 600_000
+/** Past this the server hangs: ten minutes for a long prompt on a CPU, then two tokens a second. */
+const answerMs = (maxTokens: number) => 600_000 + maxTokens * 500
 const MAX_CRASHES = 3
 const REPLY_BYTES = 4 * 1024 * 1024
 const PROBE_TEXT = "PROBE_TEMPLATE_CHECK_XYZZY"
@@ -108,12 +108,12 @@ const send = (
     req.end(body)
   })
 
-const readJson = async (response: IncomingMessage): Promise<unknown> => {
+const readJson = async (response: IncomingMessage, maxBytes = REPLY_BYTES): Promise<unknown> => {
   const chunks: Array<Buffer> = []
   let size = 0
   for await (const chunk of response as AsyncIterable<Buffer>) {
     size += chunk.length
-    if (size > REPLY_BYTES) throw new Error("reply over the limit")
+    if (size > maxBytes) throw new BadAnswer("the reply is over the limit")
     chunks.push(chunk)
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"))
@@ -190,6 +190,17 @@ const checkTemplate = Effect.fnUntraced(function* (port: number, contextSize: nu
   return digestBytes(Buffer.from(props.chat_template))
 })
 
+/**
+ * No worker image exists to take a digest of yet (SPEC §5.5), so the worker build is the manifest
+ * digest of the source that runs.
+ */
+const workerSourceDigest = () =>
+  buildDigest(fileURLToPath(new URL("../../../", import.meta.url)), [
+    "apps/worker/src",
+    "packages/contracts/src",
+    "packages/worker-core/src",
+  ])
+
 const describe = async (runtimeDir: string, server: string) => {
   const root = realpathSync(runtimeDir)
   const command = join(root, server)
@@ -206,7 +217,7 @@ const describe = async (runtimeDir: string, server: string) => {
     backend: listedBackend(devices.stdout),
     artifactDigest,
   }
-  return { root, command, ref }
+  return { root, command, ref, workerBuild: await workerSourceDigest() }
 }
 
 /** Resident memory in bytes, or null. The runtime holds its weights and cache for its whole life. */
@@ -227,7 +238,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
   Layer.effect(Runtime)(
     Effect.gen(function* () {
       const layerScope = yield* Scope.Scope
-      const { root, command, ref } = yield* Effect.promise(() =>
+      const { root, command, ref, workerBuild } = yield* Effect.promise(() =>
         describe(options.runtimeDir, options.server),
       )
       /** The spec of the last `load`, for a restart. */
@@ -307,38 +318,33 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         return current
       })
 
-      const answer = (server: Server, request: Uint8Array) =>
+      const answer = (server: Server, request: Uint8Array, maxTokens: number) =>
         Effect.tryPromise({
           try: async (interrupted) => {
-            const stalled = new AbortController()
-            const timer = setTimeout(() => stalled.abort(), STALL_MS)
-            try {
-              const started = performance.now()
-              const response = await send(
-                server.port,
-                "/v1/chat/completions",
-                request,
-                AbortSignal.any([interrupted, stalled.signal]),
+            const started = performance.now()
+            const response = await send(
+              server.port,
+              "/v1/chat/completions",
+              request,
+              AbortSignal.any([interrupted, AbortSignal.timeout(answerMs(maxTokens))]),
+            )
+            if (response.statusCode !== 200) {
+              const Failure = Schema.Struct({ error: Schema.Struct({ type: Schema.String }) })
+              const reply = await readJson(response).catch(() => null)
+              const type = Schema.is(Failure)(reply) ? reply.error.type : null
+              throw new BadAnswer(
+                `the runtime refused the request with HTTP ${response.statusCode}: ${errorType(type)}`,
               )
-              if (response.statusCode !== 200) {
-                const Failure = Schema.Struct({ error: Schema.Struct({ type: Schema.String }) })
-                const reply = await readJson(response).catch(() => null)
-                const type = Schema.is(Failure)(reply) ? reply.error.type : null
-                throw new BadAnswer(
-                  `the runtime refused the request with HTTP ${response.statusCode}: ${errorType(type)}`,
-                )
-              }
-              return await readCompletion(response, started, () => timer.refresh())
-            } finally {
-              clearTimeout(timer)
             }
+            const reply = await readJson(response, answerBytesLimit(maxTokens))
+            return parseCompletion(reply, performance.now() - started)
           },
           catch: (e) => (e instanceof BadAnswer ? e : new Broken()),
         })
 
       return {
         ref,
-        workerBuild: UNPUBLISHED_WORKER_BUILD,
+        workerBuild,
         modelSpecs: () => heldModelSpecs(options.home, FAMILY, ref.artifactDigest),
         load: (spec) =>
           Effect.suspend(() => {
@@ -353,7 +359,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
             const { server } = yield* start(wanted).pipe(
               Effect.mapError((e) => new RuntimeGone({ message: e.message })),
             )
-            const result = yield* Effect.result(answer(server, request))
+            const result = yield* Effect.result(answer(server, request, wanted.maxTokens))
             if (result._tag === "Failure") {
               if (result.failure instanceof BadAnswer) {
                 crashes = 0
@@ -370,11 +376,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
             }
             crashes = 0
             const completion = result.success
-            // The end-of-turn token never comes with logprobs, so one missing token is normal.
-            const missing =
-              (completion.usage.completionTokens ?? 0) -
-              completion.tokens.ids.length -
-              (completion.finishReason === "stop" ? 1 : 0)
+            const missing = (completion.usage.completionTokens ?? 0) - completion.tokens.ids.length
             if (missing > 0)
               yield* Effect.logWarning(`the runtime reported no logprobs for ${missing} tokens`)
             const resident = yield* residentBytes(server.pid)
