@@ -306,7 +306,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 ### 5.2 Trust boundaries
 
 1. **Worker → coordinator.** Everything a worker sends is hostile input: decoded with strict schemas, size-limited, checked against the ticket and registry. Workers have outbound HTTPS only; no inbound port.
-2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, hashes it and copies an accepted one to its content address. Workers read inputs only through presigned GET URLs. Nothing under `incoming/` is ever served.
+2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, checks the bytes it read and writes those same bytes to their content address, so a later overwrite of the upload changes nothing. Workers read inputs only through presigned GET URLs. Nothing under `incoming/` is ever served.
 3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback: a sandbox failure is a `scorer_error` grade.
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
