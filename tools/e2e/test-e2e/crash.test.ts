@@ -17,7 +17,7 @@ it("a worker that crashes mid-job loses its lease; a second worker completes it 
   s.startVerifier()
 
   // Aborts after its first execution, leaving the ticket unfinished (SPEC §4.6).
-  const first = crashing.start({ FAKE_RUNTIME_ABORT_AFTER: "1", FAKE_RUNTIME_DELAY_MS: "300" })
+  const first = crashing.start({ CRASH_AFTER: "1", FAKE_RUNTIME_DELAY_MS: "300" })
   expect(await first.exited).toBe("SIGABRT")
   await waitFor(
     "the first ticket to expire",
