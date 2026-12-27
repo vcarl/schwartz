@@ -31,7 +31,8 @@ export const standInGguf = (template = STAND_IN_TEMPLATE): Buffer =>
     ...[text("general.architecture"), u32(8), text("stand-in")],
     ...[text("stand-in.context_length"), u32(4), u32(4096)],
     ...[text("tokenizer.ggml.tokens"), u32(9), u32(8), u64(2), text("a"), text("b")],
-    ...[text("tokenizer.chat_template"), u32(8), text(template)],
+    // Real files end the template with a newline that llama-server does not report.
+    ...[text("tokenizer.chat_template"), u32(8), text(`${template}\n`)],
   ])
 
 export interface StandIn {

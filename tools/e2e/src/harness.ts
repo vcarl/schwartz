@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { digestOf, type ModelSpec, workerIdOf } from "@schwartz/contracts"
@@ -258,7 +258,8 @@ export const startScenario = async (
           ...env,
           COORDINATOR_URL: proxyUrl,
           COORDINATOR_PUBLIC_KEY: publicKey,
-          WORKER_HOME: home,
+          // Relative, as an operator may well give it.
+          WORKER_HOME: relative(ROOT, home),
           POLL_SECONDS: "1",
           ...kit?.env,
           ...extra,

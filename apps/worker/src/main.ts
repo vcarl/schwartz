@@ -1,5 +1,6 @@
 /** Worker CLI (SPEC §9.3); see `USAGE`. JSON on stdout, logs on stderr. */
 import { statSync } from "node:fs"
+import { resolve } from "node:path"
 import { NodeRuntime } from "@effect/platform-node"
 import {
   addModelSpec,
@@ -29,6 +30,9 @@ const number = (name: string, fallback: number): number => Number(process.env[na
 const USAGE =
   "usage: worker init | run [--once] | weights add <file> | model add <modelspec.json> | inspect <file.gguf | runtime directory>"
 
+/** Absolute, because the runtime starts in its own build directory. */
+const path = (name: string) => resolve(env(name))
+
 const args = process.argv.slice(2)
 const command = args.join(" ")
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
@@ -40,8 +44,8 @@ const runtime = Layer.unwrap(
     if (name === "fake") return fakeRuntimeLayer({ delayMs: number("FAKE_RUNTIME_DELAY_MS", 0) })
     if (name === "llamacpp")
       return llamacppRuntimeLayer({
-        home: env("WORKER_HOME"),
-        runtimeDir: env("RUNTIME_DIR"),
+        home: path("WORKER_HOME"),
+        runtimeDir: path("RUNTIME_DIR"),
         server: process.env["LLAMA_SERVER"] || "llama-server",
       })
     throw new Error("RUNTIME must be fake or llamacpp")
@@ -52,9 +56,9 @@ const runtime = Layer.unwrap(
 const onFiles = async (): Promise<unknown> => {
   const [noun, verb, file] = args
   if (noun === "weights" && verb === "add" && file !== undefined && args.length === 3)
-    return { weightsDigest: await addWeights(env("WORKER_HOME"), file) }
+    return { weightsDigest: await addWeights(path("WORKER_HOME"), file) }
   if (noun === "model" && verb === "add" && file !== undefined && args.length === 3)
-    return { modelSpecDigest: await addModelSpec(env("WORKER_HOME"), file) }
+    return { modelSpecDigest: await addModelSpec(path("WORKER_HOME"), file) }
   if (noun === "inspect" && verb !== undefined && args.length === 2)
     return statSync(verb).isDirectory()
       ? { runtimeBuild: await buildDigest(verb) }
@@ -65,7 +69,7 @@ const onFiles = async (): Promise<unknown> => {
 const withRuntime = Effect.gen(function* () {
   const rt = yield* Runtime
   const machine = loadMachine(
-    env("WORKER_HOME"),
+    path("WORKER_HOME"),
     env("COORDINATOR_PUBLIC_KEY"),
     command === "init",
     rt.ref.backend,
@@ -73,7 +77,7 @@ const withRuntime = Effect.gen(function* () {
   if (command === "init") return out(enrollmentRequest(machine, rt.workerBuild))
   const config = {
     machine,
-    home: env("WORKER_HOME"),
+    home: path("WORKER_HOME"),
     coordinatorUrl: env("COORDINATOR_URL"),
     coordinatorPublicKey: env("COORDINATOR_PUBLIC_KEY"),
     pollSeconds: number("POLL_SECONDS", 30),

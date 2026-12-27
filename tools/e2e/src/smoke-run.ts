@@ -2,7 +2,7 @@
  * The first real run (M1): one job of three items x two samples on a real llama.cpp build and GGUF,
  * through real coordinator, worker and verifier processes. The worker is crashed after two
  * executions and restarted; the same ticket must finish it. A wrong answer is not a failure.
- * Nothing here starts a model unless `SCHWARTZ_ALLOW_MODEL_RUN=1` and the machine is otherwise idle.
+ * Nothing here starts a model unless `SCHWARTZ_ALLOW_MODEL_RUN=1`, nor beside another model unless the owner agreed.
  */
 import { execFile } from "node:child_process"
 import { basename, resolve } from "node:path"
@@ -21,6 +21,7 @@ const run = promisify(execFile)
 /**
  * Why the run must not start, or undefined. `processList` is `ps -axo pid=,command=`. The oMLX
  * server is refused whenever it runs: whether it holds a model needs its API key.
+ * `SCHWARTZ_RUN_BESIDE_OTHERS=1` skips that check, once the owner has agreed to share the machine.
  */
 export const refusal = (
   env: Readonly<Record<string, string | undefined>>,
@@ -28,6 +29,7 @@ export const refusal = (
 ): string | undefined => {
   if (env["SCHWARTZ_ALLOW_MODEL_RUN"] !== "1")
     return "refusing to run a model: set SCHWARTZ_ALLOW_MODEL_RUN=1 once the owner has approved the run"
+  if (env["SCHWARTZ_RUN_BESIDE_OTHERS"] === "1") return undefined
   const busy = [
     ["a llama-server", /(^|[\s/])llama-server(\s|$)/],
     ["an oMLX server", /omlx-server/i],
@@ -153,11 +155,22 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
     const jobId = await s.addJob("smoke-1", smokeJob(""))
     s.startVerifier()
 
+    // A worker that hands its ticket back waits minutes before it tries again; stop at once instead.
+    const stillAlive = async () => {
+      const [t] = await tickets(s)
+      if (t !== undefined && t.state !== "live" && t.state !== "accepted")
+        throw new Error(`the ticket ended ${t.state}: ${JSON.stringify(await usage(s, jobId))}`)
+      return false as const
+    }
+
     const crashing = worker.start({ CRASH_AFTER: "2" })
     const crashed = await Promise.race([
       crashing.exited,
-      new Promise<string>((r) => setTimeout(() => r("timeout"), seconds * 1000 * 4)),
-    ])
+      waitFor("the first run to crash", stillAlive, seconds * 4),
+    ]).catch((e) => {
+      print("first run", { stderrTail: crashing.stderr().slice(-3_000) })
+      throw e
+    })
     print("first run", { exit: crashed, stderrTail: crashing.stderr().slice(-1_500) })
     const first = only(await tickets(s))
     if (crashed !== "SIGABRT") problems.push(`the first run exited ${crashed}, not by SIGABRT`)
@@ -169,12 +182,14 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
         const rows = await tickets(s)
         if (rows.length > 1)
           throw new Error("the resume did not keep the ticket: a second one was issued")
+        await stillAlive()
         const grades = await gradeDetails(s)
         return (await jobState(s, jobId)).state === "accepted" && grades.length >= 6 && grades
       },
       seconds * 4,
     ).catch((e) => {
       problems.push(e instanceof Error ? e.message : String(e))
+      print("second run", { stderrTail: resumed.stderr().slice(-3_000) })
       return undefined
     })
 

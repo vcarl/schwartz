@@ -5,9 +5,10 @@ import { request as httpRequest, type IncomingMessage } from "node:http"
 import { join, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { digestBytes, digestOf, type ModelSpec, type RuntimeRef } from "@schwartz/contracts"
+import { digestOf, type ModelSpec, type RuntimeRef } from "@schwartz/contracts"
 import { Effect, Exit, Layer, Schedule, Schema, Scope } from "effect"
 import { answerBytesLimit, BadAnswer, errorType, parseCompletion } from "./completion.ts"
+import { templateDigest } from "./gguf.ts"
 import { type Completion, Runtime, RuntimeError, RuntimeGone } from "./runtime.ts"
 import { cleanEnv, type Server, startServer } from "./supervisor.ts"
 import {
@@ -195,7 +196,7 @@ const checkTemplate = Effect.fnUntraced(function* (port: number, contextSize: nu
     return yield* new RuntimeError({ message: "the chat template drops the user's message" })
   if (prompt.includes("{{") || prompt.includes("{%"))
     return yield* new RuntimeError({ message: "the chat template was not rendered" })
-  return digestBytes(Buffer.from(props.chat_template))
+  return templateDigest(Buffer.from(props.chat_template))
 })
 
 /**

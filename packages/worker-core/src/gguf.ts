@@ -3,6 +3,10 @@ import { closeSync, openSync, readSync } from "node:fs"
 import { digestBytes } from "@schwartz/contracts"
 
 const TEMPLATE_KEY = "tokenizer.chat_template"
+
+/** SPEC §5.6: without one trailing newline, which Jinja ignores and llama-server does not report. */
+export const templateDigest = (template: Uint8Array): string =>
+  digestBytes(template.at(-1) === 0x0a ? template.subarray(0, -1) : template)
 const MAX_KEYS = 65_536
 const MAX_STRING = 16 * 1024 * 1024
 const MAX_SHOWN = 256
@@ -103,7 +107,7 @@ export const readGgufHeader = (path: string): GgufHeader => {
         else throw new Error("the GGUF header has an unknown array type")
       } else if (type === STRING) {
         const value = text()
-        if (key === TEMPLATE_KEY) chatTemplateDigest = digestBytes(value)
+        if (key === TEMPLATE_KEY) chatTemplateDigest = templateDigest(value)
         else metadata.push([key, value.toString("utf8").slice(0, MAX_SHOWN)])
       } else metadata.push([key, scalar(type)])
     }
