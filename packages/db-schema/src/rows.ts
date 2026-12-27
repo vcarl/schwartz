@@ -38,6 +38,7 @@ export const WorkerRow = Schema.Struct({
   advertisement: Schema.NullOr(Advertisement),
   lastSeenAt: Schema.NullOr(Time),
   drainedAt: Schema.NullOr(Time),
+  drainedBy: Schema.NullOr(Schema.String),
   revokedAt: Schema.NullOr(Time),
 })
 export type WorkerRow = typeof WorkerRow.Type

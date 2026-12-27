@@ -82,7 +82,8 @@ export const checkDriver = (version: string, cudaMajor: string): Check => {
     ? {
         name,
         status: "note",
-        detail: `NVIDIA driver ${version} works; ${known.shipped} or newer is better if the GPU is not found`,
+        detail: `NVIDIA driver ${version} is enough for most GPUs`,
+        fix: `if a model does not load, install NVIDIA driver ${known.shipped} or newer`,
       }
     : { name, status: "ok", detail: `NVIDIA driver ${version}` }
 }

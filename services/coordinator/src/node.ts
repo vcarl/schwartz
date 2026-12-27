@@ -74,6 +74,26 @@ const originFrom = Effect.fnUntraced(function* (name: string, fallback: string) 
   return url
 })
 
+/** `ORIGIN`, or localhost at the port that `serve` listens on. */
+const consoleOrigin = Effect.fnUntraced(function* (port: number) {
+  const origin = yield* originFrom("ORIGIN", `http://localhost:${port}`)
+  if (origin.protocol !== "https:" && origin.hostname !== "localhost")
+    return yield* new OwnerError({ message: "ORIGIN must be https, unless it is localhost" })
+  return origin
+})
+
+/** For a command that runs apart from `serve`, and cannot ask it which free port it took. */
+export const configuredOrigin = Effect.gen(function* () {
+  const port = yield* Config.Port("PORT").pipe(
+    Config.withDefault(0),
+    Effect.orElseSucceed(() => 0),
+  )
+  const origin = yield* consoleOrigin(port)
+  if (origin.port === "0")
+    return yield* new OwnerError({ message: "set ORIGIN: the invite link starts with it" })
+  return origin
+})
+
 /** The addresses this node answers on. */
 export class Site extends Context.Service<
   Site,
@@ -91,9 +111,7 @@ export class Site extends Context.Service<
     Effect.gen(function* () {
       const { address } = yield* HttpServer.HttpServer
       const port = "port" in address ? address.port : 0
-      const origin = yield* originFrom("ORIGIN", `http://localhost:${port}`)
-      if (origin.protocol !== "https:" && origin.hostname !== "localhost")
-        return yield* new OwnerError({ message: "ORIGIN must be https, unless it is localhost" })
+      const origin = yield* consoleOrigin(port)
       return {
         origin,
         publicUrl: yield* originFrom("PUBLIC_URL", origin.origin),

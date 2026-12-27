@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   ago,
+  canResume,
   describeError,
   inviteFromHash,
   isUnauthorized,
@@ -43,6 +44,13 @@ describe("logic", () => {
         advertisement: null,
       } as never),
     ).toBe("waiting")
+  })
+  it("an operator cannot resume what the owner drained", () => {
+    const op = { handle: "ada", role: "operator" } as const
+    expect(canResume({ drainedBy: "owner" }, op)).toBe(false)
+    expect(canResume({ drainedBy: "ada" }, op)).toBe(true)
+    expect(canResume({ drainedBy: "ada" }, { handle: "owner", role: "owner" })).toBe(true)
+    expect(describeError({ _tag: "Forbidden", reason: "owner-only" })).toMatch(/owner/)
   })
   it("sums tickets per outcome", () => {
     const row = (outcome: string, tickets: number) => ({ outcome, tickets }) as never

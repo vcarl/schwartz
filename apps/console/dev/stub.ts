@@ -50,6 +50,7 @@ const worker = (workerId: string, operatorHandle: string): WorkerSummary => ({
   enrolledAt: iso(-86_400_000),
   lastSeenAt: iso(-20_000),
   drainedAt: null,
+  drainedBy: null,
   revokedAt: null,
   advertisement: {
     status: "online",
@@ -82,6 +83,7 @@ const ticket = (n: number, failed: boolean): TicketSummary => ({
   attempt: 1,
   workerId: workers[0]?.workerId ?? "",
   operatorHandle: "owner",
+  hardwareClass: "apple-m4-32g",
   model,
   executions: 8,
   state: failed ? "rejected" : "accepted",
@@ -240,14 +242,14 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
     .handle("drain", ({ params }) =>
       Effect.sync(() => {
         const w = find(workers, params.workerId)
-        if (w) workers[workers.indexOf(w)] = { ...w, drainedAt: iso() }
+        if (w) workers[workers.indexOf(w)] = { ...w, drainedAt: iso(), drainedBy: "owner" }
         tell("workers")
       }),
     )
     .handle("resume", ({ params }) =>
       Effect.sync(() => {
         const w = find(workers, params.workerId)
-        if (w) workers[workers.indexOf(w)] = { ...w, drainedAt: null }
+        if (w) workers[workers.indexOf(w)] = { ...w, drainedAt: null, drainedBy: null }
         tell("workers")
       }),
     )
@@ -284,7 +286,7 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
     )
     .handle("createInvite", () =>
       Effect.sync(() => ({
-        invite: `owner${hex(16)}AAAAA`.slice(0, 21) + "A",
+        invite: `owner${hex(16)}A`,
         expiresAt: iso(86_400_000),
       })),
     )

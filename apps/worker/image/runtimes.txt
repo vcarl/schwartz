@@ -1,0 +1,12 @@
+# The official llama.cpp builds a worker may use: variant, archive, SHA-256.
+# From https://github.com/ggml-org/llama.cpp/releases/tag/b13368 (digests as its API reports them).
+# A variant with two lines is one build: the CUDA libraries go beside the programs.
+# cuda-12.8-x64 is the default for NVIDIA; nothing recommends cuda-13.5.
+base https://github.com/ggml-org/llama.cpp/releases/download/b13368
+cpu-x64 llama-b13368-bin-ubuntu-x64.tar.gz 20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83
+cpu-arm64 llama-b13368-bin-ubuntu-arm64.tar.gz d8d87879ea308f4f3e6bfcd2ed2b913e39da20d1da890958607be6aa51494580
+cuda-12.8-x64 llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz ded84158a9ea5af84349398dee449a17ab266584a2aa77ddfd1cf8dd7729cf82
+cuda-12.8-x64 cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz c9bd3c9415eecbd5295e160845264d153e6715977be83b3469130d2900f5bc22
+cuda-13.5-x64 llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz 5e02a5c20816617e12a1a80bccb28adb796effd60a277280bedece458d7f3ebd
+cuda-13.5-x64 cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz 23b3f4a151e762dc15690450a4504b6d0e32cce441a6b6fbe9ae9c5cb3cb875d
+macos-arm64 llama-b13368-bin-macos-arm64.tar.gz 615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c
