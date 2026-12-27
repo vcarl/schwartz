@@ -236,7 +236,11 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
     )
     .handle("discard", ({ params }) =>
       Effect.sync(() => {
-        pending = pending.filter((p) => p.enrollmentId !== params.enrollmentId)
+        pending = pending.map((p) =>
+          p.enrollmentId === params.enrollmentId
+            ? { ...p, endedAt: iso(), endedReason: "discarded" as const }
+            : p,
+        )
         tell("enrollments")
       }),
     )

@@ -5,6 +5,7 @@ import {
   describeError,
   inviteFromHash,
   isUnauthorized,
+  msUntilNextExpiry,
   remaining,
   ticketsByOutcome,
   workerState,
@@ -51,6 +52,28 @@ describe("logic", () => {
     expect(canResume({ drainedBy: "ada" }, op)).toBe(true)
     expect(canResume({ drainedBy: "ada" }, { handle: "owner", role: "owner" })).toBe(true)
     expect(describeError({ _tag: "Forbidden", reason: "owner-only" })).toMatch(/owner/)
+  })
+  it("an ended machine says what happened, and a reused token warns", () => {
+    expect(describeError({ _tag: "Conflict", reason: "expired" })).toMatch(/in time/)
+    expect(describeError({ _tag: "Conflict", reason: "discarded" })).toMatch(/discarded/)
+    expect(describeError({ _tag: "Conflict", reason: "token-reused" })).toMatch(/someone else/)
+  })
+  it("asks again when the nearest waiting machine expires", () => {
+    const row = (endedAt: string | null, expiresAt: string) => ({ endedAt, expiresAt })
+    expect(
+      msUntilNextExpiry(
+        [
+          row(null, "2026-12-27T12:05:00.000Z"),
+          row(null, "2026-12-27T12:02:00.000Z"),
+          row("2026-12-27T11:00:00.000Z", "2026-12-27T11:01:00.000Z"),
+        ],
+        now,
+      ),
+    ).toBe(120_000)
+    expect(msUntilNextExpiry([row(null, "2026-12-27T11:00:00.000Z")], now)).toBe(0)
+    expect(
+      msUntilNextExpiry([row("2026-12-27T11:00:00.000Z", "2026-12-27T11:01:00.000Z")], now),
+    ).toBeNull()
   })
   it("sums tickets per outcome", () => {
     const row = (outcome: string, tickets: number) => ({ outcome, tickets }) as never

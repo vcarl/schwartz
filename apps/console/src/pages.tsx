@@ -5,9 +5,18 @@ import type {
   TicketSummary,
   WorkerSummary,
 } from "@schwartz/contracts/console"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { call } from "./api.ts"
-import { ago, canResume, inviteLink, remaining, ticketsByOutcome, workerState } from "./logic.ts"
+import {
+  ago,
+  canResume,
+  ENDED,
+  inviteLink,
+  msUntilNextExpiry,
+  remaining,
+  ticketsByOutcome,
+  workerState,
+} from "./logic.ts"
 import { getAssertion } from "./passkey.ts"
 import { announce, Destructive, Page, Problem, useAction, useNow, useView } from "./ui.tsx"
 
@@ -15,6 +24,30 @@ const GiB = 1024 ** 3
 const when = (t: string | null) => (t === null ? "never" : new Date(t).toLocaleString())
 const Loading = ({ error, data }: { error: string | null; data: unknown }) =>
   error !== null ? <Problem text={error} /> : data === null ? <p>Loading…</p> : null
+
+const Ended = ({
+  p,
+}: {
+  p: PendingEnrollment & { endedReason: NonNullable<PendingEnrollment["endedReason"]> }
+}) => {
+  const hw = p.hardwareProfile
+  const reused = p.endedReason === "token-reused"
+  return (
+    <section
+      aria-label={`Ended machine ${p.endedReason}`}
+      className={reused ? "card warning" : "card"}
+    >
+      <p role={reused ? "alert" : undefined}>
+        <strong>{ENDED[p.endedReason]}</strong>
+      </p>
+      <p>
+        {p.platform}, {hw.chip}, {hw.cpuCores} cores, {(hw.memoryBytes / GiB).toFixed(0)} GiB memory
+        {hw.gpus.length > 0 ? `, GPU ${hw.gpus.map((g) => g.model).join(", ")}` : ", no GPU"};{" "}
+        {hw.os}. Asked {when(p.requestedAt)} from {p.address}.
+      </p>
+    </section>
+  )
+}
 
 const Pending = ({ p }: { p: PendingEnrollment }) => {
   const { error, busy, run } = useAction()
@@ -226,6 +259,27 @@ export const Machines = ({ session }: { session: Session }) => {
   const pending = useView("enrollments", (c) => c.console.enrollments())
   const workers = useView("workers", (c) => c.console.workers())
   const now = useNow(30_000)
+  // No event marks an expiry: ask again when the nearest one comes.
+  useEffect(() => {
+    const ms = pending.data === null ? null : msUntilNextExpiry(pending.data, Date.now())
+    if (ms === null) return
+    const id = setTimeout(pending.refresh, ms + 500)
+    return () => clearTimeout(id)
+  }, [pending.data, pending.refresh])
+  // Say once, in the live region, that a machine ended without being added.
+  const told = useRef(new Set<string>())
+  useEffect(() => {
+    for (const p of pending.data ?? []) {
+      if (
+        p.endedReason === null ||
+        p.endedReason === "discarded" ||
+        told.current.has(p.enrollmentId)
+      )
+        continue
+      told.current.add(p.enrollmentId)
+      announce(ENDED[p.endedReason] ?? "")
+    }
+  }, [pending.data])
   return (
     <Page title="Machines">
       <AddMachine />
@@ -233,9 +287,13 @@ export const Machines = ({ session }: { session: Session }) => {
         <h2 id="pending-h">Waiting for confirmation</h2>
         <Loading {...pending} />
         {pending.data?.length === 0 && <p>No machine is waiting.</p>}
-        {pending.data?.map((p) => (
-          <Pending key={p.enrollmentId} p={p} />
-        ))}
+        {pending.data?.map((p) =>
+          p.endedReason === null ? (
+            <Pending key={p.enrollmentId} p={p} />
+          ) : (
+            <Ended key={p.enrollmentId} p={{ ...p, endedReason: p.endedReason }} />
+          ),
+        )}
       </section>
       <section aria-labelledby="workers-h">
         <h2 id="workers-h">{owner ? "All workers" : "Your workers"}</h2>

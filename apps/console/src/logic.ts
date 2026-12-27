@@ -3,7 +3,18 @@ import type { Session, UsageSummary, WorkerSummary } from "@schwartz/contracts/c
 
 const reason = (e: { readonly reason?: unknown }) => String(e.reason)
 
+/** What happened to a machine that no longer waits, and what to do (SPEC §4.3). */
+export const ENDED: Record<string, string> = {
+  expired:
+    "Nobody confirmed this machine in time, so it was not added. Press Add machine for a new command.",
+  discarded:
+    "This machine was discarded and not added. Press Add machine if you want to add it again.",
+  "token-reused":
+    "Warning: someone else used your command, so nothing was added. Press Add machine for a new command, and be careful where you paste it.",
+}
+
 const CONFLICTS: Record<string, string> = {
+  ...ENDED,
   "handle-taken": "That handle is taken. Pick another.",
   "other-handle": "This invite is for an existing account. Enter that account's handle.",
   "passkey-registered": "This passkey is already registered to an account.",
@@ -99,3 +110,12 @@ export const ticketsByOutcome = (rows: ReadonlyArray<UsageSummary>): Array<[stri
 /** An operator may not resume a worker that someone else, the owner, drained. */
 export const canResume = (w: Pick<WorkerSummary, "drainedBy">, session: Session): boolean =>
   session.role === "owner" || w.drainedBy === session.handle
+
+/** Milliseconds until the nearest waiting machine expires, or null when none waits. */
+export const msUntilNextExpiry = (
+  rows: ReadonlyArray<{ readonly endedAt: string | null; readonly expiresAt: string }>,
+  now: number,
+): number | null => {
+  const times = rows.filter((r) => r.endedAt === null).map((r) => Date.parse(r.expiresAt) - now)
+  return times.length === 0 ? null : Math.max(0, Math.min(...times))
+}
