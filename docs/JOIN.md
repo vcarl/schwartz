@@ -59,7 +59,7 @@ On Linux with NVIDIA, the `gpu` line must name your GPUs. If it does not, `docke
 
 The command then says that the machine is enrolled. If it stops earlier, it says why and what to do; running it again never does harm.
 
-A Mac that joins this way is marked *unattested*, like every Linux machine. That affects how often its results are checked, not what it may do.
+A Mac that joins this way is marked *unattested*, like every Linux machine. It means the node takes your word for what the machine runs. It does not limit which jobs it gets.
 
 ## Choose models
 
@@ -158,8 +158,8 @@ After a crash or a power cut the worker starts again, and continues the job it h
 - **What it touches:** on Linux, a container without privileges that can write only to its own volume. On a Mac it is an ordinary program of your user, so it could read what you can; it reads its own checkout and data directory.
 - **What it downloads:** only models you chose, over HTTPS, each checked against the digest the node published. The node's owner picks which models are offered.
 - **What the node learns:** your IP address, the machine's processor, memory, GPUs and system version, which models it holds, how fast it is, and every answer it gives. Never your host name, user name or files: the worker refuses to send a result that contains them.
-- **What is public:** your handle, and for each machine a short id and its hardware. Someone could recognize you from those together.
-- **What you can see:** every prompt and answer that passes through. You are not told which answers are right. Do not change them: samples of the work are checked, and failures are published under your handle.
+- **What may become public:** nothing is published yet. Later, the node will publish its log of machines: your handle, and for each machine a short id and its hardware. Someone could recognize you from those together.
+- **What you can see:** every prompt and answer that passes through. You are not told which answers are right. Do not change them: every result is signed by your machine and tied to your account, and the node may run samples again elsewhere.
 - **What the node cannot do:** log in to your machine, run commands on it or read its files. It can stop giving it work.
 
 ## When something is wrong
