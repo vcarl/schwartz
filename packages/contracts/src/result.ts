@@ -41,6 +41,10 @@ export type ResultHeader = typeof ResultHeader.Type
 /** Whatever the model wrote, control characters included. Bounded, otherwise untouched. */
 const Output = Schema.String.check(Schema.isMaxLength(LIMITS.output))
 
+const ReportedTokens = Schema.NullOr(Count.check(Schema.isLessThanOrEqualTo(LIMITS.reportedTokens)))
+const Milliseconds = NonNegative.check(Schema.isLessThanOrEqualTo(LIMITS.durationMs))
+const Speed = Schema.NullOr(NonNegative.check(Schema.isLessThanOrEqualTo(LIMITS.tokensPerSecond)))
+
 /** Parallel arrays: position `i` of each describes generated token `i` (SPEC §4.9). */
 const Tokens = Schema.Struct({
   ids: ListOf(Count, LIMITS.tokens),
@@ -71,10 +75,10 @@ export const Execution = Schema.Struct({
   tokens: Tokens,
   /** The runtime's own counts; null where it reported none. */
   usage: Schema.Struct({
-    promptTokens: Schema.NullOr(Count),
-    cachedPromptTokens: Schema.NullOr(Count),
-    completionTokens: Schema.NullOr(Count),
-    reasoningTokens: Schema.NullOr(Count),
+    promptTokens: ReportedTokens,
+    cachedPromptTokens: ReportedTokens,
+    completionTokens: ReportedTokens,
+    reasoningTokens: ReportedTokens,
   }).check(
     Schema.makeFilter(
       (u) =>
@@ -85,12 +89,12 @@ export const Execution = Schema.Struct({
   ),
   /** Null where a failed or one-token execution gives nothing to measure. */
   timing: Schema.Struct({
-    timeToFirstTokenMs: Schema.NullOr(NonNegative),
-    prefillTokensPerSecond: Schema.NullOr(NonNegative),
-    decodeTokensPerSecond: Schema.NullOr(NonNegative),
-    wallTimeMs: NonNegative,
+    timeToFirstTokenMs: Schema.NullOr(Milliseconds),
+    prefillTokensPerSecond: Speed,
+    decodeTokensPerSecond: Speed,
+    wallTimeMs: Milliseconds,
   }),
-  peakMemoryBytes: Schema.NullOr(Count),
+  peakMemoryBytes: Schema.NullOr(Count.check(Schema.isLessThanOrEqualTo(LIMITS.memoryBytes))),
 }).check(
   Schema.makeFilter(
     (e) =>
@@ -125,15 +129,66 @@ export const encodeResult = (
   return { bytes, digest: digestBytes(bytes) }
 }
 
-const decodeHeader = decodeCanonical(ResultHeader, LIMITS.bodyBytes)
-const decodeExecution = decodeCanonical(Execution, LIMITS.resultLineBytes)
+/** What a ticket lets its result hold: inputs times samples, and the model spec's `maxTokens`. */
+export interface ResultBounds {
+  readonly executions: number
+  readonly maxTokens: number
+}
 
-/** Strict decode of an uploaded body. Works line by line, so no string holds the whole body. */
+/** The header, or everything in an execution that does not grow with its tokens. */
+const FIXED_BYTES = 64 * 1024
+/** One token's id, logprob, five alternatives, and its text in two of the output fields. */
+const BYTES_PER_TOKEN = 512
+/** JSON values in a header, or in an execution without tokens. */
+const FIXED_VALUES = 256
+/** One token's id, logprob, and list of five pairs, counted as `valuesIn` counts them. */
+const VALUES_PER_TOKEN = 20
+
+/** The largest body a ticket can need. */
+export const resultBytesLimit = ({ executions, maxTokens }: ResultBounds): number =>
+  Math.min(
+    LIMITS.resultBytes,
+    FIXED_BYTES + executions * (FIXED_BYTES + maxTokens * BYTES_PER_TOKEN),
+  )
+
+/**
+ * Commas and opening brackets outside strings: no fewer than the values `JSON.parse` would make,
+ * less one. Megabytes of `[],[],` cost gigabytes once parsed, so this comes first.
+ */
+const valuesIn = (line: Uint8Array): number => {
+  let values = 0
+  let inString = false
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]
+    if (c === 0x22) inString = !inString
+    else if (inString) {
+      if (c === 0x5c) i++
+    } else if (c === 0x2c || c === 0x5b || c === 0x7b) values++
+  }
+  return values
+}
+
+/**
+ * Real time, not Effect's clock, for the event loop to serve others after a line that held it up.
+ * One turn of the loop is not enough: a request needs several round trips to the database.
+ */
+const PAUSE_MS = 25
+const pause = Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, PAUSE_MS)))
+
+const decodeHeader = decodeCanonical(ResultHeader, FIXED_BYTES)
+const decodeExecution = decodeCanonical(Execution, LIMITS.resultBytes)
+
+/**
+ * Strict decode of an uploaded body. Stops at the first line past `bounds`, and lets other fibers
+ * run between lines, so one hostile body can neither fill memory nor hold up a server.
+ */
 export const decodeResult = Effect.fnUntraced(function* (
   bytes: Uint8Array,
+  bounds: ResultBounds = { executions: LIMITS.executions, maxTokens: LIMITS.tokens },
 ): Effect.fn.Return<DecodedResult, DecodeError> {
-  if (bytes.length > LIMITS.resultBytes)
-    return yield* new DecodeError({ message: `larger than ${LIMITS.resultBytes} bytes` })
+  const maxBytes = resultBytesLimit(bounds)
+  if (bytes.length > maxBytes)
+    return yield* new DecodeError({ message: `larger than ${maxBytes} bytes` })
   let header: ResultHeader | undefined
   const executions: Array<Execution> = []
   const executionDigests: Array<string> = []
@@ -141,19 +196,26 @@ export const decodeResult = Effect.fnUntraced(function* (
   while (start < bytes.length) {
     const end = bytes.indexOf(0x0a, start)
     if (end === -1) return yield* new DecodeError({ message: "last line has no newline" })
-    if (executions.length === LIMITS.executions)
-      return yield* new DecodeError({ message: `more than ${LIMITS.executions} executions` })
+    if (executions.length === bounds.executions)
+      return yield* new DecodeError({ message: `more than ${bounds.executions} executions` })
     const line = bytes.subarray(start, end)
+    const began = performance.now()
     const at = header === undefined ? "header" : `execution ${executions.length}`
-    const located = Effect.mapError(
-      (e: DecodeError) => new DecodeError({ message: `${at}: ${e.message}` }),
-    )
+    const fail = (message: string) => new DecodeError({ message: `${at}: ${message}` })
+    const maxValues =
+      FIXED_VALUES + (header === undefined ? 0 : bounds.maxTokens * VALUES_PER_TOKEN)
+    if (valuesIn(line) > maxValues) return yield* fail("too many values")
+    const located = Effect.mapError((e: DecodeError) => fail(e.message))
     if (header === undefined) header = yield* located(decodeHeader(line))
     else {
-      executions.push(yield* located(decodeExecution(line)))
+      const execution = yield* located(decodeExecution(line))
+      if (execution.tokens.ids.length > bounds.maxTokens)
+        return yield* fail(`more than ${bounds.maxTokens} tokens`)
+      executions.push(execution)
       executionDigests.push(digestBytes(line))
     }
     start = end + 1
+    yield* performance.now() - began > PAUSE_MS ? pause : Effect.yieldNow
   }
   if (header === undefined) return yield* new DecodeError({ message: "empty body" })
   return { header, executions, digest: digestBytes(bytes), executionDigests }

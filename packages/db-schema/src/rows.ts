@@ -64,6 +64,7 @@ export const JobRow = Schema.Struct({
   serviceClass: ServiceClass,
   state: JobState,
   attempts: Schema.Int,
+  attemptLimit: Schema.Int,
   queuedAt: Time,
 })
 export type JobRow = typeof JobRow.Type

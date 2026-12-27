@@ -1,5 +1,10 @@
 /** A worker written from the wire contract alone, and jobs for it. */
+import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { createInterface } from "node:readline"
+import { promisify } from "node:util"
 import {
   type Advertisement,
   type Assignment,
@@ -146,3 +151,63 @@ export const run = (ticket: Ticket, spec: ModelSpec, at: string): ResultBody => 
 }
 
 export type PollResponse = { readonly assignment: Assignment | null }
+
+const main = join(import.meta.dirname, "../src/main.ts")
+export type Env = Record<string, string | undefined>
+
+export const iso = (offset = 0) => new Date(Date.now() + offset).toISOString()
+
+export const writeJson = (directory: string, value: unknown) => {
+  const path = join(directory, `${digestOf(value)}.json`)
+  writeFileSync(path, JSON.stringify(value))
+  return path
+}
+
+/** Runs one coordinator command, and parses what it prints. */
+export const runCli = async <A>(env: Env, ...args: ReadonlyArray<string>): Promise<A> => {
+  const { stdout } = await promisify(execFile)(process.execPath, [main, ...args], { env })
+  return JSON.parse(stdout)
+}
+
+/** Starts `serve`, and returns once it listens. */
+export const serve = async (env: Env): Promise<{ server: ChildProcess; base: string }> => {
+  const server = spawn(process.execPath, [main, "serve"], {
+    env,
+    stdio: ["ignore", "pipe", "inherit"],
+  })
+  for await (const line of createInterface({ input: server.stdout }))
+    return { server, base: JSON.parse(line).listening }
+  throw new Error("serve exited")
+}
+
+/** Posts worker requests, and adds every response body to `sent`. */
+export const client = (
+  to: () => { readonly base: string; readonly node: string },
+  sent: Array<string> = [],
+) => {
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${to().base}/v1/worker/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })
+    const text = await response.text()
+    sent.push(text)
+    return { status: response.status, body: text === "" ? null : JSON.parse(text) }
+  }
+  const send = (worker: TestWorker, kind: string, fields: object, over: object = {}) =>
+    post(
+      kind,
+      signObject(worker.pair, {
+        kind,
+        node: to().node,
+        machineKeyId: worker.pair.keyId,
+        signedAt: iso(),
+        ...fields,
+        ...over,
+      }),
+    )
+  const poll = (worker: TestWorker, over: object = {}) =>
+    send(worker, "poll", { advertisement: worker.advertisement(iso()) }, over)
+  return { post, send, poll }
+}

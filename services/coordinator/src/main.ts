@@ -7,8 +7,18 @@ import { Argument, Command, Flag } from "effect/cli"
 import { HttpServer } from "effect/http"
 import { logCoordinatorKey, requireLoggedKey } from "./log.ts"
 import { CoordinatorKey, keygen, Settings } from "./node.ts"
-import { addJob, addModel, addRuntime, enroll, revoke, showJob, usageOf } from "./owner.ts"
+import {
+  addJob,
+  addModel,
+  addRuntime,
+  enroll,
+  requeueJob,
+  revoke,
+  showJob,
+  usageOf,
+} from "./owner.ts"
 import { layerServer } from "./server.ts"
+import { keepAlive } from "./tickets.ts"
 
 const print = (value: unknown) => Console.log(JSON.stringify(value))
 const printed = <E, R>(effect: Effect.Effect<unknown, E, R>) => Effect.flatMap(effect, print)
@@ -24,6 +34,8 @@ const migrateAll = Effect.gen(function* () {
 
 const serve = Effect.gen(function* () {
   yield* requireLoggedKey
+  // Before anything can expire, and before a worker can ask (SPEC §5.5).
+  yield* keepAlive
   const Ready = Layer.effectDiscard(
     HttpServer.addressFormattedWith((listening) => print({ listening })),
   )
@@ -56,6 +68,7 @@ const job = Command.make("job").pipe(
     Command.make("add", file("job.json"), ({ file }) =>
       printed(addJob(file)).pipe(database, store),
     ),
+    Command.make("requeue", jobId, ({ jobId }) => printed(requeueJob(jobId)).pipe(database)),
     Command.make("show", jobId, ({ jobId }) => printed(showJob(jobId)).pipe(database)),
   ]),
 )

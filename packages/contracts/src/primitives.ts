@@ -7,13 +7,18 @@ export const LIMITS = {
   bodyBytes: 4 * 1024 * 1024,
   /** One input blob or model spec. */
   blobBytes: 1024 * 1024,
-  resultBytes: 128 * 1024 * 1024,
-  /** One line of a result body. */
-  resultLineBytes: 32 * 1024 * 1024,
+  /** A whole result body, whatever its ticket allows. */
+  resultBytes: 32 * 1024 * 1024,
   inputs: 2_000,
   samples: 100,
   executions: 10_000,
   tokens: 131_072,
+  /** Any token count a runtime reports for one execution, prompt included. */
+  reportedTokens: 10_000_000,
+  /** Any duration in one execution: seven days, the longest a ticket can live. */
+  durationMs: 7 * 24 * 3600 * 1000,
+  tokensPerSecond: 1e12,
+  memoryBytes: 2 ** 50,
   /** UTF-16 units in each of a model's output fields. */
   output: 1024 * 1024,
 } as const

@@ -58,7 +58,10 @@ export const Assignment = Schema.Struct({
 })
 export type Assignment = typeof Assignment.Type
 
-/** The request did not come from an enrolled key in good standing, for this node, now. */
+/**
+ * The request did not come from an enrolled key in good standing, for this node, now; or it asks to
+ * upload more than its ticket can need (`too-large`).
+ */
 export class RequestRefused extends Schema.TaggedError<RequestRefused>()(
   "RequestRefused",
   {
@@ -68,6 +71,7 @@ export class RequestRefused extends Schema.TaggedError<RequestRefused>()(
       "revoked-key",
       "wrong-node",
       "clock-skew",
+      "too-large",
     ]),
   },
   { httpApiStatus: 403 },

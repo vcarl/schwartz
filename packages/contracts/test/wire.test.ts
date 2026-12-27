@@ -149,6 +149,59 @@ describe("result body (SPEC §6.2)", () => {
     }),
   )
 
+  it.effect(
+    "stops at a body past its ticket's bounds, before parsing what it can (SPEC §5.2)",
+    () =>
+      Effect.gen(function* () {
+        const [first] = resultBody.executions
+        if (first === undefined) return
+        const { length } = first.tokens.ids
+        const against = (b: Uint8Array, executions: number, maxTokens: number) =>
+          Effect.exit(decodeResult(b, { executions, maxTokens }))
+        expect(Exit.isSuccess(yield* against(bytes, 2, 64))).toBe(true)
+        expect(String(yield* against(bytes, 1, 64))).toContain("more than 1 executions")
+        expect(String(yield* against(bytes, 2, length - 1))).toContain(
+          `more than ${length - 1} tokens`,
+        )
+        const junk = encode(`${lines[0]}\n{"tokens":[${"[],".repeat(10_000)}[]]}\n`)
+        expect(String(yield* against(junk, 2, 64))).toContain("too many values")
+        expect(yield* failure(junk)).not.toContain("too many values")
+        expect(String(yield* against(new Uint8Array(400_000), 2, 64))).toContain("larger than")
+
+        // The bound on values must admit the densest honest execution, and text full of commas.
+        const full = {
+          ...first,
+          output: '[,"\\'.repeat(10_000),
+          tokens: {
+            ids: Array(64).fill(1),
+            logprobs: Array(64).fill(-1),
+            top: Array(64).fill(Array(5).fill([1, -1])),
+          },
+        }
+        const dense = encodeResult({ ...resultBody, executions: [full] }).bytes
+        expect(Exit.isSuccess(yield* against(dense, 1, 64))).toBe(true)
+      }),
+  )
+
+  it.effect("refuses counts and timings no runtime could report", () =>
+    Effect.gen(function* () {
+      for (const [field, value] of [
+        ["usage", { promptTokens: Number.MAX_SAFE_INTEGER }],
+        ["usage", { completionTokens: LIMITS.reportedTokens + 1 }],
+        ["timing", { wallTimeMs: 1e300 }],
+        ["timing", { decodeTokensPerSecond: 1e300 }],
+      ] as const) {
+        const executions = resultBody.executions.map((e) => ({
+          ...e,
+          [field]: { ...e[field], ...value },
+        }))
+        expect(yield* failure(encodeResult({ ...resultBody, executions }).bytes)).toMatch(
+          /^execution 0: /,
+        )
+      }
+    }),
+  )
+
   it.effect("refuses token arrays of different lengths", () =>
     Effect.gen(function* () {
       const executions = resultBody.executions.map((e) => ({

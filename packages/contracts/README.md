@@ -15,7 +15,7 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 ## Exports
 
 - **Tickets and receipts:** `Ticket`, `Receipt`, `ReleaseRef`, `RuntimeRef`, `IntakeCheck`, `INTAKE_CHECKS` (in order)
-- **Results:** `ResultHeader`, `Execution`, `Envelope`, `encodeResult`, `decodeResult`, types `ResultBody` and `DecodedResult`
+- **Results:** `ResultHeader`, `Execution`, `Envelope`, `encodeResult`, `decodeResult`, `resultBytesLimit`, types `ResultBody`, `DecodedResult` and `ResultBounds`
 - **Enrollment:** `HardwareProfile`, `EnrollmentRequest`, `EnrollmentRecord`, `Advertisement`, `hardwareIdOf`
 - **Models and inputs:** `ModelSpec`, `InputBlob`, `buildRequest`
 - **Log:** `LogEntry`, `nextLogEntry`, `logEntryHash`, `verifyLogChain`, `GENESIS_HASH`, type `LogEvent`
@@ -47,10 +47,13 @@ digestBytes(bytes) // SHA-256 of raw bytes
 ```ts
 const { bytes, digest } = encodeResult({ header, executions })
 
-const result = yield* decodeResult(bytes) // fails with DecodeError
+const bounds = { executions: ticket.inputs.length * ticket.samples, maxTokens: modelSpec.maxTokens }
+const result = yield* decodeResult(bytes, bounds) // fails with DecodeError
 result.digest // the resultDigest
 result.executionDigests[i] // replay index and grade key for result.executions[i]
 ```
+
+Without `bounds`, `decodeResult` allows whatever any ticket could. `resultBytesLimit(bounds)` is the largest body the coordinator takes for a ticket.
 
 `encodeResult` does not validate. A worker runs `decodeResult` on its own bytes, and `privacyProblems(result, [hostname, userName])`, before it uploads them. Intake runs both, without the names.
 
