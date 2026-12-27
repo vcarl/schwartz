@@ -219,7 +219,7 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
         decodeResult(await s.resultBytes(receipt.resultDigest)),
       )
       print(
-        "completionTokens minus token ids, per execution (the end-of-turn token is generated and not reported)",
+        "completionTokens minus token ids, per execution",
         result.executions.map((e) => ({
           input: e.inputDigest.slice(0, 8),
           sample: e.sample,
