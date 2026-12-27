@@ -123,15 +123,16 @@ describe("Linux on CPU", () => {
     const context = join(scratch, "layer")
     await writeContext(context, {
       Dockerfile:
-        "FROM schwartz-worker\nCOPY --chmod=755 llama-server.mjs /opt/runtime/\nCOPY cert.pem /ca.pem\nENV LLAMA_SERVER=llama-server.mjs NODE_EXTRA_CA_CERTS=/ca.pem\n",
+        "FROM schwartz-worker\nCOPY --chmod=755 llama-server.mjs /opt/runtime/\nCOPY cert.pem /ca.pem\nENV LLAMA_SERVER=llama-server.mjs NODE_EXTRA_CA_CERTS=/ca.pem ALLOW_HTTP=1\n",
       "llama-server.mjs": await (await import("node:fs/promises")).readFile(
         join(standIn.env.RUNTIME_DIR, "llama-server.mjs"),
       ),
       "cert.pem": await readFile(https.certFile),
     })
     await docker("build", "--tag", "schwartz-worker", context)
+    // The wrapper only inspects files you name; the image's own build is read by running the image itself.
     const { runtimeBuild } = JSON.parse(
-      (await ok(inMachine("schwartz-worker inspect /opt/runtime"))).stdout(),
+      await docker("run", "--rm", "schwartz-worker", "inspect", "/opt/runtime"),
     ) as { runtimeBuild: string }
 
     const started = await startScenario({ console: true, reachableFromContainers: true })
@@ -189,7 +190,13 @@ describe("Linux on CPU", () => {
         )) as { jobId: string }
       ).jobId
     const first = await addJob(1)
-    await waitFor("the first job", async () => (await jobState(s, first)).state === "accepted", 180)
+    await waitFor(
+      "the first job",
+      async () => (await jobState(s, first)).state === "accepted",
+      180,
+    ).catch((e) => {
+      throw new Error(`${e.message}\n--- worker\n${worker.stderr()}`)
+    })
 
     // The container dies; the worker comes back with the data it kept, and is the same worker.
     for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))

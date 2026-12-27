@@ -221,7 +221,10 @@ export const startScenario = async (
       PORT: String(port),
       ORIGIN: `http://localhost:${port}`,
       ...(options.reachableFromContainers
-        ? { PUBLIC_URL: `http://host.docker.internal:${port}` }
+        ? {
+            PUBLIC_URL: `http://host.docker.internal:${port}`,
+            S3_PUBLIC_ENDPOINT: `http://host.docker.internal:${process.env["SCHWARTZ_S3_PORT"] ?? "58083"}`,
+          }
         : {}),
       ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),
       ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
