@@ -43,6 +43,8 @@ export interface Options {
   readonly finalizeOutage?: number
   readonly finalizeHangs?: number
   /** Statuses for the first input GETs, in order. */
+  /** Storage answers every request with a redirect. */
+  readonly storageRedirects?: boolean
   readonly inputStatuses?: ReadonlyArray<number>
   /** The model spec the ticket names, in place of the fake one. */
   readonly modelSpec?: ModelSpec
@@ -70,6 +72,7 @@ export const makeStub = (options: Options = {}) => {
     machine,
     home,
     crashAfter: 0,
+    fetch: (() => new Promise(() => {})) as unknown as typeof globalThis.fetch,
     coordinatorUrl: "http://stub.test",
     coordinatorPublicKey: coordinator.publicKey,
     pollSeconds: 1,
@@ -201,6 +204,8 @@ export const makeStub = (options: Options = {}) => {
     const request = new Request(input, init)
     const { pathname } = new URL(request.url)
     if (pathname.startsWith("/s3/")) {
+      if (options.storageRedirects)
+        return new Response(null, { status: 307, headers: { location: "http://127.0.0.1/" } })
       if (request.method === "PUT") {
         if (putFailures > 0) {
           putFailures -= 1

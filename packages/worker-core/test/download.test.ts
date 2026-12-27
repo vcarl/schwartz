@@ -12,12 +12,13 @@ import { join } from "node:path"
 import { digestBytes, type ModelSpec } from "@schwartz/contracts"
 import { fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { Effect, Fiber } from "effect"
-import { expect, it, vi } from "vitest"
+import { expect, it } from "vitest"
 import { keepWeights } from "../src/download.ts"
 import {
   downloadWeights,
   dropModelSpec,
   fakeRuntimeLayer,
+  makeNetwork,
   maxBodySize,
   missingWeights,
   offeredModels,
@@ -25,7 +26,9 @@ import {
   pullWeights,
   runForever,
   saveModelSpec,
+  sizeOf,
 } from "../src/index.ts"
+import type { Offer } from "../src/models.ts"
 import { makeStub } from "./stub.ts"
 
 const FILE = Buffer.from(Array.from({ length: 5_000 }, (_, i) => i % 251))
@@ -100,6 +103,36 @@ it("follows a redirect only to HTTPS", async () => {
   expect(plain.asked).toHaveLength(1)
 })
 
+it("does not download from inside the operator's network, at any hop (SPEC §5.2)", async () => {
+  const { fetch } = makeNetwork({
+    allowHttp: true,
+    lookup: ((_n: string, _o: unknown, done: (e: null, a: Array<object>) => void) =>
+      done(null, [{ address: "192.168.1.1", family: 4 }])) as never,
+  })
+  const direct = setUp()
+  const signal = new AbortController().signal
+  await expect(downloadWeights(source, { ...direct.options, fetch, signal })).rejects.toThrow(
+    /weights.example is not on the public internet/,
+  )
+  // The first host is fine and points inside.
+  const hop = setUp({ redirect: "https://router.example/x" })
+  const mixed = ((input: URL, init: RequestInit) =>
+    (input.host === "router.example" ? fetch : hop.options.fetch)(input, init)) as typeof fetch
+  await expect(downloadWeights(source, { ...hop.options, fetch: mixed, signal })).rejects.toThrow(
+    /router.example is not on the public internet/,
+  )
+})
+
+it("stops waiting for the next try at once when aborted", async () => {
+  const { options } = setUp({ status: 503 })
+  const stop = new AbortController()
+  const pulled = downloadWeights(source, { ...options, retryMs: 60_000, signal: stop.signal })
+  setTimeout(() => stop.abort(), 50)
+  const began = performance.now()
+  await expect(pulled).rejects.toThrow()
+  expect(performance.now() - began).toBeLessThan(1_000)
+})
+
 it("keeps nothing that is too long or does not match its digest", async () => {
   const long = setUp({ file: Buffer.concat([FILE, FILE]) })
   await expect(long.go()).rejects.toThrow(/more than the size/)
@@ -162,30 +195,34 @@ it("finds what chosen models miss, downloads one at a time, and stops when inter
 })
 
 it("lists the node's models and picks one by name or digest (SPEC §6.8)", async () => {
-  const stub = makeStub({ models: [{ modelSpec: spec, totalBytes: source.size }] })
+  const stub = makeStub({ models: [{ modelSpec: spec, totalBytes: 1 }] })
   const offers = await Effect.runPromise(
     offeredModels(stub.config.machine, stub.config.coordinatorUrl, "ab".repeat(32)).pipe(
       Effect.provide(stub.client),
     ),
   )
-  const named = offers.map((o) => ({ ...o, name: o.modelSpec.name }))
-  const [only] = named
-  expect(pick(named, "fake-model")).toBe(only)
-  expect(pick(named, only?.digest.slice(0, 8) ?? "")).toBe(only)
-  expect(() => pick(named, "zzz")).toThrow(/no model is called/)
-  expect(() => pick([...named, { digest: "00", name: "fake-model" }], "fake-model")).toThrow(
+  const [only] = offers
+  // The sizes in the spec, whatever the node says the total is.
+  expect(only).toMatchObject({ downloadBytes: source.size, withoutSource: 0 })
+  const half = { ...only, downloadBytes: 3 * 2 ** 30, withoutSource: 1 } as Offer
+  expect(sizeOf(half)).toBe("3.0 GiB + 1 file without a download")
+  expect(sizeOf({ ...half, downloadBytes: 0, withoutSource: 2 })).toBe("2 files without a download")
+  expect(pick(offers, "fake-model")).toBe(only)
+  expect(pick(offers, only?.digest.slice(0, 8) ?? "")).toBe(only)
+  expect(() => pick(offers, "zzz")).toThrow(/no model is called/)
+  expect(() => pick([...offers, { digest: "00", name: "fake-model" }], "fake-model")).toThrow(
     /several models/,
   )
 })
 
 it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
   const downloads: Array<AbortSignal> = []
-  vi.stubGlobal("fetch", (_: URL, { signal }: { signal: AbortSignal }) => {
+  const fetch = ((_: URL, { signal }: { signal: AbortSignal }) => {
     downloads.push(signal)
     return new Promise((_resolve, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason))
     })
-  })
+  }) as unknown as typeof globalThis.fetch
   let polls = 0
   // Nothing at first, so that a download starts; then a ticket.
   const stub = makeStub({ idle: () => ++polls === 1 })
@@ -193,7 +230,7 @@ it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {
       const daemon = yield* Effect.forkChild(
-        runForever({ ...stub.config, pollSeconds: 0.2 }).pipe(
+        runForever({ ...stub.config, fetch, pollSeconds: 0.2 }).pipe(
           Effect.provide(fakeRuntimeLayer({ delayMs: 500 })),
           Effect.provide(stub.client),
           maxBodySize,
@@ -207,5 +244,4 @@ it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
       yield* Fiber.interrupt(daemon)
     }),
   )
-  vi.unstubAllGlobals()
 })

@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -173,6 +174,14 @@ it("runs a model split over several files, and refuses an incomplete set", async
       })
     }).pipe(Effect.provide(layer)),
   )
+})
+
+it("copies weights for a container, where the file is on another disk", async () => {
+  const home = temp()
+  const { weightsFile } = await installStandIn(temp())
+  const digest = await addWeights(home, weightsFile, true)
+  expect(readFileSync(join(home, "weights", digest)).equals(readFileSync(weightsFile))).toBe(true)
+  expect(lstatSync(join(home, "weights", digest)).isSymbolicLink()).toBe(false)
 })
 
 it("refuses weights that changed in the cache (SPEC §5.6)", async () => {
