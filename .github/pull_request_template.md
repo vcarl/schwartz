@@ -9,3 +9,7 @@
 ## Checks
 
 - [ ] `pnpm check` passes locally
+
+## Look
+
+The e2e job's run summary links a video of the join, screenshots, the JOIN.md transcript and a demo result.

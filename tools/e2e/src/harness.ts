@@ -18,6 +18,8 @@ import { layerDatabase } from "@schwartz/db-schema"
 import { AwsClient } from "aws4fetch"
 import { ConfigProvider, Effect, Layer, ManagedRuntime } from "effect"
 import { SqlClient } from "effect/sql"
+import { expect, onTestFailed } from "vitest"
+import { reviewDir, writeLogs } from "./review.ts"
 
 const run = promisify(execFile)
 export const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
@@ -324,6 +326,19 @@ export const startScenario = async (
     const proxyUrl = `http://127.0.0.1:${typeof proxyAddress === "object" ? proxyAddress?.port : 0}`
 
     const procs: Array<Proc> = []
+    // Every process by name, for the logs of a failed test (REVIEW_DIR).
+    const named: Array<[string, Proc]> = [["coordinator", serve]]
+    if (reviewDir !== undefined)
+      try {
+        onTestFailed(() =>
+          writeLogs(
+            expect.getState().currentTestName ?? "test",
+            named.map(([name, p]) => [name, `${p.stdout()}\n${p.stderr()}`] as const),
+          ),
+        )
+      } catch {
+        // Not inside a test (a `beforeAll`): there is no test to attach the logs to.
+      }
     stops.push(async () => {
       for (const p of procs) p.child.kill("SIGTERM")
       await Promise.all(procs.map((p) => p.exited))
@@ -378,6 +393,7 @@ export const startScenario = async (
           start: (extra) => {
             const proc = spawnProc("apps/worker/src/main.ts", ["run"], workerEnv(extra))
             procs.push(proc)
+            named.push([`worker-${name}`, proc])
             return proc
           },
         }
@@ -423,6 +439,7 @@ export const startScenario = async (
         })
         const track = (proc: Proc) => {
           procs.push(proc)
+          named.push([`worker-${name}`, proc])
           return proc
         }
         return {
@@ -448,6 +465,7 @@ export const startScenario = async (
       startVerifier: () => {
         const proc = spawnProc("services/verifier/src/main.ts", ["run"], env)
         procs.push(proc)
+        named.push(["verifier", proc])
         return proc
       },
     }

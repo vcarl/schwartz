@@ -16,6 +16,7 @@ import {
 } from "../src/browser.ts"
 import { type Scenario, startScenario, waitFor } from "../src/harness.ts"
 import { workerRows } from "../src/queries.ts"
+import { shot } from "../src/review.ts"
 
 let browser: Awaited<ReturnType<typeof launch>>
 let s: Scenario
@@ -142,6 +143,7 @@ describe("pairing", () => {
     const ended = alice.page.getByRole("region", { name: "Ended machine token-reused" })
     await visible(ended)
     expect(await ended.getByRole("alert").textContent()).toMatch(/^\s*Warning:/)
+    await shot(alice.page, "7-warning-used-command")
     expect(await alice.page.getByRole("button", { name: /^Confirm machine / }).count()).toBe(0)
     expect(await real.exited).toBe(1)
     expect(real.stderr()).toContain("Someone sent a second request with this token")

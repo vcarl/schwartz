@@ -32,6 +32,7 @@ import {
 } from "../src/harness.ts"
 import { docker, guideBlock, guideSpans, serveOverHttps, writeContext } from "../src/join-guide.ts"
 import { jobState, tickets, waitForPolls, workerRows } from "../src/queries.ts"
+import { Transcript } from "../src/review.ts"
 
 const MACHINE = "schwartz-e2e-machine"
 const NETWORK = "schwartz-e2e-net"
@@ -57,6 +58,14 @@ const ok = async (proc: Proc) => {
   return proc
 }
 
+const transcript = new Transcript()
+/** Waits for a command in the machine, writes it and what it printed into the transcript, and returns it. */
+const logged = async (title: string, command: string, proc: Proc) => {
+  const code = await proc.exited
+  transcript.add(title, command, { stdout: proc.stdout(), stderr: proc.stderr(), code })
+  return proc
+}
+
 const exists = async (...args: Array<string>) => (await docker(...args)).trim() !== ""
 
 let scratch: string
@@ -75,6 +84,11 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  await transcript.write(
+    "join-transcript.md",
+    "docs/JOIN.md, followed in a Linux container",
+    "Every command of the guide that the test ran, in order, with what it printed. Long output is cut where marked, and tokens, addresses and names of the machine are masked. Steps the guide leaves to the console (opening the invite, comparing the six words, confirming) are in the video.",
+  )
   await browser?.close()
   await closeScenario?.()
   https?.server.close()
@@ -118,13 +132,15 @@ describe("Linux on CPU", () => {
     const [clone, ...install] = await guideBlock("Install")
     // A local copy stands in for the clone; the line itself must name this repository over https.
     expect(clone).toMatch(/^git clone https:\/\/\S+\/schwartz(\.git)?$/)
-    const installed = await ok(inMachine(install.join("\n"), false))
+    const installed = await ok(
+      await logged("Install", install.join("\n"), inMachine(install.join("\n"), false)),
+    )
     expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
     // The script says the directory is not on the PATH, as the guide says it may: it is added above.
     expect(installed.stderr()).toContain("Add /root/.local/bin to your PATH")
 
     const [check] = await guideBlock("Check")
-    const doctor = await ok(inMachine(check ?? ""))
+    const doctor = await ok(await logged("Check", check ?? "", inMachine(check ?? "")))
     expect(doctor.stdout()).toContain('"passed":true')
 
     // The stand-in replaces llama.cpp in the image the install built; its CA lets the worker trust the weights server.
@@ -169,20 +185,20 @@ describe("Linux on CPU", () => {
     const boss = await owner(s, browser)
     const alice = await newPerson(browser)
     await signUp(alice, s, await operatorInvite(boss), "alice")
-    const proc = inMachine(await addMachine(alice))
+    const joinCommand = await addMachine(alice)
+    const proc = inMachine(joinCommand)
     const printed = await wordsPrinted(proc)
     await visible(alice.page.getByRole("list", { name: "Fingerprint words" }))
     expect(await wordsShown(alice)).toEqual(printed)
     await alice.page.getByRole("button", { name: /^Confirm machine / }).click()
-    await ok(proc)
+    await ok(await logged("Join: the command from the console", joinCommand, proc))
     const workerId = (
       JSON.parse(proc.stdout().trim().split("\n").at(-1) ?? "{}") as { workerId: string }
     ).workerId
 
     const models = await guideBlock("Choose models")
-    const chosen = await ok(
-      inMachine(models.map((l) => l.replace("<name>", "stand-in")).join("\n")),
-    )
+    const chooseCommand = models.map((l) => l.replace("<name>", "stand-in")).join("\n")
+    const chosen = await ok(await logged("Choose models", chooseCommand, inMachine(chooseCommand)))
     expect(chosen.stdout() + chosen.stderr()).toContain("stand-in")
 
     // Run unattended: what the service manager does, and starts again after a kill.
@@ -214,6 +230,15 @@ describe("Linux on CPU", () => {
     for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))
       if (id !== "") await docker("kill", id)
     await worker.exited
+    transcript.add(
+      "Run unattended: `schwartz-worker run`, until the container was killed",
+      "schwartz-worker run",
+      {
+        stdout: worker.stdout(),
+        stderr: worker.stderr(),
+        code: await worker.exited,
+      },
+    )
     worker = serve()
     const second = await addJob(2)
     await waitFor(
@@ -247,10 +272,20 @@ describe("Linux on CPU", () => {
     for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))
       if (id !== "") await docker("kill", id)
     await worker.exited
+    transcript.add(
+      "Run unattended: `schwartz-worker run`, started again with the data it kept",
+      "schwartz-worker run",
+      {
+        stdout: worker.stdout(),
+        stderr: worker.stderr(),
+        code: await worker.exited,
+      },
+    )
     const leave = await guideSpans("Leave")
     const removals = leave.filter((c) => /^docker (volume|image) rm /.test(c))
     expect(removals).toHaveLength(2)
-    await ok(inMachine(["rm ~/.local/bin/schwartz-worker", ...removals].join("\n")))
+    const leaving = ["rm ~/.local/bin/schwartz-worker", ...removals].join("\n")
+    await ok(await logged("Leave", leaving, inMachine(leaving)))
     expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
     expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
   }, 1_500_000)
