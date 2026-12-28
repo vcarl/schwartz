@@ -63,24 +63,14 @@ jobs:
         if: always()
         run: docker compose down -v --remove-orphans
       # Uploads never decide whether the run passes. A single file with `archive: false` is stored
-      # as it is, so a video opens in the browser; the rest is zipped.
-      - name: Video 1, the operator joins
-        id: video1
+      # as it is, so an HTML page opens in the browser (a bare video would download); the rest is zipped.
+      - name: Videos
+        id: videos
         if: always()
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ env.REVIEW_DIR }}/videos/1-operator-joins.webm
-          archive: false
-          if-no-files-found: ignore
-          retention-days: 30
-      - name: Video 2, the owner watches
-        id: video2
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: ${{ env.REVIEW_DIR }}/videos/2-owner-watches.webm
+          path: ${{ env.REVIEW_DIR }}/videos.html
           archive: false
           if-no-files-found: ignore
           retention-days: 30
@@ -121,8 +111,7 @@ jobs:
         continue-on-error: true
         env:
           BASE: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
-          VIDEO1: ${{ steps.video1.outputs.artifact-id }}
-          VIDEO2: ${{ steps.video2.outputs.artifact-id }}
+          VIDEOS: ${{ steps.videos.outputs.artifact-id }}
           SHOTS: ${{ steps.shots.outputs.artifact-id }}
           TRANSCRIPT: ${{ steps.transcript.outputs.artifact-id }}
           EXTRAS: ${{ steps.extras.outputs.artifact-id }}
@@ -131,8 +120,7 @@ jobs:
             echo "## Review artifacts"
             echo
             link() { [ -z "$2" ] || echo "- [$1]($BASE/$2): $3"; }
-            link "Video: the operator joins" "$VIDEO1" "sign-up, the six words, confirm, a job, drain, resume, revoke. Look for: the words the machine printed match the page."
-            link "Video: the owner watches" "$VIDEO2" "the owner's window. Look for: the receipt appears without a reload."
+            link "Videos of the join" "$VIDEOS" "the operator joins, and the owner watches. Look for: the words the machine printed match the page; the receipt appears without a reload."
             link "Screenshots" "$SHOTS" "each key page, light and dark. Look for: the warning when someone else used the command."
             link "Transcript" "$TRANSCRIPT" "every command of docs/JOIN.md with its real output. Look for: any step that needed a fix."
             link "Traces and logs" "$EXTRAS" "unzip, then \`npx playwright-core show-trace operator-joins.trace.zip\` (or drop the file on trace.playwright.dev); service logs are here only if a test failed."

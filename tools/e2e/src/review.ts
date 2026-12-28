@@ -122,27 +122,45 @@ export class Transcript {
   }
 }
 
-/** One self-contained page with every screenshot, for an artifact that opens in the browser. */
-export const writeScreenshotPage = async () => {
+/**
+ * `videos.html` and `screenshots.html`, each holding its files. GitHub opens an unzipped HTML
+ * artifact in the browser, but downloads a video.
+ */
+export const writePages = async () => {
   if (reviewDir === undefined) return
-  const shots = join(reviewDir, "screenshots")
-  const files = (await readdir(shots).catch(() => [])).filter((f) => f.endsWith(".png")).sort()
-  if (files.length === 0) return
-  const figures = await Promise.all(
-    files.map(async (f) => {
-      const data = (await readFile(join(shots, f))).toString("base64")
-      const title = f
-        .replace(/\.png$/, "")
-        .replace(/^\d+-/, "")
-        .replaceAll("-", " ")
-      return `<figure><figcaption>${f.replace(/\.png$/, "")}: ${title}</figcaption><img alt="${title}" src="data:image/png;base64,${data}"></figure>`
-    }),
+  const page = async (
+    folderName: string,
+    extension: string,
+    show: (data: string, title: string) => string,
+  ) => {
+    const from = join(reviewDir, folderName)
+    const files = (await readdir(from).catch(() => []))
+      .filter((f) => f.endsWith(`.${extension}`))
+      .sort()
+    if (files.length === 0) return
+    const figures = await Promise.all(
+      files.map(async (f) => {
+        const data = (await readFile(join(from, f))).toString("base64")
+        const title = f.slice(0, -extension.length - 1).replaceAll("-", " ")
+        return `<figure><figcaption>${title}</figcaption>${show(data, title)}</figure>`
+      }),
+    )
+    await writeFile(
+      join(reviewDir, `${folderName}.html`),
+      `<!doctype html><meta charset="utf-8"><title>Console ${folderName}</title>
+<style>body{font:16px system-ui;margin:24px;max-width:1300px}figure{margin:0 0 32px}figcaption{font-weight:600;margin-bottom:8px}img,video{max-width:100%;border:1px solid #888}</style>
+<h1>Console ${folderName}</h1>${figures.join("\n")}`,
+    )
+  }
+  await page(
+    "screenshots",
+    "png",
+    (data, title) => `<img alt="${title}" src="data:image/png;base64,${data}">`,
   )
-  await writeFile(
-    join(reviewDir, "screenshots.html"),
-    `<!doctype html><meta charset="utf-8"><title>Console screenshots</title>
-<style>body{font:16px system-ui;margin:24px;max-width:1300px}figure{margin:0 0 32px}figcaption{font-weight:600;margin-bottom:8px}img{max-width:100%;border:1px solid #888}</style>
-<h1>Console screenshots</h1>${figures.join("\n")}`,
+  await page(
+    "videos",
+    "webm",
+    (data) => `<video controls src="data:video/webm;base64,${data}"></video>`,
   )
 }
 
