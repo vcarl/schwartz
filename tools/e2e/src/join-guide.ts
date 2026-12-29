@@ -1,6 +1,7 @@
 /** docs/JOIN.md as data: the tests run what it says, so a wrong step fails them. */
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises"
 import { createServer as createHttps, type Server } from "node:https"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -69,6 +70,35 @@ export const serveOverHttps = async (
     certFile,
     server,
   }
+}
+
+/** Signs a commit of `repository` as the owner does, and puts it on the node (README, Worker updates). */
+export const publishUpdate = async (
+  repository: string,
+  keyFile: string,
+  updateDir: string,
+): Promise<{ readonly id: string; readonly commit: string; readonly releaseKey: string }> => {
+  const tool = (...args: Array<string>) =>
+    run(process.execPath, [join(ROOT, "tools/update/src/main.ts"), ...args], { cwd: repository })
+  if (!existsSync(keyFile)) await tool("keygen", keyFile)
+  return JSON.parse((await tool("sign", "--key", keyFile, "--out", updateDir)).stdout)
+}
+
+/** This repository with one more commit, which changes the worker's program but not what it does. */
+export const nextVersion = async (dir: string): Promise<string> => {
+  await run("git", ["clone", "--quiet", ROOT, dir])
+  await appendFile(join(dir, "apps/worker/src/main.ts"), "// The next version.\n")
+  const git = (...args: Array<string>) =>
+    run(
+      "git",
+      [
+        ...["-c", "user.name=Owner", "-c", "user.email=owner@example.org"],
+        ...["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
+      ],
+      { cwd: dir },
+    )
+  await git("commit", "--quiet", "-m", "the next version", "apps/worker/src/main.ts")
+  return dir
 }
 
 export const docker = async (...args: Array<string>): Promise<string> =>

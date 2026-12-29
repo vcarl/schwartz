@@ -9,8 +9,6 @@ import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promi
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { Effect } from "effect"
-import { SqlClient } from "effect/sql"
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest"
 import {
   type Proc,
@@ -20,7 +18,7 @@ import {
   startScenario,
   waitFor,
 } from "../src/harness.ts"
-import { jobState } from "../src/queries.ts"
+import { jobState, updateStatus } from "../src/queries.ts"
 
 const run = promisify(execFile)
 
@@ -168,14 +166,7 @@ const machine = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv 
     latest = () => log + (current?.stderr() ?? "")
     return { stop, log: latest }
   }
-  const status = async () =>
-    (
-      await s.query(
-        SqlClient.SqlClient.pipe(
-          Effect.flatMap((q) => q`SELECT update_status FROM workers WHERE id = ${id}`),
-        ),
-      )
-    )[0]?.["updateStatus"] as { commit: string; mode: string; state: string } | null
+  const status = () => updateStatus(s, id)
   const reaches = (state: string, commit: string) =>
     waitFor(`${name} to be ${state}`, async () => {
       const now = await status()

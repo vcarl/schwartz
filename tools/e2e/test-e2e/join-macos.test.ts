@@ -1,46 +1,90 @@
 /**
- * M2: docs/JOIN.md for a Mac, up to `doctor`: the install runs on a copy of the repository with a
- * temporary HOME, so nothing of the real installation is touched. Skipped elsewhere.
+ * M2: docs/JOIN.md for a Mac: install, `doctor`, and an update from the node, with the real llama.cpp
+ * build but no model. HOME is a temporary directory, so nothing of the real installation is touched.
+ * Skipped elsewhere.
  */
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { workerIdOf } from "@schwartz/contracts"
 import { afterAll, beforeAll, expect, it } from "vitest"
-import { spawnCommand } from "../src/harness.ts"
-import { guideBlock } from "../src/join-guide.ts"
+import { ROOT, type Scenario, spawnCommand, startScenario, waitFor } from "../src/harness.ts"
+import { guideBlock, nextVersion, publishUpdate } from "../src/join-guide.ts"
+import { updateStatus } from "../src/queries.ts"
 
+const isMac = process.platform === "darwin"
 let scratch: string
+let s: Scenario
+let close: (() => Promise<void>) | undefined
 beforeAll(async () => {
+  if (!isMac) return
   scratch = await mkdtemp(join(tmpdir(), "schwartz-mac-"))
+  ;({ scenario: s, close } = await startScenario())
 })
-afterAll(() => rm(scratch, { recursive: true, force: true }))
+afterAll(async () => {
+  await close?.()
+  if (isMac) await rm(scratch, { recursive: true, force: true })
+})
 
-it.skipIf(process.platform !== "darwin")(
-  "installs with a temporary HOME and doctor runs",
+it.skipIf(!isMac)(
+  "installs with a temporary HOME, doctor runs, and the node's update installs itself",
   async () => {
     const home = join(scratch, "home")
-    const env = { ...process.env, HOME: home, PATH: `${home}/.local/bin:${process.env["PATH"]}` }
-    const sh = (command: string, cwd: string) =>
-      spawnCommand("sh", ["-c", `cd '${cwd}' && ${command}`], env)
-    const copy = spawnCommand(
-      "sh",
-      ["-c", `mkdir -p '${home}' && git archive --prefix=schwartz/ HEAD | tar -x -C '${scratch}'`],
-      env,
-    )
-    expect(await copy.exited).toBe(0)
+    await mkdir(home)
+    const key = join(scratch, "release.key")
+    const { releaseKey } = await publishUpdate(ROOT, key, s.updateDir)
+    const env = {
+      HOME: home,
+      PATH: `${home}/.local/bin:${process.env["PATH"]}`,
+      COORDINATOR_URL: s.coordinatorUrl,
+      COORDINATOR_PUBLIC_KEY: s.coordinatorPublicKey,
+      POLL_SECONDS: "1",
+      UPDATE_SECONDS: "1",
+    }
+    const sh = (command: string, extra: NodeJS.ProcessEnv = {}) =>
+      spawnCommand("sh", ["-c", `cd '${scratch}' && ${command}`], { ...env, ...extra })
+    const ok = async (command: string) => {
+      const proc = sh(command)
+      expect(await proc.exited, proc.stderr()).toBe(0)
+      return proc
+    }
 
-    const [clone, ...install] = await guideBlock("Install")
-    expect(clone).toMatch(/^git clone https:\/\/\S+\/schwartz(\.git)?$/)
-    const installed = sh(install.join("\n"), scratch)
-    const code = await installed.exited
+    const install = (await guideBlock("Install")).join(" && ")
+    const installed = await ok(install.replace("https://node.example.org", s.coordinatorUrl))
     expect(installed.stderr(), "install").toContain("Installed ")
-    expect(code).toBe(0)
 
     const [check] = await guideBlock("Check")
-    const doctor = sh(check ?? "", scratch)
-    await doctor.exited
-    // Nothing joined yet: every line is ok or a note, and the machine could join.
+    const init = await ok("schwartz-worker init")
+    const { machineKeyId } = JSON.parse(init.stdout()) as { machineKeyId: string }
+    await s.enroll(JSON.parse(init.stdout()), "mac")
+    const doctor = await ok(check ?? "")
     expect(doctor.stdout(), doctor.stderr()).toContain('"passed":true')
+
+    await ok(`schwartz-worker update trust ${releaseKey}`)
+    await ok("schwartz-worker update mode automatic")
+    const update = await publishUpdate(await nextVersion(join(scratch, "next")), key, s.updateDir)
+    // As launchd starts it: by its path, with little on the PATH.
+    const start = () =>
+      sh(`exec '${home}/.local/bin/schwartz-worker' run`, { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" })
+    const worker = start()
+    try {
+      await waitFor(
+        "the update to run",
+        async () => {
+          const status = await updateStatus(s, workerIdOf(machineKeyId))
+          return status?.commit === update.commit && status.state === "current"
+        },
+        600,
+      ).catch((e) => {
+        throw new Error(`${e.message}\n${worker.stderr()}`)
+      })
+    } finally {
+      worker.child.kill("SIGTERM")
+      await worker.exited
+    }
+    expect(await readFile(join(home, ".local/bin/schwartz-worker"), "utf8")).toContain(
+      `commit='${update.commit}'`,
+    )
   },
   900_000,
 )
