@@ -83,6 +83,10 @@ export const pick = <O extends { readonly digest: string; readonly name: string 
   return one
 }
 
+/** The node does not say which of the two it is, so neither do we. */
+export const nothingOffered = (runtime: Pick<RuntimeRef, "family" | "artifactDigest">): string =>
+  `it has no ${runtime.family} model yet, or does not list build ${runtime.artifactDigest}`
+
 /**
  * Each chosen model that cannot get work on this machine, and why (SPEC §5.6). `offered` holds the
  * digests the node offers this runtime; `advertised` those the runtime can run now, if it is running.
@@ -104,7 +108,7 @@ export const idleModels = (
     if (spec.runtimeFamily !== runtime.family)
       return `it needs the runtime ${spec.runtimeFamily}, and this machine has ${runtime.family}`
     if (offered.size === 0)
-      return `the node offers nothing for this machine's runtime build: ask its owner to run \`runtime add ${runtime.family} ${runtime.artifactDigest}\`, or update the worker`
+      return `the node offers nothing for this machine: ${nothingOffered(runtime)}. Ask its owner`
     if (!offered.has(digest))
       return "the node does not offer it: see `schwartz-worker model list` for those it does"
     if (advertised?.includes(digest)) return undefined
@@ -115,7 +119,7 @@ export const idleModels = (
     if (missing.length > 0) return "its files are not here yet: the running worker downloads them"
     return advertised === null
       ? undefined
-      : "it did not load, as reported before, and is tried again later"
+      : "it did not load: the worker's log says why, and when it is tried again"
   }
   return [
     ...old,

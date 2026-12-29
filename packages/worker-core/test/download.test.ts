@@ -12,6 +12,7 @@ import { join } from "node:path"
 import { digestBytes, type ModelSpec } from "@schwartz/contracts"
 import { fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { Effect, Fiber } from "effect"
+import { TestClock } from "effect/testing"
 import { expect, it } from "vitest"
 import { keepWeights } from "../src/download.ts"
 import {
@@ -192,6 +193,36 @@ it("finds what chosen models miss, downloads one at a time, and stops when inter
   expect(existsSync(path)).toBe(true)
   dropModelSpec(home, other)
   expect(existsSync(path)).toBe(false)
+})
+
+it("tries a corrected source at once, and a failed one only after its pause (SPEC §5.4)", async () => {
+  const { home, options, asked } = setUp({ status: 404 })
+  const bad = { ...source, url: "https://gone.example/m.gguf" }
+  saveModelSpec(home, spec, [bad])
+  const minutes = (n: number) => TestClock.adjust(`${n} minutes`).pipe(Effect.andThen(settle))
+  // The files are real, so their turns pass outside the test clock.
+  const settle = Effect.promise(() => new Promise((r) => setTimeout(r, 50)))
+  const hosts = () => asked.map((a) => new URL(a.url).host)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const kept = yield* Effect.forkChild(
+        keepWeights({ ...options, runtimeFamily: spec.runtimeFamily }),
+      )
+      yield* settle
+      yield* minutes(2)
+      expect(hosts()).toEqual(["gone.example"])
+      // Another address, then the same address with another size.
+      saveModelSpec(home, spec, [source])
+      yield* minutes(1)
+      expect(hosts()).toEqual(["gone.example", "weights.example"])
+      saveModelSpec(home, spec, [{ ...source, size: source.size + 1 }])
+      yield* minutes(1)
+      expect(hosts()).toEqual(["gone.example", "weights.example", "weights.example"])
+      yield* minutes(2)
+      expect(asked).toHaveLength(3)
+      yield* Fiber.interrupt(kept)
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
 })
 
 it("lists the node's models and picks one by name or digest (SPEC §6.8)", async () => {

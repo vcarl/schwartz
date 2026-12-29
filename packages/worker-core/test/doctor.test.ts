@@ -1,7 +1,7 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ModelSpec } from "@schwartz/contracts"
+import { canonicalBytes, digestOf, type ModelSpec } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import { checkDriver } from "../src/doctor.ts"
@@ -37,6 +37,8 @@ const examine = async (
     readonly joining?: boolean
     readonly chosen?: ReadonlyArray<ModelSpec>
     readonly weightsFile?: string
+    /** A model spec file in a format this worker no longer runs. */
+    readonly oldSpec?: object
   } = {},
 ) => {
   const standIn = await installStandIn(temp())
@@ -47,6 +49,11 @@ const examine = async (
   const stub = makeStub(options)
   const { home, coordinatorUrl, coordinatorPublicKey } = stub.config
   for (const spec of options.chosen ?? []) saveModelSpec(home, spec)
+  if (options.oldSpec !== undefined) {
+    mkdirSync(join(home, "models"), { recursive: true })
+    const file = join(home, "models", `${digestOf(options.oldSpec)}.json`)
+    writeFileSync(file, canonicalBytes(options.oldSpec))
+  }
   if (options.weightsFile !== undefined) await addWeights(home, options.weightsFile)
   const checks = await Effect.runPromise(
     doctor({
@@ -89,8 +96,15 @@ it("names each chosen model that gets no work here, and a node that is too old (
     status: "warning",
     detail: expect.stringMatching(/^stand-in .*does not offer it/),
   })
-  const old = await examine({ oldNode: true })
-  expect(old.check("enrollment")).toMatchObject({
+  // An updated node to which no model has been added yet: the old choices are still named.
+  const bare = await examine({ oldSpec: { ...modelSpec, maxTokens: 64 } })
+  expect(bare.check("enrollment")).toMatchObject({
+    status: "warning",
+    fix: expect.stringMatching(/no llamacpp model yet, or does not list build [0-9a-f]{64}/),
+  })
+  expect(bare.check("models")?.detail).toMatch(/^stand-in .*chosen again/)
+  const outdated = await examine({ oldNode: true })
+  expect(outdated.check("enrollment")).toMatchObject({
     status: "failure",
     detail: expect.stringContaining("ask its owner to update it"),
   })

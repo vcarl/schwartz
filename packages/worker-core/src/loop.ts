@@ -33,7 +33,7 @@ import {
   Untrusted,
   verifyAssignment,
 } from "./ticket.ts"
-import { knownModelSpecs, saveSources, storageHostPath } from "./weights.ts"
+import { knownModelSpecs, knownSources, saveSources, storageHostPath } from "./weights.ts"
 
 export interface WorkerConfig {
   readonly machine: Machine
@@ -323,8 +323,20 @@ const watchModels = (config: WorkerConfig, runtime: Runtime["Service"]) => {
       ).pipe(Effect.catchDefect(() => Effect.succeed(null)))
       // The poll says what is wrong with the node, if anything is.
       if (offers === null) return
-      for (const { digest, weightsSources } of offers)
-        if (known.has(digest)) saveSources(home, digest, weightsSources)
+      for (const { digest, name, weightsSources } of offers) {
+        if (!known.has(digest)) continue
+        yield* Effect.try({
+          try: () => {
+            if (digestOf(knownSources(home, digest)) !== digestOf(weightsSources))
+              saveSources(home, digest, weightsSources)
+          },
+          catch: String,
+        }).pipe(
+          Effect.catch((e) =>
+            Effect.logWarning(`could not save where to download ${name} from: ${e}`),
+          ),
+        )
+      }
       offered = new Set(offers.map((o) => o.digest))
       chosen = now
       askAt = Date.now() + OFFERS_MS

@@ -89,14 +89,17 @@ it("names what keeps each chosen model idle", () => {
   expect(reasons(home, [], ["ab".repeat(32)])).toEqual([])
   const digest = saveModelSpec(home, spec)
   const [only] = reasons(home, [])
-  expect(only).toContain(`runtime add fake ${runtime.artifactDigest}`)
+  // Its build may well be registered, and the models not added yet: the node does not say which.
+  expect(only).toContain(`no fake model yet, or does not list build ${runtime.artifactDigest}`)
   expect(reasons(home, [fakeModelSpec])).toEqual([expect.stringContaining("does not offer it")])
   expect(reasons(home, [spec])).toEqual([expect.stringContaining("weights add")])
   saveModelSpec(home, spec, [source("example.org")])
   expect(reasons(home, [spec])).toEqual([expect.stringContaining("not here yet")])
   putWeights(home)
   expect(reasons(home, [spec], [digest])).toEqual([])
-  expect(reasons(home, [spec], [])).toEqual([expect.stringContaining("did not load")])
+  expect(reasons(home, [spec], [])).toEqual([
+    expect.stringMatching(/did not load: the worker's log says why, and when it is tried again/),
+  ])
   saveModelSpec(home, { ...spec, name: "other", runtimeFamily: "mlx" })
   expect(reasons(home, [spec])).toEqual([
     expect.stringMatching(/^other .*needs the runtime mlx, and this machine has fake/),
@@ -158,6 +161,41 @@ it("the daemon says it when it changes, not on every poll, and takes over new so
       maxBodySize,
     ),
   )
+})
+
+it("the daemon outlives a disk that takes no new sources, and says so once (SPEC §5.4)", async () => {
+  const { logs, layer } = captured()
+  const stub = makeStub({
+    idle: () => true,
+    models: () => [{ modelSpec: spec, weightsSources: [source("new.example")] }],
+  })
+  const { home } = stub.config
+  putWeights(home)
+  const digest = saveModelSpec(home, spec, [source("old.example")])
+  // Nobody can write a file where a directory is, not even root.
+  mkdirSync(join(home, "models", `${digest}.sources.json.tmp`))
+  const polls = () => stub.kinds().filter((k) => k === "poll").length
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const daemon = yield* Effect.forkChild(runForever({ ...stub.config, pollSeconds: 0.02 }))
+      yield* Effect.raceFirst(
+        Fiber.join(daemon),
+        Effect.gen(function* () {
+          while (polls() < 5) yield* Effect.sleep(10)
+        }),
+      )
+      yield* Fiber.interrupt(daemon)
+    }).pipe(
+      Effect.provide(advertising(() => [digest])),
+      Effect.provide(stub.client),
+      Effect.provide(layer),
+      maxBodySize,
+    ),
+  )
+  expect(logs.filter((l) => l.includes("could not save"))).toEqual([
+    expect.stringMatching(/^could not save where to download one from: .*EISDIR/),
+  ])
+  expect(knownSources(home, digest)).toEqual([source("old.example")])
 })
 
 const onOldNode: Options = { oldNode: true }

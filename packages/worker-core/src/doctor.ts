@@ -18,7 +18,7 @@ import { missingWeights } from "./download.ts"
 import { nvidiaSmi, parseGpus } from "./hardware.ts"
 import { describeRuntime } from "./llamacpp.ts"
 import { HardwareChanged, hasMachineKey, loadMachine, signRequest } from "./machine.ts"
-import { idleModels } from "./models.ts"
+import { idleModels, nothingOffered } from "./models.ts"
 import type { NodeAddress } from "./settings.ts"
 import { FREE_MARGIN_BYTES, storageHostPath } from "./weights.ts"
 
@@ -352,16 +352,16 @@ const checkEnrollment = Effect.fnUntraced(function* (
   const enrolled = `enrolled as ${machine.workerId}`
   if (ref === null) return { name, status: "ok", detail: enrolled } satisfies Check
   const { models } = answer.success
-  if (models.length === 0)
-    return {
-      name,
-      status: "warning",
-      detail: `${enrolled}, but the node has no model for this runtime build`,
-      fix: `ask the node's owner to run \`runtime add ${ref.family} ${ref.artifactDigest}\`, or update the worker`,
-    } satisfies Check
   const offered = new Set(models.map((m) => digestOf(m.modelSpec)))
   return [
-    { name, status: "ok", detail: enrolled },
+    models.length > 0
+      ? { name, status: "ok", detail: enrolled }
+      : {
+          name,
+          status: "warning",
+          detail: `${enrolled}, but the node offers nothing for this machine`,
+          fix: `ask the node's owner: ${nothingOffered(ref)}`,
+        },
     ...idleModels(home, ref, offered).map(
       (detail): Check => ({
         name: "models",

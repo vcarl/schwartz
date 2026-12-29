@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, statfsSync, statSync } from 
 import { open as openFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import { setTimeout } from "node:timers/promises"
-import type { WeightsSources } from "@schwartz/contracts"
+import { digestOf, type WeightsSources } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { withdrawalMs } from "./llamacpp.ts"
 import { lockDownloads } from "./lock.ts"
@@ -232,8 +232,8 @@ export const pullWeights = (
   )
 
 /**
- * Keeps downloading what chosen specs of this runtime family miss, forever. A file that failed is
- * left alone for 10 minutes, then longer each time.
+ * Keeps downloading what chosen specs of this runtime family miss, forever. A source that
+ * failed is left alone for 10 minutes, then longer each time; a corrected one is tried at once.
  */
 export const keepWeights = (
   options: Omit<DownloadOptions, "signal"> & { readonly runtimeFamily: string },
@@ -244,12 +244,14 @@ export const keepWeights = (
       .filter(([, spec]) => spec.runtimeFamily === options.runtimeFamily)
       .map(([digest]) => digest)
     for (const source of missingWeights(options.home, new Set(usable)).values()) {
-      if (source === null || Date.now() < (failed.get(source.digest)?.until ?? 0)) continue
+      if (source === null) continue
+      const key = digestOf(source)
+      if (Date.now() < (failed.get(key)?.until ?? 0)) continue
       yield* pullWeights([source], options).pipe(
         Effect.catch((e) =>
           Effect.suspend(() => {
-            const times = (failed.get(source.digest)?.times ?? 0) + 1
-            failed.set(source.digest, { times, until: Date.now() + withdrawalMs(times) })
+            const times = (failed.get(key)?.times ?? 0) + 1
+            failed.set(key, { times, until: Date.now() + withdrawalMs(times) })
             return Effect.logWarning(
               `weights ${source.digest.slice(0, 12)}: ${e.message}; next try in ${withdrawalMs(times) / 60_000} min`,
             )
