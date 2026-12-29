@@ -30,6 +30,8 @@ Public copy about Schwartz states only the facts listed here: site, posts, newsl
 | `text-only` | Your machine runs the model, but never runs code that the model writes. | [`JOIN.md`](../JOIN.md), [`rules.test.ts`](../../tools/boundaries/src/rules.test.ts) | Model files are the main risk: a malicious one could exploit a bug in llama.cpp. Link to `JOIN.md` when discussing safety. |
 | `outbound` | The worker only makes outgoing connections, so there is no port to open in your router. | [`JOIN.md`](../JOIN.md), [`network.test.ts`](../../packages/worker-core/test/network.test.ts) | |
 | `recovery` | If a machine crashes partway through a job and isn't back in time, the job goes back in the queue, where another machine that has the model can take it. | [`crash.test.ts`](../../tools/e2e/test-e2e/crash.test.ts) | If the machine is back in time, it continues the job itself. By default a job stops after five failed attempts, until the node's owner queues it again. |
+| `updates` | Worker updates are signed by the node's owner. Unless you choose otherwise, your machine installs one only after you approve it, and you can read every change first. | [`update.test.ts`](../../tools/e2e/test-e2e/update.test.ts), [`JOIN.md`](../JOIN.md) | The owner still writes the code, and it runs with your rights. The first install isn't covered: there you compare a code with the owner. |
+| `own-code` | A node can host its own code in its own git repository, for anyone who can reach it to clone. | [`repository.test.ts`](../../services/coordinator/test-e2e/repository.test.ts) | Only the node's owner can push to it. |
 | `evals` | Earlier work, at vcarl.com/evals, tests dozens of open-weight models on one workstation. | <https://vcarl.com/evals/llms.txt> | It is the predecessor's data, not Schwartz's. For exact counts, read the page that day and give the date. |
 | `why` | A benchmark score describes one setup: the weights, quantization, runtime and settings. Speed and memory use also depend on the machine. Yours is probably a different setup. | <https://vcarl.com/evals/llms/methodology.md> | Don't say that the same setup answers better or worse on other hardware. We have no results that show it. |
 
@@ -37,8 +39,7 @@ Public copy about Schwartz states only the facts listed here: site, posts, newsl
 
 | ID | Approved wording | Evidence |
 |---|---|---|
-| `updates` | In development: signed worker updates, which an operator can read before approving. | Branch `worker-updates` |
-| `own-code` | In development: a node that hosts its own code in its own git repository. | Branch `worker-updates` |
+| | Nothing at the moment. | |
 
 ## Planned
 
