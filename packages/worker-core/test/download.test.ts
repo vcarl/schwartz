@@ -247,7 +247,9 @@ it("lists the node's models and picks one by name or digest (SPEC §6.8)", async
 
 it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
   const downloads: Array<AbortSignal> = []
-  const fetch = ((_: URL, { signal }: { signal: AbortSignal }) => {
+  const fetch = ((url: URL, { signal }: { signal: AbortSignal }) => {
+    if (url.pathname.startsWith("/updates/"))
+      return Promise.resolve(new Response(null, { status: 404 }))
     downloads.push(signal)
     return new Promise((_resolve, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason))

@@ -1,0 +1,455 @@
+/**
+ * Worker updates (SPEC §4.16, §5.8): the real coordinator, signing tool, worker and `schwartz-worker`
+ * command, over small repositories made here. Their install.sh is a stand-in that puts the real
+ * launcher.sh around this checkout's worker, with a line of its own; join-linux builds a real one.
+ */
+import { execFile } from "node:child_process"
+import { existsSync } from "node:fs"
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { Effect } from "effect"
+import { SqlClient } from "effect/sql"
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest"
+import {
+  type Proc,
+  ROOT,
+  type Scenario,
+  spawnCommand,
+  startScenario,
+  waitFor,
+} from "../src/harness.ts"
+import { jobState } from "../src/queries.ts"
+
+const run = promisify(execFile)
+
+let s: Scenario
+let close: (() => Promise<void>) | undefined
+beforeAll(async () => {
+  ;({ scenario: s, close } = await startScenario({ acceptSeconds: 60, leaseSeconds: 30 }))
+  await mkdir(s.updateDir)
+})
+afterAll(() => close?.())
+
+/** Writes the command as the real install.sh does. `flavor.sh` is what differs between versions. */
+const INSTALL = `#!/bin/sh
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+command=\${SCHWARTZ_COMMAND:-$TEST_BIN/schwartz-worker}
+echo "installed $SCHWARTZ_COMMIT" >> "$TEST_DATA/ran"
+{
+  echo '#!/bin/sh'
+  echo "self='$TEST_BIN/schwartz-worker' data='$TEST_DATA' root='${ROOT}' node='${process.execPath}'"
+  echo "commit='$SCHWARTZ_COMMIT' update='\${SCHWARTZ_UPDATE:-}' repo='$SCHWARTZ_REPO'"
+  echo "engine='' gpus='' image='' variant=''"
+  cat "$here/flavor.sh" '${ROOT}apps/worker/launcher.sh'
+} > "$command.tmp"
+chmod 755 "$command.tmp"
+mv "$command.tmp" "$command"
+`
+
+/** A repository for the owner to sign from. */
+const repository = async (name: string, format = "sha1") => {
+  const dir = join(s.dir, name)
+  const git = async (...args: Array<string>) =>
+    (
+      await run(
+        "git",
+        [
+          ...["-c", "user.name=Owner", "-c", "user.email=owner@example.org"],
+          ...["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
+        ],
+        { cwd: dir },
+      )
+    ).stdout.trim()
+  await mkdir(join(dir, "apps/worker"), { recursive: true })
+  await git("init", "--quiet", `--object-format=${format}`)
+  const commit = async (message: string, files: Readonly<Record<string, string>>) => {
+    for (const [file, text] of Object.entries(files)) {
+      await writeFile(join(dir, file), text)
+      await git("add", file)
+    }
+    await git("commit", "--quiet", "-m", message)
+    return git("rev-parse", "HEAD")
+  }
+  const first = await commit("first", { "apps/worker/install.sh": INSTALL, "flavor.sh": "" })
+  return { dir, commit, first }
+}
+type Repository = Awaited<ReturnType<typeof repository>>
+
+const tool = async (cwd: string, ...args: Array<string>) =>
+  JSON.parse(
+    (await run(process.execPath, [join(ROOT, "tools/update/src/main.ts"), ...args], { cwd }))
+      .stdout,
+  )
+const newKey = async (name: string): Promise<{ file: string; releaseKey: string }> => {
+  const file = join(s.dir, `${name}.key`)
+  return { file, ...(await tool(s.dir, "keygen", file)) }
+}
+/** Signs a commit, and puts both files on the node as the owner would. */
+const publish = async (repo: Repository, key: { file: string }, commit = "HEAD") => {
+  const out = join(s.dir, `signed-${crypto.randomUUID()}`)
+  const update = (await tool(repo.dir, "sign", "--key", key.file, "--out", out, commit)) as {
+    id: string
+    commit: string
+    bundle: string
+  }
+  await offer(out)
+  return { ...update, out }
+}
+const offer = async (out: string) => {
+  const files = await readdir(out)
+  for (const file of files.sort()) await copyFile(join(out, file), join(s.updateDir, file))
+}
+
+/** Every file of a worker home with its contents, but for what is no data: locks and the restart mark. */
+const snapshot = async (dir: string) => {
+  const files = (await readdir(dir, { recursive: true, withFileTypes: true }))
+    .filter((f) => f.isFile() && !/lock|^restart$/.test(f.name))
+    .map((f) => join(f.parentPath, f.name))
+  return Object.fromEntries(
+    await Promise.all(files.sort().map(async (f) => [f, await readFile(f, "utf8")] as const)),
+  )
+}
+
+/** An enrolled machine with `repo`'s first commit installed by hand, and a service manager. */
+const machine = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv = {}) => {
+  const { home, id } = await s.addWorker(name)
+  const [bin, data] = [join(s.dir, `bin-${name}`), join(s.dir, `data-${name}`)]
+  await mkdir(bin)
+  await mkdir(data)
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env["PATH"]}`,
+    TEST_BIN: bin,
+    TEST_DATA: data,
+    WORKER_HOME: home,
+    COORDINATOR_URL: s.coordinatorUrl,
+    COORDINATOR_PUBLIC_KEY: s.coordinatorPublicKey,
+    POLL_SECONDS: "1",
+    UPDATE_SECONDS: "1",
+    ...extra,
+  }
+  await run("sh", [join(repo.dir, "apps/worker/install.sh")], {
+    env: { ...env, SCHWARTZ_COMMIT: repo.first, SCHWARTZ_REPO: join(repo.dir, ".git") },
+  })
+  const command = async (...args: Array<string>) => {
+    const proc = spawnCommand(join(bin, "schwartz-worker"), args, env)
+    return { code: await proc.exited, stdout: proc.stdout(), stderr: proc.stderr() }
+  }
+  const ok = async (...args: Array<string>) => {
+    const done = await command(...args)
+    if (done.code !== 0) throw new Error(`${args.join(" ")}: ${done.code}\n${done.stderr}`)
+    return done
+  }
+  let log = ""
+  let latest = () => log
+  /** What systemd does with `Restart=always`. */
+  const service = () => {
+    let current: Proc | undefined
+    let stopping = false
+    const loop = (async () => {
+      while (!stopping) {
+        current = spawnCommand(join(bin, "schwartz-worker"), ["run"], env)
+        const { stderr } = current
+        const code = await current.exited
+        log += `${stderr()}exited ${code}\n`
+        current = undefined
+        await new Promise((r) => setTimeout(r, 200))
+      }
+    })()
+    const stop = async () => {
+      stopping = true
+      current?.child.kill("SIGTERM")
+      await loop
+    }
+    onTestFinished(stop)
+    latest = () => log + (current?.stderr() ?? "")
+    return { stop, log: latest }
+  }
+  const status = async () =>
+    (
+      await s.query(
+        SqlClient.SqlClient.pipe(
+          Effect.flatMap((q) => q`SELECT update_status FROM workers WHERE id = ${id}`),
+        ),
+      )
+    )[0]?.["updateStatus"] as { commit: string; mode: string; state: string } | null
+  const reaches = (state: string, commit: string) =>
+    waitFor(`${name} to be ${state}`, async () => {
+      const now = await status()
+      return now?.state === state && now.commit === commit
+    }).catch((e) => {
+      throw new Error(`${e.message}\n${latest()}`)
+    })
+  const ran = () => readFile(join(data, "ran"), "utf8")
+  return { home, data, id, command, ok, service, status, reaches, ran }
+}
+
+const accepted = (jobId: string) =>
+  waitFor("the job to be accepted", async () => (await jobState(s, jobId)).state === "accepted")
+
+describe("approve mode, the default", () => {
+  it("shows what waits, runs none of it before it is approved, then updates", async () => {
+    const repo = await repository("ours")
+    const key = await newKey("ours")
+    const alice = await machine("alice", repo)
+    const service = alice.service()
+
+    // Enrolled before updates existed: it has no key, says so, and takes none from the node.
+    const evil = `echo "the update's own code ran" >> "$TEST_DATA/ran"\n`
+    await repo.commit("second: \x1b[2Khidden", {
+      "flavor.sh": evil,
+      // Would hide the change to flavor.sh, and run programs of ours on checkout and diff.
+      ".gitattributes": "*.sh -diff filter=evil working-tree-encoding=UTF-16LE\n",
+      "notes.txt": "\x1b[1A\x1b[2K\rnothing to see\n",
+    })
+    const update = await publish(repo, key)
+    await alice.reaches("no-key", repo.first)
+    expect((await alice.command("update", "show")).stderr).toContain("no release key")
+
+    await alice.ok("update", "trust", key.releaseKey)
+    await alice.reaches("waiting", repo.first)
+    expect(await alice.status()).toMatchObject({ mode: "approve" })
+    await waitFor("the log to say so", async () =>
+      service.log().includes("waits for your approval"),
+    )
+    expect(service.log()).toContain("if the node stops accepting that version")
+    expect((await alice.ok("update")).stderr).toContain("waits for your approval")
+
+    // Not without having read it.
+    const id = update.id.slice(0, 12)
+    expect((await alice.command("update", "approve", id)).code).not.toBe(0)
+    const shown = await alice.ok("update", "show")
+    expect(shown.stdout).toContain(`from commit ${repo.first}`)
+    expect(shown.stdout).toContain('+echo "the update\'s own code ran"')
+    expect(shown.stdout).toContain("nothing to see")
+    expect(shown.stdout).not.toContain("\x1b")
+    expect(shown.stdout).not.toContain("\r")
+    expect((await alice.command("update", "approve", "0".repeat(12))).code).not.toBe(0)
+
+    // It works on with what it has, and nothing of the update has run.
+    await accepted(await s.addJob("before-approval"))
+    expect(await alice.ran()).toBe(`installed ${repo.first}\n`)
+
+    await alice.ok("update", "approve", id)
+    await alice.reaches("current", update.commit)
+    expect(await alice.ran()).toContain("the update's own code ran")
+    // Byte for byte what was shown.
+    expect(await readFile(join(alice.data, "versions", update.id, "src/flavor.sh"), "utf8")).toBe(
+      evil,
+    )
+    await accepted(await s.addJob("after-approval"))
+    expect((await alice.ok("update")).stderr).toContain("Nothing to do")
+  })
+
+  it("pins the key of the enrollment command once, and takes no mode from it", async () => {
+    const repo = await repository("pins")
+    const [first, second] = [await newKey("pin-1"), await newKey("pin-2")]
+    const bob = await machine("bob", repo)
+    const enroll = (...more: Array<string>) =>
+      bob.command(
+        "enroll",
+        `--coordinator=${s.coordinatorUrl}`,
+        `--coordinator-key=${s.coordinatorPublicKey}`,
+        `--token=${"A".repeat(22)}`,
+        ...more,
+      )
+    expect((await enroll(`--release-key=${first.releaseKey}`, "--mode=automatic")).code).toBe(1)
+    expect(existsSync(join(bob.data, "update/key"))).toBe(false)
+    const joined = await enroll(`--release-key=${first.releaseKey}`)
+    expect(joined.code, joined.stderr).toBe(0)
+    expect(joined.stderr).toContain("twelve words")
+    const refused = await enroll(`--release-key=${second.releaseKey}`)
+    expect(refused.code).toBe(1)
+    expect(refused.stderr).toContain("another release key")
+    expect(await readFile(join(bob.data, "update/key"), "utf8")).toBe(`${first.releaseKey}\n`)
+    expect(existsSync(join(bob.data, "update/mode"))).toBe(false)
+  })
+})
+
+describe("automatic mode", () => {
+  /** A machine that takes what `key` signs. */
+  const automatic = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv = {}) => {
+    const key = await newKey(name)
+    const it = await machine(name, repo, extra)
+    await it.ok("update", "trust", key.releaseKey)
+    await it.ok("update", "mode", "automatic")
+    return { ...it, key }
+  }
+
+  it("finishes the running job, then updates", async () => {
+    const repo = await repository("waits")
+    const carol = await automatic("carol", repo, { FAKE_RUNTIME_DELAY_MS: "2000" })
+    const service = carol.service()
+    const jobId = await s.addJob("long")
+    await waitFor("the job to run", async () => (await jobState(s, jobId)).state === "leased")
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    const update = await publish(repo, carol.key)
+    await carol.reaches("current", update.commit)
+    expect(await jobState(s, jobId)).toEqual({ state: "accepted", attempts: 1 })
+    const log = service.log()
+    expect(log.indexOf("ticket finished")).toBeGreaterThan(-1)
+    expect(log.indexOf("Installing update")).toBeGreaterThan(log.indexOf("ticket finished"))
+  })
+
+  it.each([
+    ["fails", 'rm -rf "$WORKER_HOME/weights"; exit 1'],
+    ["hangs", "trap '' TERM; while :; do sleep 1; done"],
+    ["cannot be built", null],
+  ])("undoes an update that %s, with the files it changed", async (how, end) => {
+    const repo = await repository(`broken-${how.split(" ")[0]}`)
+    const dave = await automatic(`dave-${how.split(" ")[0]}`, repo, { TRIAL_SECONDS: "3" })
+    await mkdir(join(dave.home, "weights"))
+    await writeFile(join(dave.home, "weights/abc"), "weights")
+    const before = await snapshot(dave.home)
+    await repo.commit(
+      "broken",
+      end === null
+        ? { "apps/worker/install.sh": "echo broken >&2; exit 1\n" }
+        : {
+            "flavor.sh": `if [ "$*" = "run --trial" ]; then
+  echo changed > "$WORKER_HOME/machine-key.pem"; echo new > "$WORKER_HOME/added"
+  ${end}
+fi
+`,
+          },
+    )
+    await publish(repo, dave.key)
+    const service = dave.service()
+    await dave.reaches("failed", repo.first)
+    expect(await snapshot(dave.home)).toEqual(before)
+    // It works on, and does not try again by itself.
+    await accepted(await s.addJob(`after-${how}`))
+    await new Promise((r) => setTimeout(r, 3_000))
+    expect(service.log().split("Installing update").length - 1).toBe(1)
+
+    // The owner's next one is taken.
+    await repo.commit("repaired", { "flavor.sh": "", "apps/worker/install.sh": INSTALL })
+    const repaired = await publish(repo, dave.key)
+    await dave.reaches("current", repaired.commit)
+  })
+
+  it("refuses a wrong signature, another key, an older update and a changed bundle", async () => {
+    const repo = await repository("refuses")
+    const erin = await automatic("erin", repo)
+    const service = erin.service()
+    const versions = async () =>
+      (await readdir(join(erin.data, "versions")).catch(() => [])).filter((v) => v !== "none")
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    const second = await publish(repo, erin.key)
+    await erin.reaches("current", second.commit)
+    const [ranBefore, versionsBefore] = [await erin.ran(), await versions()]
+
+    /** Serves these bytes, which are not an update for this machine, and waits for it to say so. */
+    const refuses = async (what: string, serve: () => Promise<unknown>) => {
+      await erin.ok("update", "mode", "automatic")
+      await serve()
+      await waitFor(`the refusal: ${what}`, async () => service.log().includes(what))
+      expect((await erin.command("update")).stderr).toContain(what)
+      expect(await erin.ran()).toBe(ranBefore)
+    }
+    await repo.commit("third", { "flavor.sh": "# third\n" })
+    const thief = await newKey("thief")
+    await refuses("another release key", () => publish(repo, thief))
+
+    // The node cannot rename the key: the coordinator refuses to serve what does not verify, so
+    // this one comes from a node that lies.
+    const third = await publish(repo, erin.key, "HEAD~1")
+    const signed = JSON.parse(await readFile(join(third.out, "update.json"), "utf8"))
+    const lying = createServer((_req, res) =>
+      res.end(JSON.stringify({ ...signed, commit: repo.first })),
+    )
+    await new Promise<void>((r) => lying.listen(0, "127.0.0.1", r))
+    onTestFinished(() => void lying.close())
+    const { port } = lying.address() as { port: number }
+    const lied = spawnCommand(process.execPath, [join(ROOT, "apps/worker/src/main.ts"), "offer"], {
+      ...process.env,
+      WORKER_HOME: erin.home,
+      COORDINATOR_URL: `http://127.0.0.1:${port}`,
+      COORDINATOR_PUBLIC_KEY: s.coordinatorPublicKey,
+      RELEASE_KEY: erin.key.releaseKey,
+      UPDATE_MODE: "automatic",
+    })
+    await lied.exited
+    expect(lied.stderr()).toContain("signature is wrong")
+    expect(lied.stdout()).toBe("refused\n")
+
+    // Signed well, but before the one it runs.
+    await erin.reaches("current", second.commit)
+    await erin.ok("update")
+    expect(await readFile(join(erin.data, "update/newest"), "utf8")).toContain(third.id)
+    await refuses("older than one this machine already accepted", () => offer(second.out))
+
+    // The signed name, with other bytes of the same length.
+    const fourth = await publish(repo, erin.key)
+    const file = join(s.updateDir, `${fourth.bundle}.bundle`)
+    const bytes = await readFile(file)
+    bytes[bytes.length - 30] = (bytes[bytes.length - 30] ?? 0) ^ 1
+    await writeFile(file, bytes)
+    await waitFor("the bytes to be refused", async () =>
+      service.log().includes("not what the owner signed"),
+    )
+    expect(await erin.ran()).toBe(ranBefore)
+    expect(
+      (await versions()).filter((v) => existsSync(join(erin.data, "versions", v, "repo.git"))),
+    ).toEqual(versionsBefore)
+    await rm(file)
+  })
+
+  it("refuses the past of a version that was installed by hand", async () => {
+    const repo = await repository("by-hand")
+    const past = repo.first
+    repo.first = await repo.commit("second", { "flavor.sh": "# second\n" })
+    const frank = await automatic("frank", repo)
+    await publish(repo, frank.key, past)
+    const service = frank.service()
+    await waitFor("the refusal", async () => service.log().includes("older than what this machine"))
+    await frank.reaches("failed", repo.first)
+    expect(await frank.ran()).toBe(`installed ${repo.first}\n`)
+  })
+
+  it("follows a node to its fork, which shares no history and uses the other hash", async () => {
+    const repo = await repository("upstream")
+    const fork = await repository("fork", "sha256")
+    await fork.commit("our own", { "flavor.sh": "# fork\n" })
+    const grace = await machine("grace", repo)
+    const key = await newKey("fork")
+    await grace.ok("update", "trust", key.releaseKey)
+    const service = grace.service()
+    const update = await publish(fork, key)
+    const shown = await grace.ok("update", "show")
+    expect(shown.stdout).toContain("this is all of the source")
+    expect(shown.stdout).toContain("+# fork")
+    await grace.ok("update", "approve", update.id)
+    await grace.reaches("current", update.commit)
+    await accepted(await s.addJob("on-the-fork"))
+    expect(service.log()).toContain(`Updated to commit ${update.commit}`)
+  })
+
+  it("updates a worker so old that the node refuses everything else it asks", async () => {
+    // As the node treats workers from before a breaking change (SPEC §6.8).
+    const old = createServer(async (req, res) => {
+      if (req.url?.startsWith("/v2/worker/"))
+        return void res
+          .writeHead(403, { "content-type": "application/json" })
+          .end(JSON.stringify({ _tag: "RequestRefused", reason: "bad-signature" }))
+      const upstream = await fetch(s.coordinatorUrl + req.url)
+      res.writeHead(upstream.status).end(Buffer.from(await upstream.arrayBuffer()))
+    })
+    await new Promise<void>((r) => old.listen(0, "127.0.0.1", r))
+    onTestFinished(() => void old.close())
+    const { port } = old.address() as { port: number }
+    const repo = await repository("too-old")
+    const heidi = await automatic("heidi", repo, { COORDINATOR_URL: `http://127.0.0.1:${port}` })
+    const service = heidi.service()
+    await waitFor("the refusal", async () => service.log().includes("Update the worker"))
+    await repo.commit("speaks to it again", {
+      "flavor.sh": `export COORDINATOR_URL='${s.coordinatorUrl}'\n`,
+    })
+    const update = await publish(repo, heidi.key)
+    await heidi.reaches("current", update.commit)
+    await accepted(await s.addJob("spoken-again"))
+  })
+})

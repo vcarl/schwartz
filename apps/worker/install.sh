@@ -5,8 +5,8 @@
 #
 # Linux: builds a container image. macOS: downloads a llama.cpp build and uses this checkout, which
 # must stay where it is. Either way it ends with a `schwartz-worker` command in ~/.local/bin.
-# The variants are in image/runtimes.txt; without one, this picks the right one. Safe to run again:
-# that is how to update. The worker's data is left alone.
+# The variants are in image/runtimes.txt; without one, this picks the right one. Safe to run again.
+# The worker's data is left alone.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -24,11 +24,25 @@ archives() {
   awk -v v="$1" '$1 == "base" { base = $2 } $1 == v { printf "%s/%s %s ", base, $2, $3 }' "$table"
 }
 
+quote() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+
+# The settings, of which those that differ between systems come from stdin, then launcher.sh.
 write_command() {
-  mkdir -p "$bin"
-  cat > "$bin/schwartz-worker.tmp"
-  chmod 755 "$bin/schwartz-worker.tmp"
-  mv "$bin/schwartz-worker.tmp" "$bin/schwartz-worker"
+  mkdir -p "$(dirname -- "$command")"
+  {
+    echo '#!/bin/sh'
+    echo '# The schwartz worker, written by apps/worker/install.sh.'
+    echo "self=$(quote "$bin/schwartz-worker")"
+    echo "data=$(quote "$data")"
+    echo "root=$(quote "$root")"
+    echo "commit='$commit'"
+    echo "update='${SCHWARTZ_UPDATE:-}'"
+    echo "repo=$(quote "$repo")"
+    echo "variant=$(quote "$asked")"
+    cat - "$root/apps/worker/launcher.sh"
+  } > "$command.tmp"
+  chmod 755 "$command.tmp"
+  mv "$command.tmp" "$command"
 }
 
 install_linux() {
@@ -69,52 +83,16 @@ install_linux() {
   [ -n "$list" ] || fail "There is no variant $variant in $table."
 
   echo "Building the worker image ($variant)..." >&2
+  # An update must not replace the image of the version before it (SPEC §5.8).
+  image="schwartz-worker${SCHWARTZ_UPDATE:+:$(printf %.12s "$SCHWARTZ_UPDATE")}"
   $engine build --file "$root/apps/worker/Dockerfile" --build-arg "RUNTIME_ARCHIVES=$list" \
-    --tag schwartz-worker "$root"
+    --tag "$image" "$root"
 
-  # No terminal is attached, so that JSON on stdout and messages on stderr stay apart. The worker
-  # writes only to its volume.
   write_command << END
-#!/bin/sh
-# The schwartz worker ($variant), written by apps/worker/install.sh. Its data is in the volume
-# schwartz-worker. It sees no file of yours, but for one named to the three commands that take a
-# file: that one is mounted under /host, read-only.
-set -eu
-file=''
-case "\${1:-} \${2:-}" in
-  'weights add' | 'model add') [ \$# -eq 3 ] && file=\$3 ;;
-  'inspect '*) [ \$# -eq 2 ] && file=\$2 ;;
-esac
-if [ -n "\$file" ]; then
-  [ -e "\$file" ] || { echo "There is no \$file here." >&2; exit 1; }
-  dir=\$(CDPATH='' cd -- "\$(dirname -- "\$file")" && pwd)
-  name=\$(basename -- "\$file")
-  case \$dir\$name in
-    *[,\"]*) echo "Rename the file first: its path has a comma or a quote." >&2; exit 1 ;;
-  esac
-  command=\$1
-  [ \$# -eq 3 ] && command="\$1 \$2"
-  # A split model is named by its first file; the others go with it.
-  part=\${name%-00001-of-[0-9][0-9][0-9][0-9][0-9].gguf}
-  set --
-  if [ "\$part" = "\$name" ]; then
-    set -- --mount "type=bind,src=\$dir/\$name,dst=/host/\$name,readonly"
-  else
-    for each in "\$dir/\$part"-[0-9][0-9][0-9][0-9][0-9]"\${name#"\$part"-00001}"; do
-      set -- "\$@" --mount "type=bind,src=\$each,dst=/host/\${each##*/},readonly"
-    done
-  fi
-  # label=disable: without it, SELinux hides the mounted file from the container.
-  # shellcheck disable=SC2086 # the command is one or two plain words
-  exec $engine run --rm --init "\$@" \\
-    --volume schwartz-worker:/data --read-only --tmpfs /tmp --network none \\
-    --cap-drop ALL --security-opt no-new-privileges --security-opt label=disable --log-driver none \\
-    schwartz-worker \$command "/host/\$name"
-fi
-exec $engine run --rm --init --interactive $gpus --env ALLOW_HTTP \\
-  --volume schwartz-worker:/data --read-only --tmpfs /tmp \\
-  --cap-drop ALL --security-opt no-new-privileges --log-driver none \\
-  schwartz-worker "\$@"
+engine='$engine'
+gpus='$gpus'
+image='$image'
+node=''
 END
 }
 
@@ -139,26 +117,41 @@ install_macos() {
 
   (
     cd "$root"
-    pnpm=$("$node" -p 'require("./package.json").packageManager')
-    CI=true npm exec --yes --package="$pnpm" -- pnpm install --prod --frozen-lockfile --filter '@schwartz/worker...'
+    # pnpm itself comes from a lockfile, which holds its hash.
+    npm ci --prefix apps/worker/image/pnpm
+    CI=true apps/worker/image/pnpm/node_modules/.bin/pnpm install --prod --frozen-lockfile --filter '@schwartz/worker...'
   )
   write_command << END
-#!/bin/sh
-# The schwartz worker, written by apps/worker/install.sh.
+engine=''
+gpus=''
+image=''
+node=$(quote "$node")
 export RUNTIME=llamacpp
-export RUNTIME_DIR='$runtime'
-export WORKER_HOME="\${WORKER_HOME:-$data/home}"
-exec '$node' '$root/apps/worker/src/main.ts' "\$@"
+export RUNTIME_DIR=$(quote "$runtime")
+export WORKER_HOME="\${WORKER_HOME:-\$data/home}"
 END
 }
 
-variant=${1:-}
+asked=${1:-}
+variant=$asked
+# When the version before installs this one as an update, it sets these (SPEC §5.8).
+command=${SCHWARTZ_COMMAND:-$bin/schwartz-worker}
+commit=${SCHWARTZ_COMMIT:-}
+repo=${SCHWARTZ_REPO:-}
+if [ -z "$commit" ] && [ -e "$root/.git" ] && command -v git > /dev/null; then
+  repo=$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd) || repo=''
+  # A checkout with changes of its own is no commit.
+  if [ -n "$repo" ] && [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ]; then
+    commit=$(git -C "$root" rev-parse HEAD)
+  fi
+fi
 case $(uname -s) in
   Linux) install_linux ;;
   Darwin) install_macos ;;
   *) fail "The worker runs on Linux, macOS and, on Windows, under WSL2." ;;
 esac
 
+[ -z "${SCHWARTZ_COMMAND:-}" ] || exit 0
 echo >&2
 echo "Installed $bin/schwartz-worker." >&2
 case ":$PATH:" in

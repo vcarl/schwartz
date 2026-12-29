@@ -2,15 +2,21 @@
 import { statSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import { NodeRuntime } from "@effect/platform-node"
+import { keyIdOf, PublicKey, releaseKeyWordsOf } from "@schwartz/contracts"
 import {
   addModelSpec,
   addWeights,
+  askForUpdate,
+  askRestart,
   buildDigest,
+  describeOffer,
   doctor,
   dropModelSpec,
   enroll,
   enrollmentRequest,
   fakeRuntimeLayer,
+  fetchBundle,
+  forgetHome,
   formatReport,
   ggufSet,
   HardwareChanged,
@@ -18,6 +24,7 @@ import {
   knownModelSpecs,
   llamacppRuntimeLayer,
   loadMachine,
+  lockHome,
   makeNetwork,
   maxBodySize,
   missingWeights,
@@ -31,14 +38,17 @@ import {
   readGgufHeader,
   readNode,
   requireReadable,
+  restoreHome,
   retireKey,
   runForever,
   runOnce,
+  saveHome,
   saveModelSpec,
   saveNode,
   sizeOf,
+  updateSettings,
 } from "@schwartz/worker-core"
-import { Cause, Effect, Exit, Layer, Logger } from "effect"
+import { Cause, Effect, Exit, Layer, Logger, Schema } from "effect"
 import { FetchHttpClient } from "effect/http"
 
 const env = (name: string): string => {
@@ -58,7 +68,9 @@ const USAGE = `usage: schwartz-worker <command>
   model drop <name or digest>...                               forget models and delete their weights
   weights pull [<name or digest>...]                           download chosen models now
   weights add <file> | model add <modelspec.json>              use files already on this machine
-  inspect <file.gguf | runtime directory>                      print digests for a model spec`
+  inspect <file.gguf | runtime directory>                      print digests for a model spec
+  update [show | approve <id> | mode approve|automatic | trust <key>]
+                                                               what the node offers, and what to do with it`
 
 /** Absolute, because the runtime starts in its own build directory. */
 const path = (name: string) => resolve(env(name))
@@ -174,7 +186,14 @@ const enrollHere = Effect.gen(function* () {
   yield* joinNode(pairing).pipe(Effect.provide(runtime))
 })
 
-const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly token: string }) {
+const words = (releaseKey: string) => {
+  const all = releaseKeyWordsOf(keyIdOf(releaseKey))
+  return `    ${all.slice(0, 6).join("  ")}\n    ${all.slice(6).join("  ")}`
+}
+
+const joinNode = Effect.fnUntraced(function* (
+  pairing: NodeAddress & { readonly token: string; readonly releaseKey: string | null },
+) {
   const home = path("WORKER_HOME")
   const { ref, workerBuild } = yield* Runtime
   const load = () => loadMachine(home, pairing.coordinatorPublicKey, true, ref.backend)
@@ -205,6 +224,11 @@ const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly 
         ? `\nThis machine was already enrolled, as worker ${workerId} of the account "${operatorHandle}". Nothing changed, and the new command was not used.\nIf that is not the account you meant, revoke the machine there first; then press Add machine in yours and run the new command.`
         : `\nThis machine is enrolled as worker ${workerId}. It belongs to the account "${operatorHandle}".`,
     )
+    const pinned = updateSettings().releaseKey ?? pairing.releaseKey
+    if (pinned !== null)
+      say(
+        `\nIt takes only updates signed with the release key that has these twelve words:\n\n${words(pinned)}\n\nAsk the node's owner for their words, by phone or message and not through the console. If they differ, stop the worker: the node may not be what it seems.`,
+      )
   } else {
     say(`\n${result.advice}`)
     process.exitCode = 1
@@ -305,6 +329,54 @@ const dropModels = (wanted: ReadonlyArray<string>) =>
     return out({ dropped })
   })
 
+/** The program ends with this when it should be started again. The service manager does that. */
+const START_AGAIN = 75
+
+/**
+ * What the `schwartz-worker` command uses of this program to update it (launcher.sh). Some print for
+ * a shell to read. None changes a setting: those are on the host, where this program cannot write.
+ */
+const forLauncher = Effect.gen(function* () {
+  const [name, first, second] = args
+  if (name === "release-key" && first !== undefined) {
+    if (!Schema.is(PublicKey)(first))
+      throw new Error("That is not a release key. It is one word of 122 letters, digits, - and _.")
+    return say(words(first))
+  }
+  if (name === "home") {
+    const home = path("WORKER_HOME")
+    yield* lockHome(home)
+    if (first === "save") return saveHome(home)
+    if (first === "restore") return restoreHome(home)
+    return forgetHome(home)
+  }
+  if (name === "restart") return askRestart(path("WORKER_HOME"))
+  const { coordinatorUrl } = savedNode()
+  // Plain, so that it is told to the operator.
+  const failure = (e: unknown): never => {
+    throw new Error(`No update from the node: ${e instanceof Error ? e.message : e}`)
+  }
+  if (name === "bundle")
+    return yield* Effect.promise(() =>
+      fetchBundle(network.fetch, coordinatorUrl, first ?? "", Number(second), process.stdout).catch(
+        failure,
+      ),
+    )
+  const settings = updateSettings()
+  const offer = yield* Effect.promise(() =>
+    askForUpdate(network.fetch, coordinatorUrl, settings).catch(failure),
+  )
+  const text = describeOffer(offer, settings)
+  if (text !== null) say(text)
+  if ("update" in offer) {
+    const { id, state, update } = offer
+    process.stdout.write(
+      `${[state, id, update.signedAt, update.commit, update.bundle, update.size].join(" ")}\n`,
+    )
+  } else process.stdout.write(`${offer.state}\n`)
+  return
+}).pipe(Effect.scoped)
+
 const withRuntime = Effect.gen(function* () {
   const node = savedNode()
   const rt = yield* Runtime
@@ -318,9 +390,20 @@ const withRuntime = Effect.gen(function* () {
     fetch: network.fetch,
     pollSeconds: number("POLL_SECONDS", 30),
     crashAfter: number("CRASH_AFTER", 0),
+    updates: updateSettings(),
+    updateSeconds: number("UPDATE_SECONDS", 600),
+    startedAt: number("LAUNCHED_AT", Date.now() / 1000) * 1000,
+    trial: command === "run --trial",
   }
   if (command === "run --once") return out((yield* runOnce(config)) ?? { outcome: "none" })
-  return yield* runForever(config)
+  // A trial that is stopped from outside has not passed.
+  if (config.trial) process.exitCode = 1
+  if ((yield* runForever(config)) === "trial-passed") process.exitCode = 0
+  else {
+    say("Ending to be started again: an update is due, or its settings changed.")
+    process.exitCode = START_AGAIN
+  }
+  return
 }).pipe(Effect.provide(runtime))
 
 const program = Effect.suspend(() => {
@@ -331,7 +414,8 @@ const program = Effect.suspend(() => {
   if (noun === "model" && verb === "choose" && rest.length > 0) return chooseModels(rest)
   if (noun === "model" && verb === "drop" && rest.length > 0) return dropModels(rest)
   if (noun === "weights" && verb === "pull") return pullHere(rest)
-  if (["init", "run", "run --once"].includes(command)) return withRuntime
+  if (["init", "run", "run --once", "run --trial"].includes(command)) return withRuntime
+  if (["offer", "bundle", "home", "restart", "release-key"].includes(noun ?? "")) return forLauncher
   return Effect.promise(onFiles).pipe(Effect.map(out))
 }).pipe(
   Effect.provide(

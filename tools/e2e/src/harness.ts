@@ -219,6 +219,8 @@ export interface Scenario {
   resultBytes(resultDigest: string): Promise<Uint8Array>
   /** A path under the scenario's temp directory. */
   readonly dir: string
+  /** The node's `UPDATE_DIR`: empty until a test puts a signed update there. */
+  readonly updateDir: string
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
   startVerifier(): Proc
@@ -269,6 +271,7 @@ export const startScenario = async (
       HOST: options.reachableFromContainers ? "0.0.0.0" : "127.0.0.1",
       PORT: String(port),
       ORIGIN: `http://localhost:${port}`,
+      UPDATE_DIR: join(dir, "updates"),
       ...(options.reachableFromContainers
         ? {
             ALLOW_HTTP: "1",
@@ -418,6 +421,7 @@ export const startScenario = async (
         return jobId
       },
       dir,
+      updateDir: join(dir, "updates"),
       origin: `http://localhost:${new URL(listening).port}`,
       joinHome: async (name) => {
         const home = join(dir, `home-${name}`)
