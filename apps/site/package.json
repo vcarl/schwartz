@@ -9,7 +9,10 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build": "vite build",
+    "dev": "vite",
+    "check:launch": "vite build && ! grep -rlE '[.]example\\b' dist"
   },
   "dependencies": {
     "effect": "catalog:"
@@ -18,6 +21,7 @@
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "vite": "catalog:"
   }
 }
