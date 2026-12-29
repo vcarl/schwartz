@@ -221,7 +221,7 @@ const joinNode = Effect.fnUntraced(function* (
     const { workerId, operatorHandle, already } = result
     say(
       already
-        ? `\nThis machine was already enrolled, as worker ${workerId} of the account "${operatorHandle}". Nothing changed, and the new command was not used.\nIf that is not the account you meant, revoke the machine there first; then press Add machine in yours and run the new command.`
+        ? `\nThis machine was already enrolled, as worker ${workerId} of the account "${operatorHandle}". Its enrollment is as it was, and the new token was not used.\nIf that is not the account you meant, revoke the machine there first; then press Add machine in yours and run the new command.`
         : `\nThis machine is enrolled as worker ${workerId}. It belongs to the account "${operatorHandle}".`,
     )
     const pinned = updateSettings().releaseKey ?? pairing.releaseKey

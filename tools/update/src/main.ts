@@ -50,6 +50,11 @@ const sign = async (keyFile: string, out: string, name: string) => {
   const commit = git(["rev-parse", "--verify", "--end-of-options", `${name}^{commit}`])
   // The version before this one calls it (SPEC §5.8).
   git(["cat-file", "-e", `${commit}:apps/worker/install.sh`])
+  const odd = git(["ls-tree", "-r", "--full-tree", commit])
+    .split("\n")
+    .find((line) => !/^100[67][45][45] blob /.test(line))
+  if (odd !== undefined)
+    throw new Error(`Workers take only plain files, no links or submodules: ${odd}`)
 
   mkdirSync(out, { recursive: true })
   const work = mkdtempSync(join(out, ".signing-"))

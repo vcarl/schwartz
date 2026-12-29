@@ -19,10 +19,9 @@ fail() {
 }
 short() { printf %.12s "$1"; }
 get() { cat "$settings/$1" 2> /dev/null || true; }
+# All or nothing: a full disk must not leave an empty pin or an empty time.
 put() {
-  mkdir -p "$settings"
-  printf '%s\n' "$2" > "$settings/$1.tmp"
-  mv "$settings/$1.tmp" "$settings/$1"
+  mkdir -p "$settings" && printf '%s\n' "$2" > "$settings/$1.tmp" && mv "$settings/$1.tmp" "$settings/$1"
 }
 drop() { for each in "$@"; do rm -f "${settings:?}/${each:?}"; done; }
 
@@ -100,12 +99,18 @@ describe() { # <state> <id> <signed at> <commit> <bundle> <size>
   next="$versions/${id:-none}"
 }
 
+# Remembers the update's time, unless a later one is known already.
+accept() {
+  known=$(get newest)
+  [ "$(printf '%s\n' "$at" "${known%% *}" | LC_ALL=C sort | tail -n 1)" != "$at" ] || put newest "$at $id"
+}
+
 # What the node offers, checked. Fails if the node does not answer; says itself what is wrong.
 ask() {
   line=$(call '' ro offer) || return 1
   # shellcheck disable=SC2086 # it is a list
   describe $line
-  [ "$state" != current ] || put newest "$at $id"
+  [ "$state" != current ] || accept
 }
 
 unpack() { # <directory>
@@ -114,12 +119,33 @@ unpack() { # <directory>
   call '' ro bundle "$bundle" "$size" > "$1/bundle" &&
     git_ init --quiet --bare --template= --object-format=$format "$1/repo.git" &&
     mkdir -p "$1/repo.git/info" &&
-    # Over the update's own .gitattributes: what is shown is byte for byte what is checked out, and
-    # nothing is left out of a diff for being called binary.
-    echo '* -text -ident -filter -working-tree-encoding diff' > "$1/repo.git/info/attributes" &&
+    # Over the update's own .gitattributes, so that git changes nothing on the way to the disk; `build`
+    # checks that. `diff` comes first because the last one wins, and the update could define a macro
+    # of that name.
+    echo '* diff -text -eol -crlf -ident -filter -working-tree-encoding' > "$1/repo.git/info/attributes" &&
     git_ --git-dir="$1/repo.git" -c transfer.fsckObjects=true \
       fetch --quiet --no-tags "$1/bundle" '+refs/heads/update:refs/heads/update' &&
-    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ]
+    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] &&
+    git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files" || return 1
+  # Links and submodules would bring in what no diff shows.
+  if grep -qv '^100[67][45][45] blob ' "$1/repo.git/files"; then
+    say "The update holds something other than plain files."
+    return 1
+  fi
+}
+
+# Checks the update out beside this version and installs it there. What is on the disk must be, byte
+# for byte, what the commit holds and `show` printed.
+build() {
+  rm -rf "${next:?}/src" "${next:?}/schwartz-worker" && mkdir "$next/src" &&
+    git_ --git-dir="$next/repo.git" --work-tree="$next/src" checkout --quiet --force update -- . &&
+    sed 's/^[^ ]* blob \([0-9a-f]*\).*/\1/' "$next/repo.git/files" > "$next/wanted" &&
+    (cd "$next/src" && cut -f 2- "$next/repo.git/files" |
+      git_ --git-dir="$next/repo.git" hash-object --no-filters --stdin-paths) > "$next/found" &&
+    cmp "$next/wanted" "$next/found" || return 1
+  # shellcheck disable=SC2086 # the variant is one word or none
+  PATH="$path" SCHWARTZ_COMMAND="$new" SCHWARTZ_COMMIT="$next_commit" SCHWARTZ_UPDATE="$id" \
+    SCHWARTZ_REPO="$next/repo.git" sh "$next/src/apps/worker/install.sh" $variant < /dev/null
 }
 
 # Gets the update into a repository of its own. Runs nothing of it.
@@ -129,8 +155,7 @@ fetch() {
       say "Install git first: it reads the update."
       return 1
     }
-    mkdir -p "$next"
-    work=$(mktemp -d "$next/new.XXXXXX")
+    mkdir -p "$next" && work=$(mktemp -d "$next/new.XXXXXX") || return 1
     if unpack "$work" && mv "$work/repo.git" "$next/repo.git"; then
       rm -rf "${work:?}"
     else
@@ -146,7 +171,7 @@ fetch() {
     say "The node offers an update that is older than what this machine runs. It is not installed. If the node's owner does want you on it, install it by hand."
     return 1
   fi
-  put newest "$at $id"
+  accept
 }
 
 # Puts the worker's data back as it was before the trial of an update.
@@ -154,7 +179,7 @@ undo() { # <id>
   [ -z "$engine" ] || "$engine" rm -f "$trial_name" > /dev/null 2>&1 || true
   call '' rw home restore ||
     fail "The worker's data could not be put back as it was before the update. Start the worker again to retry."
-  put failed "$1"
+  put failed "$1" || true
   drop approved trial
 }
 
@@ -189,18 +214,15 @@ limited() { # <seconds> <command>...
 }
 
 # Builds the update beside this version, tries it, and becomes it. Comes back if that fails.
+# ponytail: takes for granted that nobody starts a second worker meanwhile. That one would call the
+# trial interrupted and undo it; if it ever matters, lock $settings.
 install_update() {
   fetch || return 0
   new="$next/schwartz-worker"
   if [ ! -x "$new" ]; then
     say "Installing update $(short "$id"), commit $next_commit..."
-    rm -rf "${next:?}/src"
-    mkdir "$next/src"
-    # shellcheck disable=SC2015,SC2086 # any failure counts; the variant is one word or none
-    git_ --git-dir="$next/repo.git" --work-tree="$next/src" checkout --quiet --force update -- . &&
-      PATH="$path" SCHWARTZ_COMMAND="$new" SCHWARTZ_COMMIT="$next_commit" SCHWARTZ_UPDATE="$id" \
-        SCHWARTZ_REPO="$next/repo.git" sh "$next/src/apps/worker/install.sh" $variant < /dev/null >&2 || {
-      put failed "$id"
+    build >&2 || {
+      put failed "$id" || true
       drop approved
       say "Update $(short "$id") could not be built. This machine keeps the version it has."
       return 0
@@ -208,7 +230,7 @@ install_update() {
   fi
   # This also fails while another worker uses the data.
   call '' rw home save || return 0
-  put trial "$id"
+  put trial "$id" || return 0
   say "Trying update $(short "$id")..."
   if limited "${TRIAL_SECONDS:-300}" "$new" run --trial; then
     cp "$new" "$self.tmp"
@@ -275,6 +297,7 @@ in_update() {
   GIT_ALTERNATE_OBJECT_DIRECTORIES=${repo:+$repo/objects} git_ --git-dir="$next/repo.git" "$@"
 }
 
+# Everything the update changes. Fails if git cannot show all of it.
 changes() {
   echo "Update $id"
   echo "signed at $at, commit $next_commit"
@@ -282,21 +305,21 @@ changes() {
   if [ -z "$old" ] || ! in_update cat-file -e "$old^{commit}" 2> /dev/null; then
     echo "What this machine runs now is not in a repository here, so this is all of the source."
     # The empty tree.
-    old=$(git_ --git-dir="$next/repo.git" hash-object -t tree /dev/null)
-    set -- -n 50 update
+    old=$(git_ --git-dir="$next/repo.git" hash-object -t tree /dev/null) || return 1
+    range=update
   else
     echo "from commit $old, which this machine runs now"
     if in_update merge-base --is-ancestor update "$old"; then
       echo "This goes BACK to an earlier commit."
     fi
-    set -- "$old..update"
+    range="$old..update"
   fi
   echo
-  in_update log --no-color --no-show-signature --date=short --format='%h %ad %an: %s' "$@"
-  echo
-  in_update diff --no-color --no-ext-diff --no-textconv --stat "$old" update
-  echo
-  in_update diff --no-color --no-ext-diff --no-textconv --text "$old" update
+  in_update log --no-color --no-show-signature --date=short --format='%h %ad %an: %s' "$range" &&
+    echo &&
+    in_update diff --no-color --no-ext-diff --no-textconv --stat "$old" update &&
+    echo &&
+    in_update diff --no-color --no-ext-diff --no-textconv --text "$old" update
 }
 
 show() {
@@ -306,12 +329,16 @@ show() {
     *) fail "There is no update to show." ;;
   esac
   fetch || exit 1
-  # Control characters could hide lines from whoever reads this in a terminal.
-  changes | cat -v | page
+  # Control characters, and letters that only look like others, could mislead whoever reads this in a
+  # terminal: only plain ASCII gets through. The locale matters to `cat -v` on a Mac.
+  changes > "$next/changes.raw" && LC_ALL=C cat -v "$next/changes.raw" > "$next/changes" ||
+    fail "The update cannot be shown in full, so do not approve it. Tell the node's owner."
+  rm -f "${next:?}/changes.raw"
+  page < "$next/changes"
   put shown "$id $at $next_commit $bundle $size"
   say ""
   say "If you agree with all of it: schwartz-worker update approve $(short "$id")"
-  say "None of it has run. The files are in $next/repo.git, a git repository."
+  say "None of it has run. This text is in $next/changes, and the files in the git repository $next/repo.git."
 }
 
 # The running worker ends after its job, and the service manager starts this command again.

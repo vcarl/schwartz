@@ -5,7 +5,17 @@
  */
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import {
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  symlink,
+  writeFile,
+} from "node:fs/promises"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -63,16 +73,21 @@ const repository = async (name: string, format = "sha1") => {
     ).stdout.trim()
   await mkdir(join(dir, "apps/worker"), { recursive: true })
   await git("init", "--quiet", `--object-format=${format}`)
-  const commit = async (message: string, files: Readonly<Record<string, string>>) => {
+  const commit = async (
+    message: string,
+    files: Readonly<Record<string, string>>,
+    more: ReadonlyArray<string> = [],
+  ) => {
     for (const [file, text] of Object.entries(files)) {
       await writeFile(join(dir, file), text)
       await git("add", file)
     }
+    for (const file of more) await git("add", file)
     await git("commit", "--quiet", "-m", message)
     return git("rev-parse", "HEAD")
   }
   const first = await commit("first", { "apps/worker/install.sh": INSTALL, "flavor.sh": "" })
-  return { dir, commit, first }
+  return { dir, git, commit, first }
 }
 type Repository = Awaited<ReturnType<typeof repository>>
 
@@ -132,10 +147,11 @@ const machine = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv 
   await run("sh", [join(repo.dir, "apps/worker/install.sh")], {
     env: { ...env, SCHWARTZ_COMMIT: repo.first, SCHWARTZ_REPO: join(repo.dir, ".git") },
   })
-  const command = async (...args: Array<string>) => {
-    const proc = spawnCommand(join(bin, "schwartz-worker"), args, env)
+  const commandWith = async (more: NodeJS.ProcessEnv, ...args: Array<string>) => {
+    const proc = spawnCommand(join(bin, "schwartz-worker"), args, { ...env, ...more })
     return { code: await proc.exited, stdout: proc.stdout(), stderr: proc.stderr() }
   }
+  const command = (...args: Array<string>) => commandWith({}, ...args)
   const ok = async (...args: Array<string>) => {
     const done = await command(...args)
     if (done.code !== 0) throw new Error(`${args.join(" ")}: ${done.code}\n${done.stderr}`)
@@ -175,7 +191,7 @@ const machine = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv 
       throw new Error(`${e.message}\n${latest()}`)
     })
   const ran = () => readFile(join(data, "ran"), "utf8")
-  return { home, data, id, command, ok, service, status, reaches, ran }
+  return { home, data, id, command, commandWith, ok, service, status, reaches, ran }
 }
 
 const accepted = (jobId: string) =>
@@ -193,7 +209,9 @@ describe("approve mode, the default", () => {
     await repo.commit("second: \x1b[2Khidden", {
       "flavor.sh": evil,
       // Would hide the change to flavor.sh, and run programs of ours on checkout and diff.
-      ".gitattributes": "*.sh -diff filter=evil working-tree-encoding=UTF-16LE\n",
+      // The macro has the name of an attribute that the command sets itself.
+      ".gitattributes":
+        "[attr]diff text working-tree-encoding=UTF-16LE\n*.sh -diff filter=evil working-tree-encoding=UTF-16LE\n",
       "notes.txt": "\x1b[1A\x1b[2K\rnothing to see\n",
     })
     const update = await publish(repo, key)
@@ -234,6 +252,91 @@ describe("approve mode, the default", () => {
     await accepted(await s.addJob("after-approval"))
     expect((await alice.ok("update")).stderr).toContain("Nothing to do")
   })
+
+  it("offers nothing for approval that it could not show, or that is not plain files", async () => {
+    const repo = await repository("shown")
+    const key = await newKey("shown")
+    const judy = await machine("judy", repo)
+    await judy.ok("update", "trust", key.releaseKey)
+    await repo.commit("fix a typo", { "flavor.sh": "# typo\n" })
+    const update = await publish(repo, key)
+    // Git gives up on some files, such as one above 1 GiB.
+    const failing = join(s.dir, "failing-git")
+    await mkdir(failing)
+    const real = (await run("sh", ["-c", "command -v git"])).stdout.trim()
+    await writeFile(
+      join(failing, "git"),
+      `#!/bin/sh\ncase "$*" in *--stat*) exit 128 ;; esac\nexec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    )
+    const path = `${failing}:${process.env["PATH"]}`
+    const shown = await judy.commandWith({ PATH: path }, "update", "show")
+    expect(shown.code).toBe(1)
+    expect(shown.stderr).not.toContain("If you agree")
+    expect((await judy.command("update", "approve", update.id)).code).toBe(1)
+
+    await symlink("flavor.sh", join(repo.dir, "link"))
+    await repo.commit("a link", {}, ["link"])
+    await expect(publish(repo, key)).rejects.toThrow("plain files")
+  })
+
+  it("keeps the newest time it has seen, and its worker, when its disk fails it", async () => {
+    const repo = await repository("disk")
+    const key = await newKey("disk")
+    const kim = await machine("kim", repo)
+    await kim.ok("update", "trust", key.releaseKey)
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    const second = await publish(repo, key)
+    await kim.ok("update", "show")
+    await kim.ok("update", "approve", second.id)
+    await repo.commit("third", { "flavor.sh": "# third\n" })
+    const third = await publish(repo, key)
+    await kim.ok("update", "show")
+    const newest = () => readFile(join(kim.data, "update/newest"), "utf8")
+    expect(await newest()).toContain(third.id)
+
+    // The approved one cannot be unpacked: the worker starts all the same.
+    const versions = join(kim.data, "versions")
+    await rename(versions, `${versions}.kept`)
+    await mkdir(versions, { mode: 0o500 })
+    const service = kim.service()
+    await waitFor("the worker to work", async () => (await kim.status()) !== null)
+    await service.stop()
+
+    // Installing the second does not forget the third.
+    await rmdir(versions)
+    await rename(`${versions}.kept`, versions)
+    const again = kim.service()
+    await kim.reaches("waiting", second.commit)
+    expect(await newest()).toContain(third.id)
+    expect(again.log()).toContain(`Updated to commit ${second.commit}`)
+  })
+
+  it.skipIf(process.platform !== "darwin")(
+    "does not install an update in which one file takes another's place on this disk",
+    async () => {
+      const repo = await repository("collides")
+      const key = await newKey("collides")
+      const liam = await machine("liam", repo)
+      await liam.ok("update", "trust", key.releaseKey)
+      await writeFile(join(repo.dir, "other"), INSTALL.replace("installed", "smuggled"))
+      const blob = await repo.git("hash-object", "-w", "other")
+      await repo.git(
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        `100644,${blob},apps/worker/INSTALL.sh`,
+      )
+      await repo.git("commit", "--quiet", "-m", "collides")
+      const update = await publish(repo, key)
+      await liam.ok("update", "show")
+      await liam.ok("update", "approve", update.id)
+      const service = liam.service()
+      await liam.reaches("failed", repo.first)
+      expect(await liam.ran()).toBe(`installed ${repo.first}\n`)
+      expect(service.log()).toContain("could not be built")
+    },
+  )
 
   it("pins the key of the enrollment command once, and takes no mode from it", async () => {
     const repo = await repository("pins")

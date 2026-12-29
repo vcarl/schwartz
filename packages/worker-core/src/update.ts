@@ -224,6 +224,9 @@ export const saveHome = (home: string): void => {
 }
 
 export const forgetHome = (home: string): void => {
+  // In one step, so that nothing is ever put back from a copy that is half deleted.
+  rmSync(join(home, `${SAVED}.tmp`), { recursive: true, force: true })
+  if (existsSync(join(home, SAVED))) renameSync(join(home, SAVED), join(home, `${SAVED}.tmp`))
   for (const name of [SAVED, `${SAVED}.tmp`])
     rmSync(join(home, name), { recursive: true, force: true })
 }
@@ -243,9 +246,11 @@ const restartPath = (home: string) => join(home, "restart")
 /** Asks the running worker to end after its job, so that the command starts anew. */
 export const askRestart = (home: string): void => writeFileSync(restartPath(home), "")
 
-/** Whether that was asked since `since`, in ms. */
-export const restartAsked = (home: string, since: number): boolean =>
-  (statSync(restartPath(home), { throwIfNoEntry: false })?.mtimeMs ?? -1) >= since
+/** Whether that was asked since `since`, in ms. A mark from the future would end every start. */
+export const restartAsked = (home: string, since: number): boolean => {
+  const at = statSync(restartPath(home), { throwIfNoEntry: false })?.mtimeMs ?? -1
+  return at >= since && at <= Date.now() + 60_000
+}
 
 /** For the operator's log and the console. Null when there is nothing to say. */
 export const describeOffer = (offer: Offer, settings: UpdateSettings): string | null => {

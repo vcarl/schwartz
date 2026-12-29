@@ -171,6 +171,15 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     expect(existsSync(join(dir, "machine-key.pem"))).toBe(true)
   })
 
+  it("is never put back from a copy that is half deleted", () => {
+    const dir = home()
+    // What stopping while the copy is deleted leaves behind.
+    mkdirSync(join(dir, "before-update.tmp"))
+    writeFileSync(join(dir, "before-update.tmp/hardware-id"), "")
+    restoreHome(dir)
+    expect(readFileSync(join(dir, "machine-key.pem"), "utf8")).toBe("key")
+  })
+
   it("comes back even if restoring stopped half way", () => {
     const dir = home()
     saveHome(dir)
@@ -187,5 +196,8 @@ it("a restart counts only if it was asked after the command looked", () => {
   askRestart(dir)
   expect(restartAsked(dir, Date.now() - 5_000)).toBe(true)
   utimesSync(join(dir, "restart"), 1, 1)
+  expect(restartAsked(dir, Date.now() - 5_000)).toBe(false)
+  // A mark from the future would end every start.
+  utimesSync(join(dir, "restart"), Date.now() / 1000 + 3600, Date.now() / 1000 + 3600)
   expect(restartAsked(dir, Date.now() - 5_000)).toBe(false)
 })
