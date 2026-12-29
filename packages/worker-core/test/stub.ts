@@ -48,11 +48,15 @@ export interface Options {
   readonly inputStatuses?: ReadonlyArray<number>
   /** The model spec the ticket names, in place of the fake one. */
   readonly modelSpec?: ModelSpec
+  /** The build the ticket names, in place of the fake one. */
+  readonly runtimeBuild?: string
+  /** The node runs the contracts before these: it has none of their paths (SPEC §6.8). */
+  readonly oldNode?: boolean
   /** One input, one sample. */
   readonly single?: boolean
   /** How far the node's clock is ahead of ours. */
   readonly clockAheadMs?: number
-  readonly models?: AvailableModels["models"]
+  readonly models?: () => AvailableModels["models"]
   readonly onEnroll?: (
     request: EnrollmentRequest,
   ) => Effect.Effect<EnrollmentStatus, RequestRefused | RateLimited>
@@ -94,9 +98,10 @@ export const makeStub = (options: Options = {}) => {
     jobId: randomUUID(),
     workload: "eval" as const,
     modelSpecDigest: digestOf(modelSpec),
-    runtimeBuild: options.modelSpec?.runtimeBuilds[0] ?? FAKE_RUNTIME.artifactDigest,
+    runtimeBuild: options.runtimeBuild ?? FAKE_RUNTIME.artifactDigest,
     inputs: inputs.map((i) => i.digest),
     samples: options.single ? 1 : 2,
+    maxTokens: 64,
     seeds: options.single
       ? [[1]]
       : [
@@ -146,7 +151,7 @@ export const makeStub = (options: Options = {}) => {
       })
       .handle("models", ({ payload }) => {
         requests.push({ kind: "models", body: payload })
-        return Effect.succeed({ models: options.models ?? [] })
+        return Effect.succeed({ models: options.models?.() ?? [] })
       })
       .handle("poll", ({ payload }) => {
         requests.push({ kind: "poll", body: payload })
@@ -224,6 +229,7 @@ export const makeStub = (options: Options = {}) => {
         ? new Response(null, { status: 404 })
         : new Response(new Uint8Array(found))
     }
+    if (options.oldNode && pathname !== "/") return new Response(null, { status: 404 })
     const kind = pathname.split("/").at(-1) ?? ""
     if (take(hangs, kind)) return new Promise<Response>(() => {})
     if (take(failures, kind)) throw new TypeError("fetch failed")

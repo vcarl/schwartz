@@ -1,14 +1,20 @@
-/** Downloading weights (SPEC §5.4): only from a chosen spec's own sources, checked by digest. */
+/** Downloading weights (SPEC §5.4): only from the sources the node names for a chosen spec, checked by digest. */
 import { existsSync, mkdirSync, renameSync, rmSync, statfsSync, statSync } from "node:fs"
 import { open as openFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import { setTimeout } from "node:timers/promises"
-import type { ModelSpec } from "@schwartz/contracts"
+import type { WeightsSources } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { withdrawalMs } from "./llamacpp.ts"
 import { lockDownloads } from "./lock.ts"
 import { isAddressRefused } from "./network.ts"
-import { FREE_MARGIN_BYTES, hashFile, knownModelSpecs, weightsPath } from "./weights.ts"
+import {
+  FREE_MARGIN_BYTES,
+  hashFile,
+  knownModelSpecs,
+  knownSources,
+  weightsPath,
+} from "./weights.ts"
 
 const MAX_REDIRECTS = 10
 /** Nothing arriving for this long ends an attempt; the next one resumes. */
@@ -17,7 +23,7 @@ const ATTEMPTS = 5
 const PROGRESS_MS = 5_000
 const GIB = 2 ** 30
 
-type Source = ModelSpec["weightsSources"][number]
+type Source = WeightsSources[number]
 
 /** `retry` is false when trying again soon cannot help. The message is for the operator. */
 export class DownloadError extends Error {
@@ -47,7 +53,7 @@ export const missingWeights = (
     if (only !== null && !only.has(digest)) continue
     for (const file of spec.weightsDigests)
       if (!existsSync(weightsPath(home, file)) && !missing.get(file))
-        missing.set(file, spec.weightsSources.find((s) => s.digest === file) ?? null)
+        missing.set(file, knownSources(home, digest).find((s) => s.digest === file) ?? null)
   }
   return missing
 }
@@ -226,16 +232,16 @@ export const pullWeights = (
   )
 
 /**
- * Keeps downloading what chosen specs for this runtime build miss, forever. A file that failed is
+ * Keeps downloading what chosen specs of this runtime family miss, forever. A file that failed is
  * left alone for 10 minutes, then longer each time.
  */
 export const keepWeights = (
-  options: Omit<DownloadOptions, "signal"> & { readonly runtimeBuild: string },
+  options: Omit<DownloadOptions, "signal"> & { readonly runtimeFamily: string },
 ): Effect.Effect<never> => {
   const failed = new Map<string, { readonly times: number; readonly until: number }>()
   return Effect.gen(function* () {
     const usable = [...knownModelSpecs(options.home)]
-      .filter(([, spec]) => spec.runtimeBuilds.includes(options.runtimeBuild))
+      .filter(([, spec]) => spec.runtimeFamily === options.runtimeFamily)
       .map(([digest]) => digest)
     for (const source of missingWeights(options.home, new Set(usable)).values()) {
       if (source === null || Date.now() < (failed.get(source.digest)?.until ?? 0)) continue

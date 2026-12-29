@@ -58,7 +58,7 @@ export const verifyAssignment = (
     yield* refuse(digestOf(modelSpec) === ticket.modelSpecDigest, "model spec digest mismatch")
     yield* refuse(ticket.runtimeBuild === runtimeBuild, "runtime build not held")
     yield* refuse(
-      modelSpec.runtimeFamily === runtimeFamily && modelSpec.runtimeBuilds.includes(runtimeBuild),
+      modelSpec.runtimeFamily === runtimeFamily,
       "model spec does not run on this runtime",
     )
     yield* refuse(
@@ -104,9 +104,9 @@ export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assign
 const now = () => new Date().toISOString()
 
 /** What this ticket lets its result hold. */
-export const boundsOf = ({ ticket, modelSpec }: Assignment): ResultBounds => ({
+export const boundsOf = ({ ticket }: Assignment): ResultBounds => ({
   executions: ticket.inputs.length * ticket.samples,
-  maxTokens: modelSpec.maxTokens,
+  maxTokens: ticket.maxTokens,
 })
 
 /** A write to the open result. A full disk releases the ticket. */
@@ -137,7 +137,8 @@ export const execute = (
       const seed = ticket.seeds[i]?.[sample]
       const inputDigest = ticket.inputs[i]
       if (input === undefined || seed === undefined || inputDigest === undefined) return undefined
-      return { inputDigest, sample, seed, request: buildRequest(modelSpec, input, seed) }
+      const request = buildRequest(modelSpec, input, { seed, maxTokens: ticket.maxTokens })
+      return { inputDigest, sample, seed, request }
     }
     const open = yield* openResult(home, ticketDigest, (e, index) => {
       const c = cell(index)
@@ -166,7 +167,7 @@ export const execute = (
     let ran = 0
     for (let c = cell(count); c !== undefined; c = cell(count)) {
       const started = performance.now()
-      const done = yield* runtime.complete(c.request.bytes).pipe(
+      const done = yield* runtime.complete(c.request.bytes, ticket.maxTokens).pipe(
         Effect.catchTag("RuntimeError", (e) => Effect.succeed(failed(e.message, started))),
         Effect.catchTag("RuntimeGone", (e) =>
           Effect.fail(

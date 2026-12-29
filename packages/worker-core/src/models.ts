@@ -1,17 +1,26 @@
-/** The models an operator can choose from (SPEC §6.8 `models`, §8.1). */
-import { digestOf, type ModelSpec, SchwartzApi } from "@schwartz/contracts"
+/** The models an operator can choose from, and what keeps chosen ones idle (SPEC §5.6, §6.8, §8.1). */
+import { existsSync } from "node:fs"
+import {
+  digestOf,
+  type ModelSpec,
+  type RuntimeRef,
+  SchwartzApi,
+  type WeightsSources,
+} from "@schwartz/contracts"
 import { Effect } from "effect"
 import { HttpApiClient } from "effect/http-api"
-import { maxBodySize } from "./coordinator.ts"
+import { isOldNode, maxBodySize, oldNodeAdvice } from "./coordinator.ts"
 import { type Machine, signRequest } from "./machine.ts"
+import { knownModelSpecs, knownSources, oldModelSpecs, weightsPath } from "./weights.ts"
 
 export interface Offer {
   readonly digest: string
   readonly name: string
   readonly modelSpec: ModelSpec
-  /** Of the files the spec says where to download. Its own numbers: they are what `pull` will take. */
+  readonly weightsSources: WeightsSources
+  /** Of the files the node says where to download. Its own numbers: they are what `pull` will take. */
   readonly downloadBytes: number
-  /** Files the spec names no source for. */
+  /** Files the node names no source for. */
   readonly withoutSource: number
 }
 
@@ -30,18 +39,21 @@ export const offeredModels = Effect.fn("offeredModels")(function* (
       Effect.catch((e) =>
         Effect.die(
           new Error(
-            `the node did not list its models (${e._tag === "RequestRefused" ? e.reason : e._tag}); run \`schwartz-worker doctor\``,
+            isOldNode(e)
+              ? oldNodeAdvice(coordinatorUrl)
+              : `the node did not list its models (${e._tag === "RequestRefused" ? e.reason : e._tag}); run \`schwartz-worker doctor\``,
           ),
         ),
       ),
     )
   return models.map(
-    ({ modelSpec }): Offer => ({
+    ({ modelSpec, weightsSources }): Offer => ({
       digest: digestOf(modelSpec),
       name: modelSpec.name,
       modelSpec,
-      downloadBytes: modelSpec.weightsSources.reduce((sum, s) => sum + s.size, 0),
-      withoutSource: modelSpec.weightsDigests.length - modelSpec.weightsSources.length,
+      weightsSources,
+      downloadBytes: weightsSources.reduce((sum, s) => sum + s.size, 0),
+      withoutSource: modelSpec.weightsDigests.length - weightsSources.length,
     }),
   )
 })
@@ -69,4 +81,47 @@ export const pick = <O extends { readonly digest: string; readonly name: string 
       `several models match ${JSON.stringify(wanted)}; use a digest: ${found.map((o) => o.digest.slice(0, 12)).join(", ")}`,
     )
   return one
+}
+
+/**
+ * Each chosen model that cannot get work on this machine, and why (SPEC §5.6). `offered` holds the
+ * digests the node offers this runtime; `advertised` those the runtime can run now, if it is running.
+ */
+export const idleModels = (
+  home: string,
+  runtime: Pick<RuntimeRef, "family" | "artifactDigest">,
+  offered: ReadonlySet<string>,
+  advertised: ReadonlyArray<string> | null = null,
+): ReadonlyArray<string> => {
+  const old = [...oldModelSpecs(home)].map(
+    ([digest, { name }]) =>
+      `${name} (${digest.slice(0, 12)}): it was chosen in an older format, and has to be chosen again with \`schwartz-worker model choose\`. Its files stay, so nothing is downloaded again.`,
+  )
+  const known = [...knownModelSpecs(home)]
+  if (old.length + known.length === 0 && (advertised ?? []).length === 0)
+    return ["no model is chosen: see `schwartz-worker model list`"]
+  const why = (digest: string, spec: ModelSpec): string | undefined => {
+    if (spec.runtimeFamily !== runtime.family)
+      return `it needs the runtime ${spec.runtimeFamily}, and this machine has ${runtime.family}`
+    if (offered.size === 0)
+      return `the node offers nothing for this machine's runtime build: ask its owner to run \`runtime add ${runtime.family} ${runtime.artifactDigest}\`, or update the worker`
+    if (!offered.has(digest))
+      return "the node does not offer it: see `schwartz-worker model list` for those it does"
+    if (advertised?.includes(digest)) return undefined
+    const missing = spec.weightsDigests.filter((w) => !existsSync(weightsPath(home, w)))
+    const sources = knownSources(home, digest)
+    if (missing.some((w) => !sources.some((s) => s.digest === w)))
+      return "its files are not here and the node names no download for them: add them with `schwartz-worker weights add <file>`"
+    if (missing.length > 0) return "its files are not here yet: the running worker downloads them"
+    return advertised === null
+      ? undefined
+      : "it did not load, as reported before, and is tried again later"
+  }
+  return [
+    ...old,
+    ...known.flatMap(([digest, spec]) => {
+      const reason = why(digest, spec)
+      return reason === undefined ? [] : [`${spec.name} (${digest.slice(0, 12)}): ${reason}`]
+    }),
+  ]
 }

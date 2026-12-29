@@ -13,7 +13,7 @@ export {
   type Machine,
   retireKey,
 } from "./machine.ts"
-export { offeredModels, pick, sizeOf } from "./models.ts"
+export { idleModels, offeredModels, pick, sizeOf } from "./models.ts"
 export { makeNetwork, type Network } from "./network.ts"
 export { Runtime } from "./runtime.ts"
 export { type NodeAddress, parsePairing, readNode, saveNode } from "./settings.ts"
@@ -26,6 +26,7 @@ export {
   ggufSet,
   hashFile,
   knownModelSpecs,
+  oldModelSpecs,
   requireReadable,
   saveModelSpec,
 } from "./weights.ts"

@@ -26,6 +26,13 @@ const transferMs = (bytes: number) => 30_000 + bytes / 100
 export const isFinal = (e: { readonly _tag: string }) =>
   e._tag === "RequestRefused" || e._tag === "TicketNotLive"
 
+/** The node has no such path: it runs an older version of the contracts (SPEC §6.8). */
+export const isOldNode = (e: { readonly _tag: string }): boolean =>
+  (e as { response?: { status: number } }).response?.status === 404
+
+export const oldNodeAdvice = (coordinatorUrl: string): string =>
+  `The node at ${new URL(coordinatorUrl).host} does not know this version of the worker, so this machine gets no work. The node is probably older: ask its owner to update it.`
+
 /** A presigned GET or PUT that failed. `host` is all of the URL that is ever logged or sent. */
 export class StorageFailure extends Data.TaggedError("StorageFailure")<{
   readonly host: string

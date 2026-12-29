@@ -1,10 +1,18 @@
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { ModelSpec } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import { checkDriver } from "../src/doctor.ts"
-import { type Check, doctor, formatReport, loadMachine } from "../src/index.ts"
+import {
+  addWeights,
+  type Check,
+  doctor,
+  formatReport,
+  loadMachine,
+  saveModelSpec,
+} from "../src/index.ts"
 import { installStandIn } from "../src/testing/index.ts"
 import { makeStub, type Options } from "./stub.ts"
 
@@ -24,7 +32,12 @@ const withNvidia = (gpus: string, driver: string) => {
 const DEVICE = "  CUDA0: NVIDIA Example (24000 MiB, 23000 MiB free)"
 
 const examine = async (
-  options: Options & { readonly cuda?: boolean; readonly joining?: boolean } = {},
+  options: Options & {
+    readonly cuda?: boolean
+    readonly joining?: boolean
+    readonly chosen?: ReadonlyArray<ModelSpec>
+    readonly weightsFile?: string
+  } = {},
 ) => {
   const standIn = await installStandIn(temp())
   if (options.cuda) {
@@ -33,6 +46,8 @@ const examine = async (
   }
   const stub = makeStub(options)
   const { home, coordinatorUrl, coordinatorPublicKey } = stub.config
+  for (const spec of options.chosen ?? []) saveModelSpec(home, spec)
+  if (options.weightsFile !== undefined) await addWeights(home, options.weightsFile)
   const checks = await Effect.runPromise(
     doctor({
       home,
@@ -46,8 +61,12 @@ const examine = async (
 }
 
 it("passes a machine that can work, and names every check once (SPEC §5.6)", async () => {
-  const standIn = await installStandIn(temp())
-  const { checks } = await examine({ models: [{ modelSpec: standIn.modelSpec, totalBytes: null }] })
+  const { modelSpec, weightsFile } = await installStandIn(temp())
+  const { checks } = await examine({
+    chosen: [modelSpec],
+    weightsFile,
+    models: () => [{ modelSpec, weightsSources: [] }],
+  })
   expect(checks.map((c) => [c.name, c.status])).toEqual([
     ["runtime", "ok"],
     ["gpu", "ok"],
@@ -57,6 +76,24 @@ it("passes a machine that can work, and names every check once (SPEC §5.6)", as
     ["clock", "ok"],
     ["enrollment", "ok"],
   ])
+})
+
+it("names each chosen model that gets no work here, and a node that is too old (SPEC §5.6)", async () => {
+  const { modelSpec } = await installStandIn(temp())
+  const { check } = await examine({
+    chosen: [modelSpec],
+    models: () => [{ modelSpec: { ...modelSpec, name: "another" }, weightsSources: [] }],
+  })
+  expect(check("enrollment")).toMatchObject({ status: "ok" })
+  expect(check("models")).toMatchObject({
+    status: "warning",
+    detail: expect.stringMatching(/^stand-in .*does not offer it/),
+  })
+  const old = await examine({ oldNode: true })
+  expect(old.check("enrollment")).toMatchObject({
+    status: "failure",
+    detail: expect.stringContaining("ask its owner to update it"),
+  })
 })
 
 it("every failure and warning comes with a fix", async () => {

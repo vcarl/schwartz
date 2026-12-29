@@ -80,12 +80,15 @@ const setUp = async (home = temp(), change: Partial<ModelSpec> = {}) => {
 }
 
 const ask = (spec: ModelSpec, content: string) =>
-  buildRequest(spec, { kind: "input", messages: [{ role: "user", content }] } as InputBlob, 1).bytes
+  buildRequest(spec, { kind: "input", messages: [{ role: "user", content }] } as InputBlob, {
+    seed: 1,
+    maxTokens: 64,
+  }).bytes
 
 it("runs a whole ticket and seals a result that decodes (SPEC §5.6)", async () => {
   vi.stubEnv("STAND_IN_BOOT_MS", "600")
   const prepared = await installStandIn(temp())
-  const stub = makeStub({ modelSpec: prepared.modelSpec })
+  const stub = makeStub({ modelSpec: prepared.modelSpec, runtimeBuild: prepared.runtimeBuild })
   const { layer, modelSpec } = await setUp(stub.config.home)
   expect(digestOf(modelSpec)).toBe(digestOf(prepared.modelSpec))
   const outcome = await Effect.runPromise(
@@ -114,7 +117,7 @@ it("runs a whole ticket and seals a result that decodes (SPEC §5.6)", async () 
 it("releases a ticket whose template is not the spec's before any input runs (SPEC §5.6)", async () => {
   vi.stubEnv("STAND_IN_TEMPLATE", "{{ other }}")
   const prepared = await installStandIn(temp())
-  const stub = makeStub({ modelSpec: prepared.modelSpec })
+  const stub = makeStub({ modelSpec: prepared.modelSpec, runtimeBuild: prepared.runtimeBuild })
   const { layer } = await setUp(stub.config.home)
   const outcome = await Effect.runPromise(
     runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
@@ -125,13 +128,9 @@ it("releases a ticket whose template is not the spec's before any input runs (SP
   })
 })
 
-it("advertises only specs whose weights are held and whose build matches", async () => {
+it("advertises only specs whose weights are held and whose family matches", async () => {
   const { layer, modelSpec, home, standIn } = await setUp()
-  for (const change of [
-    { weightsDigests: ["ab".repeat(32)] },
-    { runtimeBuilds: ["cd".repeat(32)] },
-    { runtimeFamily: "mlx" },
-  ]) {
+  for (const change of [{ weightsDigests: ["ab".repeat(32)] }, { runtimeFamily: "mlx" }]) {
     const file = join(home, "other.json")
     writeFileSync(file, JSON.stringify({ ...modelSpec, ...change }))
     await addModelSpec(home, file)
@@ -167,7 +166,9 @@ it("runs a model split over several files, and refuses an incomplete set", async
       const runtime = yield* Runtime
       const loaded = yield* runtime.load(split)
       expect(loaded.weightsDigests).toEqual(split.weightsDigests)
-      expect((yield* runtime.complete(ask(split, "Repeat this word: plum"))).output).toBe("plum")
+      expect((yield* runtime.complete(ask(split, "Repeat this word: plum"), 64)).output).toBe(
+        "plum",
+      )
       const incomplete = { ...split, weightsDigests: digests.slice(0, 2) }
       expect(yield* Effect.flip(runtime.load(incomplete))).toMatchObject({
         message: "the weights are not one complete set of GGUF files",
@@ -214,7 +215,7 @@ it("stays warm between jobs, restarts for another spec, and survives a request t
         yield* runtime.load(spec)
         return performance.now() - at
       })
-      const answer = (content: string) => runtime.complete(ask(modelSpec, content))
+      const answer = (content: string) => runtime.complete(ask(modelSpec, content), 64)
       expect(yield* timed(modelSpec)).toBeGreaterThan(700)
       expect(yield* timed(modelSpec)).toBeLessThan(500)
       expect(yield* timed(other)).toBeGreaterThan(700)
@@ -245,8 +246,8 @@ it("stays warm between jobs, restarts for another spec, and survives a request t
 /** A one-execution job against the stand-in with these switches. */
 const runSingle = async (switches: Record<string, string>) => {
   for (const [name, value] of Object.entries(switches)) vi.stubEnv(name, value)
-  const { modelSpec } = await installStandIn(temp())
-  const stub = makeStub({ modelSpec, single: true })
+  const { modelSpec, runtimeBuild } = await installStandIn(temp())
+  const stub = makeStub({ modelSpec, runtimeBuild, single: true })
   const { layer } = await setUp(stub.config.home)
   const outcome = await Effect.runPromise(
     runOnce(stub.config).pipe(Effect.provide(layer), Effect.provide(stub.client), maxBodySize),
@@ -335,17 +336,17 @@ it("stops advertising a spec whose template is not the one it names until its fi
 
 it("releases a ticket whose weights changed while it ran, and loads them again for the next", async () => {
   const prepared = await installStandIn(temp())
-  const stub = makeStub({ modelSpec: prepared.modelSpec })
+  const stub = makeStub({ modelSpec: prepared.modelSpec, runtimeBuild: prepared.runtimeBuild })
   const { layer, modelSpec } = await setUp(stub.config.home)
   const cached = join(stub.config.home, "weights", modelSpec.weightsDigests[0] ?? "")
   let touch = true
   const touching = Layer.effect(Runtime)(
     Effect.map(Runtime, (base) => ({
       ...base,
-      complete: (request: Uint8Array) => {
+      complete: (request: Uint8Array, maxTokens: number) => {
         if (touch) utimesSync(cached, 1, 1)
         touch = false
-        return base.complete(request)
+        return base.complete(request, maxTokens)
       },
     })),
   ).pipe(Layer.provide(layer))
@@ -366,7 +367,7 @@ it("fails an execution over the context without restarting", async () => {
     Effect.gen(function* () {
       const runtime = yield* Runtime
       yield* runtime.load(modelSpec)
-      return yield* Effect.flip(runtime.complete(ask(modelSpec, "x".repeat(300))))
+      return yield* Effect.flip(runtime.complete(ask(modelSpec, "x".repeat(300)), 64))
     }).pipe(Effect.provide(layer)),
   )
   expect(failure).toMatchObject({

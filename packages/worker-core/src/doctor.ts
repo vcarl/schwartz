@@ -9,16 +9,18 @@ import {
   statfsSync,
 } from "node:fs"
 import { join } from "node:path"
-import { SchwartzApi } from "@schwartz/contracts"
+import { digestOf, type RuntimeRef, SchwartzApi } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { HttpClient } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
-import { maxBodySize } from "./coordinator.ts"
+import { isOldNode, maxBodySize, oldNodeAdvice } from "./coordinator.ts"
+import { missingWeights } from "./download.ts"
 import { nvidiaSmi, parseGpus } from "./hardware.ts"
 import { describeRuntime } from "./llamacpp.ts"
 import { HardwareChanged, hasMachineKey, loadMachine, signRequest } from "./machine.ts"
+import { idleModels } from "./models.ts"
 import type { NodeAddress } from "./settings.ts"
-import { FREE_MARGIN_BYTES, knownModelSpecs, storageHostPath, weightsPath } from "./weights.ts"
+import { FREE_MARGIN_BYTES, storageHostPath } from "./weights.ts"
 
 export interface Check {
   readonly name: string
@@ -103,14 +105,15 @@ const checkRuntime = async (
   runtime: DoctorOptions["runtime"],
 ): Promise<{
   readonly checks: ReadonlyArray<Check>
+  /** Null when it does not start, and for the fake runtime. */
+  readonly ref: RuntimeRef | null
   readonly backend: string | null
-  readonly build: string | null
 }> => {
   if (runtime === null)
     return {
       checks: [{ name: "runtime", status: "note", detail: "the fake runtime: no model runs" }],
       backend: "cpu",
-      build: null,
+      ref: null,
     }
   const checks: Array<Check> = []
   let found: Awaited<ReturnType<typeof describeRuntime>>
@@ -123,7 +126,7 @@ const checkRuntime = async (
       detail: `the llama.cpp build does not start: ${sentence(e)}`,
       fix: "install the worker again; if it still fails, this system is older than the build supports",
     })
-    return { checks, backend: null, build: null }
+    return { checks, backend: null, ref: null }
   }
   const { ref, devices } = found
   checks.push({
@@ -149,7 +152,7 @@ const checkRuntime = async (
       detail: sentence(e),
       fix: "make `nvidia-smi` work on the host first",
     })
-    return { checks, backend: ref.backend, build: ref.artifactDigest }
+    return { checks, backend: ref.backend, ref }
   }
   if (cuda === null)
     checks.push(
@@ -180,7 +183,7 @@ const checkRuntime = async (
           }
         : { name: "gpu", status: "ok", detail: devices.join(", ") },
     )
-  return { checks, backend: ref.backend, build: ref.artifactDigest }
+  return { checks, backend: ref.backend, ref }
 }
 
 const checkDisk = (home: string): Array<Check> => {
@@ -200,12 +203,8 @@ const checkDisk = (home: string): Array<Check> => {
       },
     ]
   }
-  const missing = [...knownModelSpecs(home).values()].flatMap((spec) =>
-    spec.weightsDigests
-      .filter((digest) => !existsSync(weightsPath(home, digest)))
-      .map((digest) => spec.weightsSources.find((s) => s.digest === digest)?.size ?? 0),
-  )
-  const wanted = missing.reduce((sum, size) => sum + size, 0)
+  const missing = [...missingWeights(home).values()]
+  const wanted = missing.reduce((sum, source) => sum + (source?.size ?? 0), 0)
   checks.push(
     missing.length === 0
       ? { name: "weights", status: "ok", detail: "every chosen model's weights are here" }
@@ -297,13 +296,13 @@ const checkNode = Effect.fnUntraced(function* (node: NodeAddress) {
   return checks
 })
 
-/** Whether the node knows this machine, and has work for its runtime build. */
+/** Whether the node knows this machine, and which chosen models it has no work for. */
 const checkEnrollment = Effect.fnUntraced(function* (
   home: string,
   node: NodeAddress,
   backend: string,
-  build: string | null,
-) {
+  ref: RuntimeRef | null,
+): Effect.fn.Return<Check | ReadonlyArray<Check>, never, HttpClient.HttpClient> {
   const name = "enrollment"
   const join = "press Add machine in the console and run the command it shows"
   if (!hasMachineKey(home))
@@ -322,10 +321,19 @@ const checkEnrollment = Effect.fnUntraced(function* (
   const { worker } = yield* HttpApiClient.make(SchwartzApi, { baseUrl: node.coordinatorUrl })
   const answer = yield* worker
     .models({
-      payload: signRequest(machine, "models", { runtimeBuilds: build === null ? [] : [build] }),
+      payload: signRequest(machine, "models", {
+        runtimeBuilds: ref === null ? [] : [ref.artifactDigest],
+      }),
     })
     .pipe(maxBodySize, Effect.timeout(REQUEST_MS), Effect.result)
   if (answer._tag === "Failure") {
+    if (isOldNode(answer.failure))
+      return {
+        name,
+        status: "failure",
+        detail: oldNodeAdvice(node.coordinatorUrl),
+        fix: "nothing on this machine: the node has to be updated",
+      } satisfies Check
     const why = answer.failure._tag === "RequestRefused" ? answer.failure.reason : "no answer"
     return why === "unknown-key"
       ? ({
@@ -341,15 +349,28 @@ const checkEnrollment = Effect.fnUntraced(function* (
           fix: why === "revoked-key" ? join : "try again; if it stays, ask the node's owner",
         } satisfies Check)
   }
+  const enrolled = `enrolled as ${machine.workerId}`
+  if (ref === null) return { name, status: "ok", detail: enrolled } satisfies Check
   const { models } = answer.success
-  return build !== null && models.length === 0
-    ? ({
-        name,
+  if (models.length === 0)
+    return {
+      name,
+      status: "warning",
+      detail: `${enrolled}, but the node has no model for this runtime build`,
+      fix: `ask the node's owner to run \`runtime add ${ref.family} ${ref.artifactDigest}\`, or update the worker`,
+    } satisfies Check
+  const offered = new Set(models.map((m) => digestOf(m.modelSpec)))
+  return [
+    { name, status: "ok", detail: enrolled },
+    ...idleModels(home, ref, offered).map(
+      (detail): Check => ({
+        name: "models",
         status: "warning",
-        detail: `enrolled as ${machine.workerId}, but the node has no model for this runtime build`,
-        fix: `ask the node's owner to list build ${build}, or update the worker`,
-      } satisfies Check)
-    : ({ name, status: "ok", detail: `enrolled as ${machine.workerId}` } satisfies Check)
+        detail,
+        fix: "until then this machine gets no work for it",
+      }),
+    ),
+  ] satisfies Array<Check>
 })
 
 export const doctor = Effect.fn("doctor")(function* (options: DoctorOptions) {
@@ -367,7 +388,7 @@ export const doctor = Effect.fn("doctor")(function* (options: DoctorOptions) {
     const reached = yield* checkNode(node)
     checks.push(...reached)
     if (!options.joining && reached.length > 1 && runtime.backend !== null)
-      checks.push(yield* checkEnrollment(home, node, runtime.backend, runtime.build))
+      checks.push(...[yield* checkEnrollment(home, node, runtime.backend, runtime.ref)].flat())
   }
   if (existsSync(storageHostPath(home))) {
     const origin = readFileSync(storageHostPath(home), "utf8").trim()
