@@ -180,7 +180,8 @@ describe("reading", () => {
         if (d.toString().startsWith("HTTP/1.1 503")) refused++
       })
     })
-    await expect.poll(() => refused, { timeout: 20_000 }).toBe(4)
+    // Four, or more if the readers of the test before are only just leaving.
+    await expect.poll(() => refused, { timeout: 20_000 }).toBeGreaterThanOrEqual(4)
     for (const socket of sockets) socket.destroy()
     await expect
       .poll(async () => (await fetch(`${url()}/info/refs?service=git-upload-pack`)).status, {

@@ -7,7 +7,7 @@ import { execFile, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, readdir, readFile, rename, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
-import { connect } from "node:net"
+import { connect, type Socket } from "node:net"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import {
@@ -572,18 +572,32 @@ describe("the owner's tool", () => {
     const repo = await repository("crowded")
     const key = await newKey("crowded")
     const { port } = new URL(s.coordinatorUrl)
-    const readers = Array.from({ length: 12 }, () => {
+    // Each asks again when it is turned away, so that the places stay taken whoever came first.
+    const sockets = new Set<Socket>()
+    let stopped = false
+    const read = () => {
+      if (stopped) return
       const socket = connect(Number(port), "127.0.0.1").on("error", () => {})
+      sockets.add(socket)
+      socket.on("data", () => socket.destroy())
+      socket.on("close", () => {
+        if (sockets.delete(socket)) setTimeout(read, 100)
+      })
       socket.write(
         "POST /schwartz.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nx",
       )
-      return socket
+    }
+    for (let i = 0; i < 12; i++) read()
+    onTestFinished(() => {
+      stopped = true
+      for (const socket of sockets) socket.destroy()
     })
-    onTestFinished(() => void readers.map((socket) => socket.destroy()))
     const refs = `${s.coordinatorUrl}/schwartz.git/info/refs?service=git-upload-pack`
-    await waitFor("the places to be taken", async () => (await fetch(refs)).status === 503)
+    const taken = () =>
+      waitFor("the places to be taken", async () => (await fetch(refs)).status === 503)
+    await taken()
     const { commit } = await publish(repo, key)
-    expect((await fetch(refs)).status).toBe(503)
+    await taken()
     expect((await offered())?.commit).toBe(commit)
   })
 
