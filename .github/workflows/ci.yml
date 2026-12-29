@@ -47,11 +47,84 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # The browser tests drive Chromium; CHROMIUM names an installed one instead.
-      - run: pnpm --filter @schwartz/tool-e2e exec playwright-core install --with-deps chromium
+      # Review artifacts, for the person judging the pull request: setting REVIEW_DIR makes
+      # the tests record videos, traces, screenshots and a transcript there. See tools/e2e/src/review.ts.
+      - run: echo "REVIEW_DIR=$RUNNER_TEMP/review" >> "$GITHUB_ENV"
+      # The browser tests drive Chromium and record with its ffmpeg; CHROMIUM names an installed browser instead.
+      - run: pnpm --filter @schwartz/tool-e2e exec playwright-core install --with-deps chromium ffmpeg
       # tools/e2e starts and removes its own compose stack; the database tests use the default one.
       - run: docker compose up -d --wait
       - run: pnpm e2e
+      - name: Demo, for the run summary
+        if: always()
+        continue-on-error: true
+        run: pnpm demo
       - name: Remove the stack
         if: always()
         run: docker compose down -v --remove-orphans
+      # Uploads never decide whether the run passes. A single file with `archive: false` is stored
+      # as it is, so an HTML page opens in the browser (a bare video would download); the rest is zipped.
+      - name: Videos
+        id: videos
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.REVIEW_DIR }}/videos.html
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Screenshots
+        id: shots
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.REVIEW_DIR }}/screenshots.html
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Transcript
+        id: transcript
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.REVIEW_DIR }}/transcript/join-transcript.md
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Traces, and service logs if a test failed
+        id: extras
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: traces-and-logs
+          path: |
+            ${{ env.REVIEW_DIR }}/traces
+            ${{ env.REVIEW_DIR }}/logs
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Run summary
+        if: always()
+        continue-on-error: true
+        env:
+          BASE: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+          VIDEOS: ${{ steps.videos.outputs.artifact-id }}
+          SHOTS: ${{ steps.shots.outputs.artifact-id }}
+          TRANSCRIPT: ${{ steps.transcript.outputs.artifact-id }}
+          EXTRAS: ${{ steps.extras.outputs.artifact-id }}
+        run: |
+          {
+            echo "## Review artifacts"
+            echo
+            link() { [ -z "$2" ] || echo "- [$1]($BASE/$2): $3"; }
+            link "Videos of the join" "$VIDEOS" "the operator joins, and the owner watches. Look for: the words the machine printed match the page; the receipt appears without a reload."
+            link "Screenshots" "$SHOTS" "each key page, light and dark. Look for: the warning when someone else used the command."
+            link "Transcript" "$TRANSCRIPT" "every command of docs/JOIN.md with its real output. Look for: any step that needed a fix."
+            link "Traces and logs" "$EXTRAS" "unzip, then \`npx playwright-core show-trace operator-joins.trace.zip\` (or drop the file on trace.playwright.dev); service logs are here only if a test failed."
+            echo
+            [ -f "$REVIEW_DIR/demo.md" ] && cat "$REVIEW_DIR/demo.md"
+            true
+          } >> "$GITHUB_STEP_SUMMARY"

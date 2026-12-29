@@ -221,6 +221,19 @@ it.each([
   },
 )
 
+// The machine's identity must not decide the result: a CI runner's home is /home/runner, an
+// ordinary name that the privacy check rightly lets through (SPEC §5.6).
+vi.mock("node:os", async (original) => {
+  const os = await original<typeof import("node:os")>()
+  const patched = {
+    ...os,
+    homedir: () => "/home/zelda-quimby",
+    hostname: () => "zelda-quimby-box",
+    userInfo: () => ({ ...os.userInfo(), username: "zelda-quimby" }),
+  }
+  return { ...patched, default: patched }
+})
+
 afterEach(() => vi.useRealTimers())
 
 /** Runs `program` on a fake clock, stepping it until it ends. */
