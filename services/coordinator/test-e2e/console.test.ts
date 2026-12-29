@@ -764,7 +764,10 @@ describe("workers and work", () => {
       reason: "job-not-abandoned",
     })
 
-    const everything = [...ann.seen, ...bob.seen].join("\n")
+    // Without the pairing words: they are random, and "canary" is one they can draw.
+    const everything = [...ann.seen, ...bob.seen]
+      .join("\n")
+      .replace(/"fingerprintWords":\[[^\]]*\]/g, "")
     for (const secret of [
       "purpose",
       "canary",
