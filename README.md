@@ -30,7 +30,10 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 
 ### First start
 
+In a clone of this repository or your fork, with the Node version in `.node-version`, pnpm, and the settings above in the shell's environment:
+
 ```sh
+pnpm install
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts keygen
 node services/coordinator/src/main.ts migrate
@@ -74,53 +77,69 @@ node services/coordinator/src/main.ts job show <jobId>                          
 
 A node keeps its code itself, in one git repository, and hosts it at `<ORIGIN>/schwartz.git`. Anyone who can reach the node can clone it with its whole history, so **push no commit with a secret anywhere in its history**. Only you can push.
 
-1. **Make the repository**, on the node, with `REPOSITORY_DIR` set. This is the same for a new node and for one that has run for a while. It copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`:
+**A new node** has its repository from [First start](#first-start). Go on with the push token.
 
-   ```sh
-   node services/coordinator/src/main.ts repository create .                                      # what this node runs
-   node services/coordinator/src/main.ts repository create https://github.com/you/schwartz.git    # or your fork
-   ```
+**A node that runs a version from before this feature** gets one like this. Back up Postgres, then stop `serve` and the verifier. On the node, in the checkout it runs from, with the node's settings in the shell's environment:
 
-   Restart `serve` if it was running. Of a clone with only part of the history, run `git fetch --unshallow` first.
+```sh
+git fetch origin main                        # from wherever this checkout was cloned
+git checkout --detach FETCH_HEAD             # from any branch or commit
+pnpm install
+pnpm --filter @schwartz/console build
+node services/coordinator/src/main.ts migrate
+export REPOSITORY_DIR="$HOME/schwartz.git"   # outside the checkout. Add it to the settings of `serve` too
+node services/coordinator/src/main.ts repository create .
+node services/coordinator/src/main.ts repository token
+```
 
-2. **Make a push token**, on the node. It is shown once. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything.
+Start both again. If `create` says that the checkout has only part of the history, run `git fetch --unshallow origin` and repeat it.
 
-   ```sh
-   node services/coordinator/src/main.ts repository token
-   ```
+- **`repository create <from>`** copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`. Instead of `.` it takes the address of a repository, such as `https://github.com/you/schwartz.git` for your fork.
+- **`repository token`** prints the push token, once. Keep it in your password manager. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything.
 
-3. **Push**, from your own clone. Git asks for a password: the token. The user name can be anything.
+**On your own computer**, which is where you push and release from, install [Node.js](https://nodejs.org) in the version that `.node-version` names, and pnpm (`npm install -g pnpm`). Then, once:
 
-   ```sh
-   git remote add node https://owner@node.example.org/schwartz.git
-   git push node main
-   ```
+```sh
+git clone -o node https://owner@node.example.org/schwartz.git
+cd schwartz
+git switch main
+pnpm install
+```
 
-No branch can be deleted or rewritten by a push. To begin again with another history, stop `serve`, move the repository away and run `repository create`. Back it up with Postgres: a copy of the directory, or `git clone --mirror`.
+`-o node` names the node's repository `node`. After a commit, `git push node main` sends it. Git asks for a password: the push token. If you have a clone already, `git remote add node https://owner@node.example.org/schwartz.git` does for it.
+
+A push can write branches and releases, and no branch can be deleted or rewritten by one. To begin again with another history, stop `serve`, move the repository away and run `repository create`. Back it up with Postgres: a copy of the directory, or `git clone --mirror`.
 
 ### Worker updates
 
 Pushing code changes no worker. Workers run what you **release**: a commit that you signed with a key the node does not have. Whoever takes over the node can then neither change the code nor sign other code. So make the key and the releases on a machine that is **not the node**.
 
-**Once, make the release key:**
+**Once, make the release key**, in the clone on your own computer:
 
 ```sh
-node tools/update/src/main.ts keygen schwartz-release.key
+node tools/update/src/main.ts keygen ~/schwartz-release.key
 ```
 
-This prints the public key and its twelve words. Put the file into your password manager, as a document or a note that keeps its lines, then delete it. Never copy it to the node. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
+This prints the public key and its twelve words. Store the file in your password manager as a document, then delete it. With 1Password:
+
+```sh
+op document create ~/schwartz-release.key --title "schwartz release key"
+rm ~/schwartz-release.key
+```
+
+Never copy it to the node. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
 
 **For each release:**
 
-1. Update the node itself first, if the new version changes it: `git push node main`, then [Update a node](#update-a-node).
-2. In your clone, check out what the workers should run, and release it. `--key -` takes the key from your password manager without writing it to a file, for example with 1Password:
+1. If the new version changes the node too, update that first: `git push node main`, then [Update a node](#update-a-node).
+2. On your own computer, check out what the workers should run, and release it. The key goes from the password manager to the command, and into no file:
 
    ```sh
-   op read "op://Private/schwartz release key/notesPlain" | node tools/update/src/main.ts release node --key -
+   op document get "schwartz release key" | node tools/update/src/main.ts release node --key -
    ```
 
-   `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It fails if the node does not offer the result.
-3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on.
+   `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does. It fails if the node does not offer the result.
+3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them `main`, for which `git rev-parse --short=20 main` prints the characters in your clone.
 
 Workers ask every 10 minutes. Nothing has to be copied to the node or restarted there.
 
@@ -132,10 +151,11 @@ Workers ask every 10 minutes. Nothing has to be copied to the node or restarted 
 
 ### Update a node
 
-Back up Postgres and `REPOSITORY_DIR` first. Stop `serve` and the verifier. Then, in the checkout that the node runs from, with the code you pushed to it:
+Back up Postgres and `REPOSITORY_DIR` first. Stop `serve` and the verifier. Then, in the checkout that the node runs from, with the node's settings in the shell's environment, take the code you pushed to it. A node from before it had a repository does [this](#the-nodes-code) instead, once.
 
 ```sh
-git pull --ff-only "$REPOSITORY_DIR" main
+git fetch "$REPOSITORY_DIR" main
+git checkout --detach FETCH_HEAD
 pnpm install
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts migrate
