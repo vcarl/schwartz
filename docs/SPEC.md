@@ -300,10 +300,10 @@ What each party can do:
 
 | Who | Approve mode | Automatic mode |
 |---|---|---|
-| A compromised node | Withhold updates, or offer any the owner signed later than the worker's newest. Runs no code of its own through updates | The same |
+| A compromised node | Withhold updates, make one fail by not answering during its trial, or offer any the owner signed later than the worker's newest. Runs no code of its own through updates | The same |
 | A thief of the release key, without the node | Nothing: the node delivers updates | Nothing |
 | Both together, or a malicious owner | Offer malicious code, which runs if the operator approves it. The operator's reading is the only defense | Run any code on the machine, with the rights of the user who runs the worker. For a member of the `docker` group that is root |
-| A node compromised when the worker is installed or enrolled | Everything, if the operator got the code from it unread, or did not compare the release key's words | The same |
+| A node compromised when the worker is installed by hand or enrolled, again included | Everything, if the operator runs code from it without comparing its SHA-256 with the owner's, does not compare the release key's words, or pastes a command from the console that does more than enroll | The same |
 
 A withheld update cannot be detected by the worker, since the node is its only source. The operator sees when the newest one was signed.
 
@@ -416,15 +416,15 @@ v1 ships `eval` (single or scripted multi-turn chat completions, graded) and `re
 **Installing** is done by the `schwartz-worker` command on the host, never by the worker's container, which has no access to its host. When an update is due, the running worker finishes its job, takes no other, and exits; the service manager starts the command again. The command then, before it starts the worker:
 
 1. asks the node, or takes the update the operator approved, and verifies it with the installed version's own code. On Linux that code runs in a fresh container that can write nothing.
-2. fetches the bundle into a new repository of its own with git's hooks, filters, attributes and user configuration out of effect, and checks out the commit;
-3. builds it beside the installed version, which stays as it is;
+2. fetches the bundle into a new repository of its own with git's hooks, filters, attributes and user configuration out of effect. The operator is shown the changes from there, in plain ASCII, or nothing if not all of them can be shown;
+3. checks the commit out, makes sure that every file on the disk is the one in the commit, and builds it beside the installed version, which stays as it is;
 4. saves the worker's data directory: the weights by hard link, everything else by copy;
 5. starts the new version in a trial, in which it does all that a worker does up to its first answered poll and accepts no ticket. It has 5 minutes;
 6. if that succeeds, replaces the command in one step. The version before it is kept, older ones are deleted.
 
 **Rolling back.** If the trial fails or takes too long, or the machine stops during it, the data directory is put back as it was, including files that the new version changed, added or deleted, and the old version goes on. The update is marked as failed and not tried again until the operator approves it or the owner signs a new one. If the build fails, nothing was touched, and it is marked the same way. A version that passed its trial is not rolled back; since the command looks for an update at every start in automatic mode, even a version that crashes at once is replaced by the owner's next one.
 
-**What an update must contain**, so that the version before it can install it: `apps/worker/install.sh`, which writes the new command to the path in `SCHWARTZ_COMMAND` and changes nothing else that the installed version uses, and a command that accepts `run --trial`.
+**What an update must contain**, so that the version before it can install it: only plain files, no links or submodules; `apps/worker/install.sh`, which writes the new command to the path in `SCHWARTZ_COMMAND` and changes nothing else that the installed version uses, and a command that accepts `run --trial`.
 
 ## 6. Wire contracts
 

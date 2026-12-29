@@ -80,7 +80,7 @@ node tools/update/src/main.ts sign --key ~/schwartz-release.key --out signed   #
 
 `keygen` prints the public key and its twelve words. Send each operator the words, or the key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
 
-`sign` writes `update.json` and a `.bundle` with the commit and all its history. It sends nothing. Copy both into the node's `UPDATE_DIR`, the bundle first. No restart is needed: workers ask every 10 minutes. The bundle is public to anyone who can reach the node, so sign no commit with a secret anywhere in its history.
+`sign` writes `update.json` and a `.bundle` with the commit and all its history. It sends nothing. It prints the bundle's SHA-256 as `bundle`: send that too, to whoever installs from it by hand. Copy both files into the node's `UPDATE_DIR`, the bundle first. No restart is needed: workers ask every 10 minutes. The bundle is public to anyone who can reach the node, so sign no commit with a secret anywhere in its history.
 
 - **Order:** update the node first, then sign the version for its workers. If the new version has other runtime builds, run `runtime add` for each: `schwartz-worker doctor` on an updated machine prints the digest.
 - **Partners approve** each update on their machine. The console's Machines page shows which ones wait, or undid an update. Before a change that old workers cannot follow, give them time: a machine that has not updated gets no work.
