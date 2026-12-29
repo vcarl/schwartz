@@ -64,7 +64,7 @@ node services/coordinator/src/main.ts job show <jobId>                          
 
 - **A build** is one platform's runtime. `schwartz-worker doctor` prints its digest. A model runs on every build registered for its family, so a new platform or runtime version takes one `runtime add` and changes no model.
 - **A model spec** says what the model is: `kind`, `name`, `weightsDigests`, `runtimeFamily`, `chatTemplateDigest`, `sampling`, `systemPrompt` and `contextSize`, the smallest context the runtime must provide. `schwartz-worker inspect <file.gguf>` prints the digests.
-- **Its sources** are a separate file, `[{"digest": "...", "size": 123, "url": "https://..."}]`, with at most one entry per weights file. To move a download, run `model add` again with the same spec and new sources: the model keeps its digest, and running workers pick up the address within about 10 minutes. Without `--sources` the ones it has stay.
+- **Its sources** are a separate file, `[{"digest": "...", "size": 123, "url": "https://..."}]`, with at most one entry per weights file. To move a download, run `model add` again with the same spec and new sources: the model keeps its digest, and idle workers pick up the address within about 10 minutes, busy ones once they have no job. Without `--sources` the ones it has stay.
 - **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it.
 - If no worker can take a new job, `job add` warns and says why. The console's Jobs page and `job show` say the same for as long as it waits.
 
@@ -82,7 +82,7 @@ Start both again. After the update that moved the token limit to the job (`/v2/w
 
 - `migrate` keeps every ticket, result, receipt, grade, log entry and usage record as it was. It cancels tickets that were running and marks unfinished jobs `abandoned`: their model specs are in the old format, and can neither run nor be queued again.
 - Take `runtimeBuilds`, `weightsSources` and `maxTokens` out of each model spec, put the sources in a file of their own, and add the model again. Two old specs that differed only in those fields are now one model. Put `maxTokens` in the job files, use the new model digest and a new `requesterReference`, and add the jobs again.
-- `migrate` takes each build's family from the old specs. Run `runtime add <family> <digest>` for a build that no spec named; for the others it changes nothing.
+- `migrate` takes each build's family from the old specs. It cannot for a build that no spec named, or that specs of two families named: it warns about each, on every run, until you run `runtime add <family> <digest>`. For the others that changes nothing. The families it takes over get no log entry: nobody registered anything anew, and the digests of the old specs, which hold both the builds and the family, are in the log already.
 - Every worker has to be updated too, and its operator has to choose the models again ([`docs/JOIN.md`](docs/JOIN.md)). Until then an old worker logs `The node refuses our requests (bad-signature). Update the worker`.
 
 ### Behind a proxy

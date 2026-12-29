@@ -11,11 +11,19 @@ import { fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { layerDatabase, migrate } from "@schwartz/db-schema"
 import { makeTestDatabase } from "@schwartz/db-schema/testing"
 import { seedOldNode } from "@schwartz/db-schema/testing-old-node"
-import { ConfigProvider, Effect, Layer } from "effect"
+import { ConfigProvider, Effect, Layer, Logger } from "effect"
 import { logCoordinatorKey } from "../src/log.ts"
 import { CoordinatorKey, iso, Settings } from "../src/node.ts"
-import { addJob, addModel, requeueJob, showJob, usageOf } from "../src/owner.ts"
-import { modelsFor, sweep, ticketFor } from "../src/tickets.ts"
+import {
+  addJob,
+  addModel,
+  addRuntime,
+  requeueJob,
+  showJob,
+  usageOf,
+  warnOfBuildsWithoutFamily,
+} from "../src/owner.ts"
+import { heartbeat, modelsFor, sweep, ticketFor } from "../src/tickets.ts"
 import { jobs, tickets, workers } from "../src/views.ts"
 import { s3 } from "./support.ts"
 
@@ -46,6 +54,24 @@ it.live("history stays readable, old jobs say what to do, and the same worker ge
     yield* migrate
     yield* logCoordinatorKey
     yield* sweep
+    const warned: Array<string> = []
+    const capture = Logger.layer([Logger.make(({ message }) => void warned.push(String(message)))])
+    const warn = warnOfBuildsWithoutFamily.pipe(Effect.provide(capture))
+    yield* warn
+    expect(warned).toHaveLength(2)
+    for (const digest of [old.unnamedBuild, old.disputedBuild]) {
+      expect(warned.join()).toContain(`run \`runtime add <family> ${digest}\``)
+      yield* addRuntime("fake", digest)
+    }
+    yield* warn
+    expect(warned).toHaveLength(2)
+
+    // Whoever still names an old ticket hears that it is over, as for any other.
+    for (const [i, { digest }] of [old.done, old.live].entries())
+      expect(yield* Effect.flip(heartbeat(old.workers[i]?.id ?? "", digest, 0))).toMatchObject({
+        _tag: "TicketNotLive",
+        reason: "ended",
+      })
 
     const operatorId = old.live.ticket.operatorId
     const as = (role: "owner" | "operator") =>

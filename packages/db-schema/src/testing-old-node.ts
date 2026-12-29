@@ -65,12 +65,15 @@ export const seedOldNode = Effect.fnUntraced(function* (coordinator: KeyPair) {
 
   const build = FAKE_RUNTIME.artifactDigest
   const unnamedBuild = hex()
-  for (const digest of [build, unnamedBuild]) {
+  /** Named by specs of two families. */
+  const disputedBuild = hex()
+  for (const digest of [build, unnamedBuild, disputedBuild]) {
     yield* sql`INSERT INTO runtime_builds ${sql.insert({ digest, addedAt: at })}`
     yield* log({ type: "runtime-build-added", payload: { digest } })
   }
-  const specs = [oldSpec(64, [build]), oldSpec(128, [build, hex()])] as const
-  for (const spec of specs) {
+  const specs = [oldSpec(64, [build]), oldSpec(128, [build, disputedBuild])] as const
+  const otherFamily = { ...oldSpec(64, [disputedBuild]), runtimeFamily: "other" }
+  for (const spec of [...specs, otherFamily]) {
     const digest = digestOf(spec)
     yield* sql`INSERT INTO model_specs ${sql.insert({ digest, spec: json(spec), addedAt: at })}`
     yield* log({ type: "model-spec-added", payload: { digest } })
@@ -302,5 +305,5 @@ export const seedOldNode = Effect.fnUntraced(function* (coordinator: KeyPair) {
     reason: null,
   }
   yield* sql`INSERT INTO usage_records ${sql.insert({ record: json(usage) })}`
-  return { build, unnamedBuild, specs, workers, jobs, live, done, receipt }
+  return { build, unnamedBuild, disputedBuild, specs, workers, jobs, live, done, receipt }
 })

@@ -18,6 +18,7 @@ import {
   revoke,
   showJob,
   usageOf,
+  warnOfBuildsWithoutFamily,
 } from "./owner.ts"
 import { layerServer } from "./server.ts"
 import { keepAlive } from "./tickets.ts"
@@ -30,6 +31,7 @@ const migrateAll = Effect.gen(function* () {
   const store = yield* ArtifactStore
   yield* store.createBucket
   yield* logCoordinatorKey
+  yield* warnOfBuildsWithoutFamily
   const { publicKey, keyId } = yield* CoordinatorKey
   return { publicKey, keyId }
 })

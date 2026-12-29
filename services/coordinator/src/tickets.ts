@@ -100,14 +100,16 @@ export const lockWorker = Effect.fnUntraced(function* (id: string) {
  */
 export const lockLiveTicket = Effect.fnUntraced(function* (workerId: string, digest: string) {
   const sql = yield* SqlClient.SqlClient
-  const [row] = yield* rowsOf(TicketRow)(
-    sql`SELECT * FROM tickets WHERE digest = ${digest} AND worker_id = ${workerId} FOR UPDATE`,
-  )
+  const [found] = yield* sql<{ state: string }>`
+    SELECT * FROM tickets WHERE digest = ${digest} AND worker_id = ${workerId} FOR UPDATE`
   const at = yield* now
+  if (found?.state === "expired") return yield* new TicketNotLive({ reason: "expired" })
+  // Only a live one is sure to read as a `TicketRow`: older ones have no token limit.
+  if (found !== undefined && found.state !== "live")
+    return yield* new TicketNotLive({ reason: "ended" })
+  const [row] = yield* rowsOf(TicketRow)(Effect.succeed(found === undefined ? [] : [found]))
   if (row === undefined) return yield* new TicketNotLive({ reason: "unknown" })
-  if (row.state === "expired" || (row.state === "live" && (yield* lapsed(row, at))))
-    return yield* new TicketNotLive({ reason: "expired" })
-  if (row.state !== "live") return yield* new TicketNotLive({ reason: "ended" })
+  if (yield* lapsed(row, at)) return yield* new TicketNotLive({ reason: "expired" })
   return { row, at }
 })
 

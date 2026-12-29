@@ -10,7 +10,7 @@ import { SqlClient } from "effect/sql"
 const DDL = `
 ALTER TABLE runtime_builds ADD COLUMN family text;
 COMMENT ON COLUMN runtime_builds.family IS
-  'The runtime family whose model specs it runs (SPEC §4.5). Null if it was added before families were recorded and no spec named it: it serves nothing until it is added again.';
+  'The runtime family whose model specs it runs (SPEC §4.5). Null if it was added before families were recorded and the specs that named it did not agree on one, or there were none: it serves nothing until it is added again.';
 UPDATE runtime_builds r SET family = known.family
   FROM (
     SELECT b.digest, min(m.spec->>'runtimeFamily') AS family

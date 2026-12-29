@@ -71,7 +71,7 @@ it.effect("keeps every record as it was, and ends what can no longer run", () =>
     }
 
     const specs = yield* read(ModelSpecRow, "SELECT * FROM model_specs")
-    expect(specs.map((s) => s.retired)).toEqual([true, true])
+    expect(specs.map((s) => s.retired)).toEqual([true, true, true])
     const jobs = yield* read(JobRow, "SELECT * FROM jobs")
     expect(Object.fromEntries(jobs.map((j) => [j.requesterReference, j.state]))).toEqual({
       "old-accepted": "accepted",
@@ -91,12 +91,13 @@ it.effect("keeps every record as it was, and ends what can no longer run", () =>
       acceptedAt: null,
     })
 
-    // The specs said what the first build runs. Nothing says it of the second.
+    // The specs said what the first build runs. Nothing says it of the second, and too much of the third.
     const builds = yield* read(RuntimeBuildRow, "SELECT * FROM runtime_builds")
     expect(new Map(builds.map((b) => [b.digest, b.family]))).toEqual(
       new Map([
         [old.build, "fake"],
         [old.unnamedBuild, null],
+        [old.disputedBuild, null],
       ]),
     )
     expect(yield* migrate).toEqual([])

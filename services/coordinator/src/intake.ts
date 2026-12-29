@@ -25,7 +25,7 @@ import {
   type Ticket,
   verifyObject,
 } from "@schwartz/contracts"
-import { ReceiptRow, type WorkerRow } from "@schwartz/db-schema"
+import { ReceiptRow, RuntimeBuildRow, type WorkerRow } from "@schwartz/db-schema"
 import { Context, Effect, Exit, Fiber, FiberMap, Layer, Option, Semaphore } from "effect"
 import { SqlClient } from "effect/sql"
 import { appendLog, lockLog } from "./log.ts"
@@ -50,6 +50,8 @@ export interface Expected {
   readonly ticket: Ticket
   readonly ticketDigest: string
   readonly spec: ModelSpec
+  /** What the ticket's build is registered for now: the owner may have corrected it (SPEC §4.5). */
+  readonly family: string | null
   /** By digest, for every input the ticket names. */
   readonly inputs: ReadonlyMap<string, InputBlob>
   /** As enrolled. */
@@ -78,13 +80,15 @@ const bodyProblem = (
   return undefined
 }
 
-/** Check 5. A ticket only ever names a runtime build that is on the manifest. */
+/** Check 5. A ticket only ever names a build that was on the manifest for its spec's family. */
 const runtimeProblem = (
   { header }: ResultSummary,
-  { ticket, spec }: Expected,
+  { ticket, spec, family }: Expected,
 ): string | undefined => {
   if (header.runtime.artifactDigest !== ticket.runtimeBuild)
     return "the runtime is not the ticket's runtime build"
+  if (family !== spec.runtimeFamily)
+    return "the runtime build is not registered for the model spec's family"
   if (header.runtime.family !== spec.runtimeFamily)
     return "the runtime family is not the model spec's"
   if (digestOf(header.weightsDigests) !== digestOf(spec.weightsDigests))
@@ -217,10 +221,15 @@ const examineUpload = Effect.fnUntraced(function* (
       ),
     { concurrency: 16 },
   )
+  const sql = yield* SqlClient.SqlClient
+  const [build] = yield* rowsOf(RuntimeBuildRow)(
+    sql`SELECT * FROM runtime_builds WHERE digest = ${ticket.runtimeBuild}`,
+  )
   const examined = yield* examine(upload, envelope, {
     ticket,
     ticketDigest: envelope.ticketDigest,
     spec,
+    family: build?.family ?? null,
     inputs: new Map(inputs),
     hardwareId,
     at: yield* now,

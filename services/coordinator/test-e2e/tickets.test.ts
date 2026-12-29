@@ -190,6 +190,31 @@ layer(Live)("tickets and intake", (it) => {
     }),
   )
 
+  it.effect(
+    "refuses a result of a build whose family was corrected meanwhile (SPEC §4.5, §5.3)",
+    () =>
+      Effect.gen(function* () {
+        const { model, workers, jobs } = yield* setup(1, 1)
+        const [worker] = workers
+        if (worker === undefined) return
+        const build = digestOf(`a misfiled build for ${worker.workerId}`)
+        yield* addRuntime(model.runtimeFamily, build)
+        const ad = { ...worker.advertisement(iso(yield* now)), runtimeBuilds: [build] }
+        const ticket = yield* ticketFor(worker.workerId, ad)
+        if (ticket === null) throw new Error("expected a ticket")
+        yield* addRuntime("other", build)
+        const honest = run(ticket, model, iso(yield* now))
+        const runtime = { ...honest.header.runtime, artifactDigest: build }
+        const body = { ...honest, header: { ...honest.header, runtime } }
+        expect(yield* submit(worker, ticket, body)).toMatchObject({
+          verdict: "rejected",
+          failedCheck: "runtime",
+          reason: "the runtime build is not registered for the model spec's family",
+        })
+        expect((yield* showJob(jobs[0] ?? "")).state).toBe("queued")
+      }),
+  )
+
   it.effect("the job sets the token limit, the ticket signs it and intake holds to it", () =>
     Effect.gen(function* () {
       const { model, workers } = yield* setup(2, 0)

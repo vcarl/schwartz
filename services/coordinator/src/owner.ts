@@ -226,6 +226,17 @@ export const addRuntime = Effect.fnUntraced(function* (familyInput: string, dige
   return { digest, family }
 })
 
+/** Builds that serve nothing: migration 2 could not tell what they run. The owner has to say. */
+export const warnOfBuildsWithoutFamily = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const builds = yield* sql<{ digest: string }>`
+    SELECT digest FROM runtime_builds WHERE family IS NULL ORDER BY added_at, digest`
+  for (const { digest } of builds)
+    yield* Effect.logWarning(
+      `runtime build ${digest} has no runtime family, so its workers get no work: run \`runtime add <family> ${digest}\``,
+    )
+})
+
 /**
  * `sourcesPath` holds the spec's download sources, a list of `{digest, size, url}` (SPEC §5.4).
  * Adding a spec again changes nothing but its sources, and those only if they are given.
