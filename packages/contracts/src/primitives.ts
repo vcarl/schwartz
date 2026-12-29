@@ -34,6 +34,9 @@ export type Digest = typeof Digest.Type
 export const KeyId = Digest
 export type KeyId = Digest
 
+/** A full git object id, SHA-1 or SHA-256. It names a commit; it proves nothing. */
+export const CommitId = matching(/^([0-9a-f]{40}|[0-9a-f]{64})$/, "git commit id")
+
 export const Uuid = matching(
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
   "lowercase UUID",
@@ -148,3 +151,20 @@ export class RateLimited extends Schema.TaggedError<RateLimited>()(
   {},
   { httpApiStatus: 429 },
 ) {}
+
+/** How a worker takes updates (SPEC §4.16). Only its operator chooses, on the machine. */
+export const UpdateMode = Schema.Literals(["approve", "automatic"])
+export type UpdateMode = typeof UpdateMode.Type
+export const UpdateState = Schema.Literals([
+  /** It runs what the node offers, or the node offers nothing. */
+  "current",
+  /** For the operator's approval, or for the running job to end. */
+  "waiting",
+  /** It was tried, and undone. */
+  "failed",
+  /** The node offers something this worker may not accept. */
+  "refused",
+  /** The operator has pinned no release key. */
+  "no-key",
+])
+export type UpdateState = typeof UpdateState.Type

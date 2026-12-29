@@ -17,6 +17,7 @@ import {
 } from "./primitives.ts"
 import { Envelope } from "./result.ts"
 import { Receipt, Ticket } from "./ticket.ts"
+import { UpdateStatusRequest } from "./update.ts"
 
 /** The coordinator refuses a request signed further than this from its own clock. */
 export const MAX_CLOCK_SKEW_MS = 60_000
@@ -156,4 +157,19 @@ export const WorkerGroup = HttpApiGroup.make("worker")
  */
 export const SchwartzApi = HttpApi.make("schwartz")
   .add(WorkerGroup)
+  .annotate(HttpApi.ParseOptions, { onExcessProperty: "error" })
+
+/** Apart from the API above and its version, and frozen (SPEC §6.9). The node serves files there too. */
+export const UpdatesApi = HttpApi.make("schwartz-updates")
+  .add(
+    HttpApiGroup.make("updates")
+      .add(
+        HttpApiEndpoint.post("status", "/status", {
+          payload: UpdateStatusRequest,
+          success: HttpApiSchema.NoContent,
+          error: RequestRefused,
+        }),
+      )
+      .prefix("/updates"),
+  )
   .annotate(HttpApi.ParseOptions, { onExcessProperty: "error" })
