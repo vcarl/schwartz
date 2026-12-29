@@ -62,6 +62,8 @@ One definition each. Every other noun in this document is either ordinary Englis
 | **Revocation** | A machine key, or an operator with all their keys, is permanently barred; results since the last clean check are withdrawn and re-dispatched. |
 | **Transparency log** | The public, append-only, hash-chained record of enrollments, runtime builds, releases, enforcement actions and snapshots. |
 | **Release** | A frozen, public, versioned item set for the eval workload, with its scorers and errata. |
+| **Update** | One commit of the worker's code that the node's owner signed for the node's workers (§4.16). Not to be confused with a release, which is an item set. |
+| **Release key** | The owner's key that signs updates. It is kept off the node; each worker's operator pins its public half on the worker (§4.16). |
 | **Snapshot** | A deterministic, content-addressed publication of graded, accepted results for one release at one eval version. |
 
 ## 3. Guarantees
@@ -144,6 +146,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 | Phishing during enrollment | Session-initiated pairing with fingerprint comparison (4.3) |
 | Stolen machine key | Hardware-bound keys, revocation, log |
 | Coordinator misbehavior | Transparency log (3.8), reproducible snapshots (3.9) |
+| A compromised node hands its workers malicious code | Updates signed by a key the node does not have, pinned on each worker; the operator's approval (4.16) |
 
 ### 4.2 Operator identity proofing
 
@@ -161,7 +164,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
   - **Windows:** a Windows machine runs the Linux worker under WSL2 and enrolls as a Linux worker. There is no native Windows worker.
 - **Attestation tier** is a recorded, published property of each worker: `apple` or `none`. It is a trust label: it sets the recheck floor (4.10) and can be required by a model spec or job.
 - **Enrollment (headless-safe pairing).** Pairing always starts in the operator's signed-in session; the machine never presents a code for someone else to approve.
-  1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line, which also carries the coordinator's URL and public key; the worker saves both, so nothing else needs configuring.
+  1. In the operator console the operator presses *Add machine*. The coordinator issues an enrollment token: 128 random bits, single use, valid 10 minutes, bound to the operator. The console shows it as one command line, which also carries the coordinator's URL and public key, and the release key's public half if the node offers updates (§4.16); the worker saves them, so nothing else needs configuring.
   2. On the machine (over SSH for a headless box, or in the Mac app), the operator runs the worker with that token. The worker creates its machine key, probes hardware, and posts an enrollment request signed by the machine key, then waits for the outcome: token, public key, hardware profile, platform, worker build digest, and on macOS an App Attest attestation over the request's digest.
   3. The coordinator consumes the token (one try; a second request with it voids the enrollment), verifies the signature and attestation, and pushes the pending worker to the console over its live stream.
   4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the network address the request came from.
@@ -281,6 +284,29 @@ An operator's level is the worst level among their workers, except that `revoked
 
 The owner operates at least one worker per runtime class that has live jobs, enrolled like any other under the owner's operator account. Reference workers seed canary answers and logprobs, plausibility bands and the tolerance calibration, and serve as rechecker of last resort (4.9). Their own results are sampled and rechecked by other operators at the attested floor rate; the owner's standing is public like everyone else's.
 
+### 4.16 Worker updates
+
+Workers get their code from their node, which may run a fork. A node is on the internet and can be taken over, so what a worker runs is decided by two others: the owner, whose release key signs every update, and the worker's operator, who pins that key and chooses the mode.
+
+- **The release key** is a P-256 key that never touches the node. The owner signs on another machine and copies the signed files to the node. An update names one commit and the SHA-256 of a git bundle that holds the commit and its whole history (§6.9). The signature therefore covers every byte of the source. Git's own SHA-1 ids only pick a commit inside bytes that are already verified.
+- **What the signature reaches.** The source pins what a build downloads: npm packages, the Node base image and llama.cpp builds by hash, Debian packages by a dated snapshot under Debian's own signature. A fork that drops those pins gives that up for its workers. Never covered: the machine's own Docker, Git, shell and, on a Mac, Node.js; and model files, which the node's owner chooses (§5.4).
+- **Pinning.** The worker takes the release key from the enrollment command if it has none, and prints its fingerprint: twelve words, the first 120 bits of its key id. The node made that command, so an operator who does not want to trust the node even then compares the words with the owner over another channel. After that, only the operator's own command on the machine (`update trust`) changes the pin. No message from the node, and nothing signed by the old key, can: a stolen key must not be able to appoint its successor. A rotated, lost or stolen key, and the first key of a worker enrolled before updates existed, are therefore all one case: the owner sends the operators the new public key over another channel. Until an operator pins it, the worker keeps the version it has.
+- **Older.** An update carries the time at which it was signed. A worker accepts only updates signed later than the newest one it has accepted from that key, and none signed more than a day in the future. No version numbers are involved. The owner goes back to earlier code by signing it again. A worker installed by hand has accepted none yet, and refuses one whose commit is an ancestor of its own.
+- **Modes.** `approve`, the default: the operator is told that an update waits, reads what it changes, and approves that one update by its id; none of its code runs before. `automatic`, for machines the node's owner runs: the worker takes every valid update. Only a command on the machine sets the mode. Neither the enrollment command nor any answer of the node can name one.
+- **While an update waits**, or after one is refused or fails, the worker goes on with the version it has. If the node stops accepting that version, the worker gets no work until its operator approves an update; nothing is installed for that reason.
+- **Where it is enforced.** The pin, the mode, the approval and the newest accepted time are kept outside what the running worker can write. On Linux the worker's container has no access to them, so a runtime taken over by a malicious model file cannot change them either. On a Mac without the app the worker is an ordinary program of its user, and no such line exists.
+
+What each party can do:
+
+| Who | Approve mode | Automatic mode |
+|---|---|---|
+| A compromised node | Withhold updates, or offer any the owner signed later than the worker's newest. Runs no code of its own through updates | The same |
+| A thief of the release key, without the node | Nothing: the node delivers updates | Nothing |
+| Both together, or a malicious owner | Offer malicious code, which runs if the operator approves it. The operator's reading is the only defense | Run any code on the machine, with the rights of the user who runs the worker. For a member of the `docker` group that is root |
+| A node compromised when the worker is installed or enrolled | Everything, if the operator got the code from it unread, or did not compare the release key's words | The same |
+
+A withheld update cannot be detected by the worker, since the node is its only source. The operator sees when the newest one was signed.
+
 ## 5. Architecture
 
 ### 5.1 Components
@@ -317,6 +343,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
 6. **Owner → coordinator.** The owner is an operator with the `owner` role. Owner actions (adding model specs, releases, runtime builds, confirming revocations) are logged.
+7. **Node → worker's code.** The update a node serves, and the git repository in it, are hostile input to the worker. Nothing of it is parsed by git before its hash matches the signed one, and nothing of it is executed, configured from or built before it is approved, or accepted in automatic mode (§4.16, §5.8).
 
 ### 5.3 Intake checks
 
@@ -351,7 +378,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 ### 5.5 Operations
 
 - **Coordinator keys.** The coordinator signs with one P-256 key held in the host's secret store. Its public key is the first log entry; a rotation is a log entry signed by both old and new keys. A worker starts from the public key in its configuration, the site from the first log entry; both follow rotations through the log.
-- **Worker builds.** The Mac app and the Linux image are signed and listed on the runtime manifest with their bundled runtime digests. A worker on a withdrawn build receives no tickets and the console tells its operator to update; the Mac app updates itself, the Linux image is pulled by digest.
+- **Worker builds.** The Mac app and the Linux image are signed and listed on the runtime manifest with their bundled runtime digests. A worker on a withdrawn build receives no tickets and the console tells its operator to update. The Mac app updates itself. The command-line worker, on Linux or a Mac, builds each update from the source its node serves (§5.8).
 - **Coordinator outage.** A worker that cannot reach the coordinator keeps executing its current ticket and retries heartbeats with backoff. Leases expire on the coordinator's clock as usual, except that the coordinator logs its own downtime and extends every lease live at the start of an outage by at least its length (never past the ticket's hard expiry), so an outage never counts as abandonment. A Postgres outage counts as a coordinator outage. The worker likewise keeps working and retrying until the coordinator says that the lease has ended or the ticket reaches its hard expiry.
 - **Durability.** R2 objects and the log are the record. Postgres account, registry and standing tables are backed up daily with point-in-time recovery; every index table is rebuildable from R2 and the log, and a rebuild command proves it in CI.
 - **Orphans.** Objects under `incoming/` that no accepted result references are deleted after 7 days.
@@ -379,6 +406,25 @@ A workload is defined by four things, and the coordinator core knows nothing els
 - a **verifier** in the verifier service (grading, recheck comparison, or both).
 
 v1 ships `eval` (single or scripted multi-turn chat completions, graded) and `recheck` (prefill-only logprob scoring, compared). An agentic workload later adds a worker-side sandbox policy, an egress policy and a per-step digest chain in its result schema; none of these fields exist in v1 contracts, and the ticket's `workload` field is the only extension point.
+
+### 5.8 Updating a worker
+
+**Hosting.** The node serves two static files from a directory the owner fills: the signed update (§6.9) and its git bundle. There is no git server, and nothing to push to. The bundle is also what a new operator clones to install the worker. Anyone who can reach the node can read it, as the license requires.
+
+**Finding.** The running worker asks for the update every 10 minutes, whether or not the node accepts its other requests. These paths and formats carry no version and never change, so a worker too old to get work still finds, verifies and applies an update. It logs what waits and how to read and approve it, and reports the same to the node, which shows it to the operator beside the machine.
+
+**Installing** is done by the `schwartz-worker` command on the host, never by the worker's container, which has no access to its host. When an update is due, the running worker finishes its job, takes no other, and exits; the service manager starts the command again. The command then, before it starts the worker:
+
+1. asks the node, or takes the update the operator approved, and verifies it with the installed version's own code. On Linux that code runs in a fresh container that can write nothing.
+2. fetches the bundle into a new repository of its own with git's hooks, filters, attributes and user configuration out of effect, and checks out the commit;
+3. builds it beside the installed version, which stays as it is;
+4. saves the worker's data directory: the weights by hard link, everything else by copy;
+5. starts the new version in a trial, in which it does all that a worker does up to its first answered poll and accepts no ticket. It has 5 minutes;
+6. if that succeeds, replaces the command in one step. The version before it is kept, older ones are deleted.
+
+**Rolling back.** If the trial fails or takes too long, or the machine stops during it, the data directory is put back as it was, including files that the new version changed, added or deleted, and the old version goes on. The update is marked as failed and not tried again until the operator approves it or the owner signs a new one. If the build fails, nothing was touched, and it is marked the same way. A version that passed its trial is not rolled back; since the command looks for an update at every start in automatic mode, even a version that crashes at once is replaced by the owner's next one.
+
+**What an update must contain**, so that the version before it can install it: `apps/worker/install.sh`, which writes the new command to the path in `SCHWARTZ_COMMAND` and changes nothing else that the installed version uses, and a command that accepts `run --trial`.
 
 ## 6. Wire contracts
 
@@ -519,6 +565,25 @@ The request path carries the version of these contracts (`/v2/worker/...`), whic
 | `models` | `runtimeBuilds` (digests it holds) | The model specs of the runtime families its registered builds belong to, each with its download sources and their sizes |
 | `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
+### 6.9 Worker updates
+
+These objects and paths are frozen: a new format gets new paths, and the node goes on serving these.
+
+**Update** (signed by the release key), served at `GET /updates/update.json`:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `"worker-update"` |
+| `commit` | The git commit workers should run |
+| `bundle`, `size` | SHA-256 and size in bytes of a git bundle with the commit as `refs/heads/update`, and all its history |
+| `signedAt` | When the owner signed it, which orders updates (§4.16) |
+| `releaseKey` | The public half of the key that signed it, so that a worker with another pin can say so. It is never trusted for being here |
+| `signature` | Over all other fields |
+
+An update's **id** is the digest of all fields but `signature`. The bundle is at `GET /updates/<bundle>.bundle`, and also at `GET /updates/source.bundle` for a person who installs the worker. A node without an update answers 404.
+
+**Update status** (signed by the machine key), sent to `POST /updates/status` after each check: `kind` `"update-status"`, `node`, `machineKeyId`, `signedAt`, `commit` (the one it runs, or null if unknown), `mode` (`approve` or `automatic`), `state` (`current`, `waiting`, `failed`, `refused` for an update it may not accept, `no-key` if none is pinned), `signature`. It is what the machine says about itself, for its operator and the owner to see. Nothing depends on it.
+
 ## 7. The eval workload
 
 ### 7.1 Content
@@ -558,6 +623,8 @@ The request path carries the version of these contracts (`/v2/worker/...`), whic
 5. The console shows the pending machine: six fingerprint words, hardware summary, platform, attestation tier. The machine's terminal or app window shows six words. They compare and confirm with their passkey.
 6. The worker runs its calibration job. On success it becomes `probation` and listed; the console shows its advertisement and which model specs it can serve and lacks weights for, with the download size of each. The worker downloads weights for specs the operator ticks, verifying digests.
 7. The worker starts polling. The operator can set availability windows or drain it from the console or the app. A drained worker finishes its current ticket and gets no new one until it is resumed.
+
+8. When the owner publishes an update, the console shows it beside each machine it waits for, with the command that shows what changed. The operator reads it on the machine and approves it there (§4.16). The console cannot approve: it belongs to the node.
 
 ### 8.2 Dispatch
 
