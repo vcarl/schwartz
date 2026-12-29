@@ -327,21 +327,24 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
           const post = method === "POST"
           // The owner reads from the places for pushes too: strangers must not hold up a release.
           const kind = owner ? "push" : "read"
-          if (running[kind] >= (kind === "push" ? PUSHERS : READERS))
-            return answer(503, "Too many others are at it. Try again in a minute.", {
-              "retry-after": "60",
-            })
-          // A place is free again once the request is over, or its process: a client who does not
-          // take the answer keeps the request open.
-          let taken = true
+          // Taken in one step with the check. A place is free again once the request is over, or its
+          // process: a client who does not take the answer keeps the request open.
+          let taken = false
           const free = Effect.sync(() => {
             if (taken) running[kind]--
             taken = false
           })
           yield* Effect.acquireRelease(
-            Effect.sync(() => void running[kind]++),
+            Effect.sync(() => {
+              taken = running[kind] < (kind === "push" ? PUSHERS : READERS)
+              if (taken) running[kind]++
+            }),
             () => free,
           )
+          if (!taken)
+            return answer(503, "Too many others are at it. Try again in a minute.", {
+              "retry-after": "60",
+            })
           const body = post && !pushing ? yield* readBody(request) : new Uint8Array()
           const allRead = yield* Deferred.make<void>()
           const breakOff = yield* Deferred.make<void>()

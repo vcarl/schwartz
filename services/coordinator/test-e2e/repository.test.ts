@@ -15,7 +15,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs"
-import { connect, type Socket } from "node:net"
+import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -189,26 +189,19 @@ describe("reading", () => {
       expect((await fetch(`${url()}${path}`)).status, path).toBe(404)
   })
 
-  it("runs only so many git processes at once, and is there again afterwards", async () => {
-    const request = `GET /schwartz.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: x\r\n\r\n`
-    const { port } = new URL(base)
-    const idle: Array<Socket> = Array.from({ length: 40 }, () => {
-      const socket = connect(Number(port), "127.0.0.1").on("error", () => {})
-      socket.write(request)
-      return socket
-    })
-    const answers = await Promise.all(
-      idle.map(
-        (socket) =>
-          new Promise<string>((resolve) =>
-            socket.once("data", (d: Buffer) => resolve(d.toString().split("\r\n")[0] ?? "")),
-          ),
-      ),
-    )
-    for (const socket of idle) socket.destroy()
-    expect(answers.every((a) => a === "HTTP/1.1 200 OK" || a.startsWith("HTTP/1.1 503"))).toBe(true)
-    expect(answers.some((a) => a.startsWith("HTTP/1.1 503"))).toBe(true)
-    // The places are free again.
+  it("gives a place back when git is done", async () => {
+    const refs = `${url()}/info/refs?service=git-upload-pack`
+    const ask = async () => {
+      const response = await fetch(refs)
+      await response.arrayBuffer()
+      return response.status
+    }
+    // Many more than there are places. How many of them meet depends on the machine, so whether the
+    // limit holds is for the next test, whose readers stay.
+    const answers = await Promise.all(Array.from({ length: 40 }, ask))
+    expect(answers.filter((status) => status !== 200 && status !== 503)).toEqual([])
+    expect(answers.filter((status) => status === 200).length).toBeGreaterThanOrEqual(8)
+    await expect.poll(ask, { timeout: 20_000 }).toBe(200)
     expect(await tip()).toMatch(/^[0-9a-f]{64}$/)
   })
 
