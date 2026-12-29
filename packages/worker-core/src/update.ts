@@ -4,6 +4,7 @@
  * if it does not work out. Installing it is the job of the `schwartz-worker` command, on the host.
  */
 
+import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   cpSync,
@@ -216,10 +217,14 @@ const copyHome = (from: string, to: string) => {
     }
 }
 
+/** To the disk, before something that relies on the copies: a power cut could leave them empty. */
+const flush = () => void execFileSync("sync")
+
 /** Keeps the worker's data as it is now, until `restoreHome` or `forgetHome` (SPEC §5.8). */
 export const saveHome = (home: string): void => {
   forgetHome(home)
   copyHome(home, join(home, `${SAVED}.tmp`))
+  flush()
   renameSync(join(home, `${SAVED}.tmp`), join(home, SAVED))
 }
 
@@ -238,6 +243,7 @@ export const restoreHome = (home: string): void => {
   for (const name of readdirSync(home))
     if (!stays(name)) rmSync(join(home, name), { recursive: true, force: true })
   copyHome(saved, home)
+  flush()
   forgetHome(home)
 }
 

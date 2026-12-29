@@ -19,6 +19,7 @@ import {
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { digestBytes, importPrivateKey, signObject, UPDATE_REF } from "@schwartz/contracts"
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest"
 import {
   type Proc,
@@ -278,6 +279,25 @@ describe("approve mode, the default", () => {
     await symlink("flavor.sh", join(repo.dir, "link"))
     await repo.commit("a link", {}, ["link"])
     await expect(publish(repo, key)).rejects.toThrow("plain files")
+
+    // Signed all the same, with another tool.
+    const commit = await repo.git("rev-parse", "HEAD")
+    await repo.git("update-ref", UPDATE_REF, commit)
+    await repo.git("bundle", "create", "--quiet", "bundle", UPDATE_REF)
+    const bytes = await readFile(join(repo.dir, "bundle"))
+    const linked = signObject(importPrivateKey(await readFile(key.file, "utf8")), {
+      kind: "worker-update" as const,
+      commit,
+      bundle: digestBytes(bytes),
+      size: bytes.length,
+      signedAt: new Date().toISOString(),
+      releaseKey: key.releaseKey,
+    })
+    await writeFile(join(s.updateDir, `${linked.bundle}.bundle`), bytes)
+    await writeFile(join(s.updateDir, "update.json"), JSON.stringify(linked))
+    const refused = await judy.command("update", "show")
+    expect(refused.code).toBe(1)
+    expect(refused.stderr).toContain("plain files")
   })
 
   it("keeps the newest time it has seen, and its worker, when its disk fails it", async () => {

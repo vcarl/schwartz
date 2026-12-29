@@ -60,7 +60,7 @@ On Linux with NVIDIA, the `gpu` line must name your GPUs. If it does not, `docke
 ## Join
 
 1. Open your invite, choose a handle and create a passkey.
-2. In the console, press **Add machine**. It shows a command that is good for 10 minutes and works once. Treat it like a password. It is one line that starts with `schwartz-worker enroll` and has only `--name=value` after that; if there is more, do not run it, and tell the owner.
+2. In the console, press **Add machine**. It shows a command that is good for 10 minutes and works once. Treat it like a password. It is one line that starts with `schwartz-worker enroll` and then has only `--coordinator=`, `--coordinator-key=`, `--token=` and perhaps `--release-key=`, whose values hold nothing but letters, digits and `. : / - _`. If you see anything else in it, such as `$`, `;`, `|`, `&`, a quote or a bracket, do not run it: the node may have been taken over. Tell the owner.
 3. Run it on the machine. It runs `doctor` first, then shows six words.
 4. Compare them with the six words in the console. **Confirm only if they are the same, in the same order.** If they differ, someone else used your command: discard that machine and start again.
 

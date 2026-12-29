@@ -130,6 +130,8 @@ unpack() { # <directory>
   # Links and submodules would bring in what no diff shows.
   if grep -qv '^100[67][45][45] blob ' "$1/repo.git/files"; then
     say "The update holds something other than plain files."
+    # Asking again changes nothing.
+    put failed "$id" || true
     return 1
   fi
 }
@@ -330,9 +332,13 @@ show() {
   esac
   fetch || exit 1
   # Control characters, and letters that only look like others, could mislead whoever reads this in a
-  # terminal: only plain ASCII gets through. The locale matters to `cat -v` on a Mac.
-  changes > "$next/changes.raw" && LC_ALL=C cat -v "$next/changes.raw" > "$next/changes" ||
+  # terminal: only plain ASCII gets through. The locale matters to `cat -v` on a Mac. A few bytes can
+  # unpack to a diff that fills the disk, hence the limit: 128 MiB, or 256 where blocks count double.
+  (ulimit -f 262144 && changes > "$next/changes.raw" &&
+    LC_ALL=C cat -v "$next/changes.raw" > "$next/changes") || {
+    rm -f "${next:?}/changes.raw" "${next:?}/changes"
     fail "The update cannot be shown in full, so do not approve it. Tell the node's owner."
+  }
   rm -f "${next:?}/changes.raw"
   page < "$next/changes"
   put shown "$id $at $next_commit $bundle $size"
@@ -380,9 +386,9 @@ trust() { # <key>
     say "This machine already trusts this key."
     return
   fi
+  put key "$1" || fail "The key could not be saved."
   # They are about the other key.
   drop newest failed approved shown
-  put key "$1"
   restart
   say "From now on this machine takes only updates signed with this key. Its words are above, for the owner to confirm."
 }
