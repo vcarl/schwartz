@@ -313,6 +313,9 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 7.1.2
+      vite:
+        specifier: 'catalog:'
+        version: 8.4.4(@types/node@26.6.12)(yaml@2.9.1)
       vitest:
         specifier: 'catalog:'
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(yaml@2.9.1))
@@ -556,6 +559,18 @@ importers:
       yaml:
         specifier: 'catalog:'
         version: 2.9.1
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.12
+      typescript:
+        specifier: 'catalog:'
+        version: 7.1.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(yaml@2.9.1))
+
+  tools/comms:
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

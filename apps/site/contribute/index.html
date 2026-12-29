@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Help build Schwartz</title>
+    <meta name="description" content="Open problems in Schwartz, how to read the code, and how to hear when nodes open." />
+    <link rel="canonical" href="%VITE_ORIGIN%/contribute/" />
+    <meta property="og:title" content="Help build Schwartz" />
+    <meta property="og:description" content="Open problems, how to read the code, and how to hear when nodes open." />
+    <meta property="og:url" content="%VITE_ORIGIN%/contribute/" />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <a class="name" href="/">Schwartz</a>
+      <nav aria-label="Main">
+        <a href="/vision/">Where it's going</a>
+        <a href="/contribute/" aria-current="page">Help build it</a>
+        <a href="https://github.com/vcarl/schwartz">Code</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="intro">
+        <h1>It's early enough for you to change its shape</h1>
+        <p class="lead">
+          Schwartz is a prototype with big questions still open. If one of these is the kind of
+          thing you think about anyway, we'd like to talk.
+        </p>
+      </section>
+
+      <section>
+        <h2>Problems worth your time</h2>
+        <dl class="facts">
+          <dt>Fair comparisons</dt>
+          <dd>
+            Quantization shrinks a model so that it fits in less memory. Changing only that sounds easy, until the chat template or the sampler
+            changes with it. How should a comparison be set up so that its answer means something?
+          </dd>
+          <dt>Knowing which model ran</dt>
+          <dd>
+            A signature shows which key sent a result, not which model produced it. An early
+            experiment with one way of checking found cheats that it would miss. No such check is
+            built.
+          </dd>
+          <dt>Good test questions</dt>
+          <dd>We're looking for test questions that a program can grade, without asking another model.</dd>
+          <dt>Shared ownership</dt>
+          <dd>
+            The plan is for a node, the server that runs one network, to take patches to its code from the people in its network. Who
+            decides what gets in, and how does everyone else check it?
+          </dd>
+        </dl>
+      </section>
+
+      <section>
+        <h2>Start with the code</h2>
+        <p>
+          The <a href="https://github.com/vcarl/schwartz">repository</a> is public. The
+          <a href="https://github.com/vcarl/schwartz/blob/main/README.md">README</a> covers running
+          a node and working on the code, and the
+          <a href="https://github.com/vcarl/schwartz/blob/main/docs/JOIN.md">setup guide</a> covers
+          adding a machine.
+        </p>
+        <p>
+          The <a href="https://github.com/vcarl/schwartz/blob/main/docs/SPEC.md">spec</a> describes
+          the finished system, so it includes parts that don't exist yet.
+          <a href="/vision/#real">Here's what works today.</a>
+        </p>
+        <p>
+          Before writing much, <a href="https://github.com/vcarl/schwartz/issues">open an issue</a>
+          and say what you have in mind.
+        </p>
+      </section>
+
+      <section class="ask">
+        <h2>Have a machine instead?</h2>
+        <p>We're not adding new people yet. Leave an address and we'll write when that changes.</p>
+        <p class="actions">
+          <a class="button" href="%VITE_SIGNUP_URL%">Tell me when nodes open</a>
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Built by Carl Vitullo. The code is public under the
+        <a href="https://github.com/vcarl/schwartz/blob/main/LICENSE">AGPL-3.0</a>.
+      </p>
+    </footer>
+  </body>
+</html>
