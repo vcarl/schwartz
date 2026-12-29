@@ -19,6 +19,11 @@ export const NodeAddress = Schema.Struct({
   coordinatorPublicKey: PublicKey,
 })
 export type NodeAddress = typeof NodeAddress.Type
+const Pairing = Schema.Struct({
+  ...NodeAddress.fields,
+  token: Token,
+  releaseKey: Schema.NullOr(PublicKey),
+})
 
 const pathOf = (home: string) => join(home, "node.json")
 
@@ -53,8 +58,11 @@ export const parsePairing = (args: ReadonlyArray<string>) => {
     coordinatorUrl: value("coordinator"),
     coordinatorPublicKey: value("coordinator-key"),
     token: value("token"),
+    // Absent if the node offers no updates (SPEC §4.16).
+    releaseKey: value("release-key") ?? null,
   }
-  const decode = Schema.decodeUnknownOption(Schema.Struct({ ...NodeAddress.fields, token: Token }))
-  const decoded = decode(pairing)
-  return args.length === 3 && decoded._tag === "Some" ? decoded.value : null
+  const decoded = Schema.decodeUnknownOption(Pairing)(pairing)
+  // Nothing else may be set this way, and above all not the update mode.
+  const expected = pairing.releaseKey === null ? 3 : 4
+  return args.length === expected && decoded._tag === "Some" ? decoded.value : null
 }

@@ -13,6 +13,7 @@ import {
 } from "effect/http-api"
 import {
   AttestationTier,
+  CommitId,
   Count,
   Digest,
   FingerprintWords,
@@ -25,6 +26,8 @@ import {
   Text,
   Timestamp,
   Token,
+  UpdateMode,
+  UpdateState,
   Uuid,
   WorkerId,
 } from "./primitives.ts"
@@ -119,6 +122,15 @@ export const WorkerSummary = Schema.Struct({
       executions: PositiveInt,
       issuedAt: Timestamp,
       leaseExpiresAt: Timestamp,
+    }),
+  ),
+  /** What the machine last said about its updates (SPEC §4.16). Null if it never has. */
+  update: Schema.NullOr(
+    Schema.Struct({
+      commit: Schema.NullOr(CommitId),
+      mode: UpdateMode,
+      state: UpdateState,
+      signedAt: Timestamp,
     }),
   ),
   /** Tickets that ended in the last 30 days. */

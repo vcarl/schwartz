@@ -6,7 +6,7 @@ To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md).
 
 ## Run a node
 
-A node is the coordinator, the verifier, Postgres and an S3-compatible store. The coordinator serves the console and the workers' API over plain HTTP on one local port. An HTTPS proxy goes in front of it.
+A node is the coordinator, the verifier, Postgres, an S3-compatible store and a git repository with the code it runs. The coordinator serves the console, the workers' API and the repository over plain HTTP on one local port. An HTTPS proxy goes in front of it.
 
 ### Settings
 
@@ -23,16 +23,22 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 | `PUBLIC_URL` | coordinator | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
 | `TRUSTED_PROXY` | coordinator | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
 | `CONSOLE_DIR` | coordinator | The console's build, `apps/console/dist`. Without it only the API is served. |
+| `RELEASE_KEY` | coordinator | The public half of your release key, `releaseKey` in what `keygen` prints: [Worker updates](#worker-updates). The node offers only releases signed with it, and gives it to new workers. Without it, it does neither. |
+| `REPOSITORY_DIR` | coordinator | The node's git repository, which `repository create` makes: [The node's code](#the-nodes-code). Needs git on the node. Without it the node hosts no code and offers its workers no updates. |
 | `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
 | `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
 | `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
 
 ### First start
 
+In a clone of this repository or a fork, that you have read or otherwise decided to trust, with the Node version in `.node-version`, pnpm, and the settings above in the shell's environment:
+
 ```sh
+pnpm install
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts keygen
 node services/coordinator/src/main.ts migrate
+node services/coordinator/src/main.ts repository create .    # the node's own copy of this code
 node services/coordinator/src/main.ts serve
 node services/coordinator/src/main.ts invite --role owner    # in another terminal; open the link it prints
 ```
@@ -68,13 +74,109 @@ node services/coordinator/src/main.ts job show <jobId>                          
 - **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it.
 - If no worker can take a new job, `job add` warns and says why. The console's Jobs page and `job show` say the same for as long as it waits.
 
-### Update a node
+### The node's code
 
-Back up Postgres first. Stop `serve` and the verifier, update the checkout, then:
+A node keeps its code itself, in one git repository, and hosts it at `<ORIGIN>/schwartz.git`. Anyone who can reach the node can clone it with its whole history, so **push no commit with a secret anywhere in its history**. Only you can push.
+
+**A new node** has its repository from [First start](#first-start). Go on with the push token.
+
+**No host is trusted for code**, neither the node, GitHub nor a mirror. They only carry it. What you trust is your own copy, on your own computer, with code that you have accepted. Where that first copy came from is your decision and rests on your own review, not on the site. Whatever you fetch later, from anywhere, compare by its **full** commit id with one that you learned elsewhere, or read what changed, before you run any of it. `pnpm install` runs it too.
+
+**A node that runs a version from before this feature** gets a repository like this. First make the [release key](#worker-updates) on your own computer. In your copy there, with the version checked out that the node should run, `git rev-parse HEAD` prints its full commit id. Below, put it in place of `FULL_COMMIT_ID`, and the public key in place of `PUBLIC_KEY`. Back up Postgres, and stop `serve` and the verifier. Then on the node, in the checkout it runs from, with the node's settings in the shell's environment:
+
+```sh
+export RELEASE_KEY=PUBLIC_KEY REPOSITORY_DIR="$HOME/schwartz.git" &&
+git fetch origin &&
+git checkout --detach FULL_COMMIT_ID &&
+pnpm install &&
+pnpm --filter @schwartz/console build &&
+node services/coordinator/src/main.ts migrate &&
+node services/coordinator/src/main.ts repository create . &&
+node services/coordinator/src/main.ts repository token
+```
+
+It does not matter whom `origin` belongs to: git gives you the commit with that id, or everything stops there. `REPOSITORY_DIR` is outside the checkout. Add it and `RELEASE_KEY` to the settings of `serve`, then start both services again. If `create` says that the checkout has only part of the history, run `git fetch --unshallow origin` and repeat it.
+
+- **`repository create <from>`** copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`. Instead of `.` it takes the address of a repository, but then you trust its host for what it sends: compare the `commit` it prints with your own copy. `REPOSITORY_DIR` cannot be a mounted volume itself: name a directory inside it.
+- **`repository token`** prints the push token, once. Keep it in your password manager. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything, nor choose what a clone gets.
+
+**On your own computer**, which is where you push and release from, use the copy you have. It needs [Node.js](https://nodejs.org) in the version that `.node-version` names, and pnpm (`npm install -g pnpm`). In it, once:
 
 ```sh
 pnpm install
-pnpm --filter @schwartz/console build
+git remote add node https://owner@node.example.org/schwartz.git
+```
+
+The remote is there to push to. After a commit, `git push node main` sends it, and git asks for a password: the push token. Do not pull from it: whoever takes over the node or steals the push token can add commits there, and the next command in this copy could hand them your release key. The same goes for a copy cloned from the node.
+
+A push can write branches and releases, and no branch can be deleted or rewritten by one. Tags are refused: if you have set `push.followTags`, use `git push --no-follow-tags node main`. To begin again with another history, stop `serve`, move the repository away and run `repository create`. Back it up with Postgres: a copy of the directory, or `git clone --mirror`.
+
+### Worker updates
+
+Pushing code changes no worker. Workers run what you **release**: a commit that you signed with a key the node does not have. Whoever takes over the node can then neither change the code nor sign other code. So make the key and the releases on a machine that is **not the node**.
+
+**Once, make the release key**, in your own copy on your own computer:
+
+```sh
+node tools/update/src/main.ts keygen ~/schwartz-release.key
+```
+
+This prints the public key and its twelve words. Set the public key as `RELEASE_KEY` on the node. Store the file in your password manager as a document, then delete it. With 1Password:
+
+```sh
+op document create ~/schwartz-release.key --title "schwartz release key"
+rm ~/schwartz-release.key
+```
+
+With a password manager that only works in the browser or as an app, copy the whole file into a **secure note**, not into a password field: it has several lines, and all of them count. Then delete the file.
+
+Never copy it to the node, and never paste it into a web page other than your password manager, the node's console included. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
+
+**For each release:**
+
+1. If the new version changes the node too, update that first: [Update a node](#update-a-node).
+2. On your own computer, check out what the workers should run, and release it. The key goes from the password manager to the command, and into no file:
+
+   ```sh
+   op document get "schwartz release key" | node tools/update/src/main.ts release node --key -
+   ```
+
+   From a secure note, copy its whole text and hand over the clipboard, then clear that. On a Mac:
+
+   ```sh
+   pbpaste | node tools/update/src/main.ts release node --key -
+   pbcopy < /dev/null
+   ```
+
+   Turn off clipboard history and sync first (in Windows under Settings, System, Clipboard; on a Mac, Handoff and any clipboard app): they keep the key after you clear it. A password manager with a command-line tool avoids the clipboard.
+
+   Under WSL2, where Windows has the clipboard:
+
+   ```sh
+   powershell.exe -NoProfile -Command Get-Clipboard | node tools/update/src/main.ts release node --key -
+   powershell.exe -NoProfile -Command 'Set-Clipboard $null'
+   ```
+
+   `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does; if you mistype it, run the command again. It fails if the node does not offer the result, and warns if the node's `main` has commits that yours does not.
+3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them the commit that the node was set up with, for which `git rev-parse --short=20 <commit>` prints the characters in your copy.
+
+Workers ask every 10 minutes. Nothing has to be copied to the node or restarted there.
+
+- **Other runtime builds** in the new version need a `runtime add` each. `schwartz-worker doctor` on an updated machine prints the digest.
+- **Partners approve** each update on their machine. The console's Machines page shows which ones wait, or undid an update. Before a change that old workers cannot follow, give them time: a machine that has not updated gets no work.
+- **Your own machines:** `schwartz-worker update mode automatic`, on the machine.
+- **To go back,** release the earlier commit again: `release node --key - <commit>`. Every machine then asks its operator, in automatic mode too, because the update does not contain what the machine runs. To avoid that, undo the change with `git revert` and release that. A machine also asks when you move it to a fork. To make machines retry one that failed, release it again too. To offer none at all, `git push node :refs/schwartz/release`.
+- **Lost or stolen key:** make another, set it as `RELEASE_KEY` on the node, restart `serve`, release with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once: with the key and the node together, a thief can run code on every machine in automatic mode.
+
+### Update a node
+
+Back up Postgres and `REPOSITORY_DIR` first. In your own copy, with the new version checked out, `git push node HEAD:main` sends it and `git rev-parse HEAD` prints its full commit id. Stop `serve` and the verifier. Then, in the checkout that the node runs from, with the node's settings in the shell's environment, put that id in place of `FULL_COMMIT_ID`. Never check out `main` itself: someone else may have added to it. A node from before it had a repository does [this](#the-nodes-code) instead, once.
+
+```sh
+git fetch "$REPOSITORY_DIR" main &&
+git checkout --detach FULL_COMMIT_ID &&
+pnpm install &&
+pnpm --filter @schwartz/console build &&
 node services/coordinator/src/main.ts migrate
 ```
 
@@ -87,7 +189,7 @@ Start both again. After the update that moved the token limit to the job (`/v2/w
 
 ### Behind a proxy
 
-The proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. [Caddy](https://caddyserver.com) does all three as it comes, and gets the certificates:
+The proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. For pushes to the node's repository it must also allow a request of up to 512 MiB, or as large as your history is (nginx stops at 1 MB unless `client_max_body_size` says more). [Caddy](https://caddyserver.com) does all of it as it comes, and gets the certificates:
 
 ```
 node.example.org {

@@ -10,6 +10,7 @@ import {
   SchwartzApi,
   type Ticket,
   TicketNotLive,
+  UpdatesApi,
   verifyObject,
 } from "@schwartz/contracts"
 import { WorkerRow } from "@schwartz/db-schema"
@@ -22,6 +23,7 @@ import { layerConsole } from "./console.ts"
 import { checkFresh, enrollmentStatus, requestEnrollment } from "./enrollment.ts"
 import { boundsOf, finalize, Intake } from "./intake.ts"
 import { iso, now, Site } from "./node.ts"
+import { layerRepository } from "./repository.ts"
 import { rowsOf } from "./sql.ts"
 import {
   heartbeat,
@@ -32,10 +34,11 @@ import {
   sweep,
   ticketFor,
 } from "./tickets.ts"
+import { layerUpdates, Updates } from "./updates.ts"
 import { Watchers } from "./views.ts"
 
 /** The worker whose enrolled, unrevoked key signed this request, for this node, now. */
-const authenticate = Effect.fnUntraced(function* (request: {
+const identify = Effect.fnUntraced(function* (request: {
   readonly node: string
   readonly machineKeyId: string
   readonly signedAt: string
@@ -51,6 +54,13 @@ const authenticate = Effect.fnUntraced(function* (request: {
     return yield* refuse("bad-signature")
   if (worker.revokedAt !== null) return yield* refuse("revoked-key")
   yield* checkFresh(request)
+  return worker
+})
+
+/** The same, for a request that shows that the worker is there to work. */
+const authenticate = Effect.fnUntraced(function* (request: Parameters<typeof identify>[0]) {
+  const sql = yield* SqlClient.SqlClient
+  const worker = yield* identify(request)
   // Passes over a worker whose row is locked: its transaction may last, and the next request is near.
   yield* sql`UPDATE workers SET last_seen_at = ${iso(yield* now)}
     WHERE id = (SELECT id FROM workers WHERE id = ${worker.id} FOR UPDATE SKIP LOCKED)`
@@ -135,6 +145,17 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
     ),
 )
 
+const UpdateHandlers = HttpApiBuilder.group(UpdatesApi, "updates", (handlers) =>
+  handlers.handle("status", ({ payload }) =>
+    Effect.gen(function* () {
+      const worker = yield* identify(payload)
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`UPDATE workers SET update_status = ${JSON.stringify(payload)}::jsonb
+        WHERE id = ${worker.id}`
+    }).pipe(answer),
+  ),
+)
+
 /**
  * What a worker from before the contracts changed gets, whatever it asks (SPEC §6.8). Its own words
  * for this reason are "The node refuses our requests (bad-signature). Update the worker". An
@@ -166,14 +187,17 @@ export const layerServer = Layer.merge(
   HttpRouter.serve(
     Layer.mergeAll(
       HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)),
+      HttpApiBuilder.layer(UpdatesApi).pipe(Layer.provide(UpdateHandlers)),
       OldWorkers,
+      layerUpdates,
+      Layer.unwrap(Effect.map(Updates, ({ refresh }) => layerRepository(refresh))),
       layerConsole,
     ),
     { disableListenLog: true },
   ),
   Sweeper,
 ).pipe(
-  Layer.provide([Intake.layer, RateLimit.layer, Watchers.layer, Site.layer]),
+  Layer.provide([Intake.layer, RateLimit.layer, Watchers.layer, Site.layer, Updates.layer]),
   Layer.provideMerge(
     NodeHttpServer.layerConfig(() => createServer(), {
       host: Config.NonEmptyString("HOST").pipe(Config.withDefault("127.0.0.1")),

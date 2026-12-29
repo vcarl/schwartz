@@ -1,0 +1,17 @@
+{
+  "name": "@schwartz/tool-update",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Signs worker updates and pushes them to the node, from a machine that is not the node (SPEC §4.16).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@schwartz/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

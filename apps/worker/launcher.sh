@@ -1,0 +1,530 @@
+# The `schwartz-worker` command (docs/SPEC.md §5.8). install.sh writes the settings above this line.
+#
+# It runs on the host and starts the worker's program, on Linux in a container. It also updates the
+# worker, because the program cannot: its container has no access to the host, and what decides about
+# updates is kept in $data/update, out of its reach. Nothing that the program says is believed there
+# but for one thing: `offer` and `bundle`, which run in a container that can write nothing, check the
+# node's update against the pinned release key.
+set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_EXTERNAL_DIFF GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+
+settings="${data:?}/update"
+versions="${data:?}/versions"
+trial_name=schwartz-worker-trial
+
+say() { echo "$1" >&2; }
+fail() {
+  say "$1"
+  exit 1
+}
+short() { printf %.12s "$1"; }
+# Where a setting is kept. What was accepted, approved or tried belongs to the pinned key, so pinning
+# another one leaves all of it behind in one step.
+where() {
+  case $1 in
+    newest | failed | held | approved | shown) echo "$settings/$key/$1" ;;
+    *) echo "$settings/$1" ;;
+  esac
+}
+get() { cat "$(where "$1")" 2> /dev/null || true; }
+# All or nothing: a full disk must not leave an empty pin or an empty time.
+put() {
+  place=$(where "$1")
+  mkdir -p "${place%/*}" && printf '%s\n' "$2" > "$place.tmp" && mv "$place.tmp" "$place"
+}
+drop() {
+  place=$(where "$1")
+  rm -f "${place:?}"
+}
+
+# The mark first: whatever is changed after it was read ends the worker that starts now.
+RESTART_SEEN=$(get restart)
+# Read once, so that what begins under one key or mode does not end under another (SPEC §4.16).
+key=$(get key)
+mode=$(get mode)
+
+# call <exec or nothing> <rw or ro: the worker's data> <arguments of the program>...
+# shellcheck disable=SC2086 # some are lists, or nothing
+call() {
+  how=$1
+  access=$2
+  shift 2
+  RELEASE_KEY=$key
+  UPDATE_MODE=$mode
+  UPDATE_NEWEST=$(get newest)
+  UPDATE_FAILED=$(get failed)
+  UPDATE_HELD=$(get held)
+  # Another version may have what this one lacked.
+  case $UPDATE_HELD in *" $commit") UPDATE_HELD=${UPDATE_HELD%% *} ;; *) UPDATE_HELD='' ;; esac
+  WORKER_COMMIT=$commit
+  export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED UPDATE_HELD WORKER_COMMIT
+  if [ -z "$engine" ]; then
+    $how "$node" "$root/apps/worker/src/main.ts" "$@"
+    return
+  fi
+  # No terminal is attached, so that JSON on stdout and messages on stderr stay apart. The worker
+  # writes only to its volume.
+  extra=$gpus
+  [ "$access" = rw ] || extra=''
+  [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name"
+  $how "$engine" run --rm --init --interactive $extra \
+    --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
+    --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env UPDATE_HELD \
+    --env WORKER_COMMIT \
+    --volume "schwartz-worker:/data:$access" --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges --log-driver none \
+    "$image" "$@"
+}
+
+# The commands that take a file, on Linux: that file is mounted under /host, read-only. The container
+# sees nothing else of the host.
+with_file() { # <file> <command>...
+  file=$1
+  shift
+  [ -e "$file" ] || fail "There is no $file here."
+  dir=$(CDPATH='' cd -- "$(dirname -- "$file")" && pwd)
+  name=$(basename -- "$file")
+  case $dir$name in
+    *[,\"]*) fail "Rename the file first: its path has a comma or a quote." ;;
+  esac
+  command=$*
+  # A split model is named by its first file; the others go with it.
+  part=${name%-00001-of-[0-9][0-9][0-9][0-9][0-9].gguf}
+  set --
+  if [ "$part" = "$name" ]; then
+    set -- --mount "type=bind,src=$dir/$name,dst=/host/$name,readonly"
+  else
+    for each in "$dir/$part"-[0-9][0-9][0-9][0-9][0-9]"${name#"$part"-00001}"; do
+      set -- "$@" --mount "type=bind,src=$each,dst=/host/${each##*/},readonly"
+    done
+  fi
+  # label=disable: without it, SELinux hides the mounted file from the container.
+  # shellcheck disable=SC2086 # the command is one or two plain words
+  exec "$engine" run --rm --init "$@" \
+    --volume schwartz-worker:/data --read-only --tmpfs /tmp --network none \
+    --cap-drop ALL --security-opt no-new-privileges --security-opt label=disable --log-driver none \
+    "$image" $command "/host/$name"
+}
+
+# --- Updates ---
+
+# Git, with no hooks and none of the user's own settings, which could name programs to run.
+git_() {
+  HOME="$settings" XDG_CONFIG_HOME="$settings" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+    -c protocol.allow=never -c protocol.file.allow=always "$@"
+}
+
+describe() { # <state> <id> <signed at> <commit> <bundle> <size>
+  state=$1 id=${2:-} at=${3:-} next_commit=${4:-} bundle=${5:-} size=${6:-}
+  next="$versions/${id:-none}"
+}
+
+# Remembers the update's time, unless a later one is known already.
+accept() {
+  known=$(get newest)
+  [ "$(printf '%s\n' "$at" "${known%% *}" | LC_ALL=C sort | tail -n 1)" != "$at" ] || put newest "$at $id"
+}
+
+# What the node offers, checked. Fails if the node does not answer; says itself what is wrong.
+ask() {
+  line=$(call '' ro offer) || return 1
+  # shellcheck disable=SC2086 # it is a list
+  describe $line
+  [ "$state" != current ] || accept
+}
+
+unpack() { # <directory>
+  format=sha1
+  [ ${#next_commit} -eq 40 ] || format=sha256
+  call '' ro bundle "$bundle" "$size" > "$1/bundle" &&
+    git_ init --quiet --bare --template= --object-format=$format "$1/repo.git" &&
+    mkdir -p "$1/repo.git/info" &&
+    # Over the update's own .gitattributes, so that git changes nothing on the way to the disk; `build`
+    # checks that. `diff` comes first because the last one wins, and the update could define a macro
+    # of that name.
+    echo '* diff -text -eol -crlf -ident -filter -working-tree-encoding' > "$1/repo.git/info/attributes" &&
+    git_ --git-dir="$1/repo.git" -c transfer.fsckObjects=true \
+      fetch --quiet --no-tags "$1/bundle" '+refs/heads/update:refs/heads/update' &&
+    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] &&
+    git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files" || return 1
+  # Links and submodules would bring in what no diff shows.
+  if grep -qv '^100[67][45][45] blob ' "$1/repo.git/files"; then
+    say "The update holds something other than plain files."
+    # Asking again changes nothing.
+    put failed "$id" || true
+    return 1
+  fi
+}
+
+# Checks the update out beside this version and installs it there. What is on the disk must be, byte
+# for byte, what the commit holds and `show` printed.
+build() {
+  rm -rf "${next:?}/src" "${next:?}/schwartz-worker" && mkdir "$next/src" &&
+    git_ --git-dir="$next/repo.git" --work-tree="$next/src" checkout --quiet --force update -- . &&
+    sed 's/^[^ ]* blob \([0-9a-f]*\).*/\1/' "$next/repo.git/files" > "$next/wanted" &&
+    (cd "$next/src" && cut -f 2- "$next/repo.git/files" |
+      git_ --git-dir="$next/repo.git" hash-object --no-filters --stdin-paths) > "$next/found" &&
+    cmp "$next/wanted" "$next/found" || return 1
+  # shellcheck disable=SC2086 # the variant is one word or none
+  PATH="$path" SCHWARTZ_COMMAND="$new" SCHWARTZ_COMMIT="$next_commit" SCHWARTZ_UPDATE="$id" \
+    SCHWARTZ_REPO="$next/repo.git" sh "$next/src/apps/worker/install.sh" $variant < /dev/null
+}
+
+# Gets the update into a repository of its own. Runs nothing of it.
+fetch() {
+  if [ ! -d "$next/repo.git" ]; then
+    command -v git > /dev/null || {
+      say "Install git first: it reads the update."
+      return 1
+    }
+    mkdir -p "$next" && work=$(mktemp -d "$next/new.XXXXXX") || return 1
+    if unpack "$work" && mv "$work/repo.git" "$next/repo.git"; then
+      rm -rf "${work:?}"
+    else
+      rm -rf "${work:?}"
+      say "The update could not be fetched. This machine keeps the version it has."
+      return 1
+    fi
+  fi
+  accept
+}
+
+# Whether the update's own history has the commit that this machine runs.
+forward() {
+  [ -n "$commit" ] &&
+    git_ --git-dir="$next/repo.git" merge-base --is-ancestor "$commit" update 2> /dev/null
+}
+not_forward="The update does not contain what this machine runs: it goes back, or comes from a fork."
+
+# Whether what allowed this installation still stands.
+allowed() {
+  [ "$(get key)" = "$key" ] || return 1
+  if [ "$state" = approved ]; then
+    case $(get approved) in "$id "*) ;; *) return 1 ;; esac
+  else
+    [ "$(get mode)" = automatic ]
+  fi
+}
+
+give_up() {
+  say "The release key or the mode of this machine was changed meanwhile, so update $(short "$id") is not installed."
+  exec "$self" run
+}
+
+# Puts the worker's data back as it was before the trial of an update.
+undo() { # <id>
+  [ -z "$engine" ] || "$engine" rm -f "$trial_name" > /dev/null 2>&1 || true
+  call '' rw home restore ||
+    fail "The worker's data could not be put back as it was before the update. Start the worker again to retry."
+  drop trial
+}
+
+# Not tried again until the operator approves it anew, or the owner signs another.
+mark_failed() { # <id>
+  put failed "$1" || true
+  handled "$1"
+}
+
+# Ends the approval of this update. There may be one of another by now.
+handled() { # <id>
+  case $(get approved) in "$1 "*) drop approved ;; esac
+}
+
+# Whether $pid ends within so many seconds.
+ended() { # <seconds>
+  left=$1
+  while kill -0 "$pid" 2> /dev/null; do
+    [ "$left" -gt 0 ] || return 1
+    sleep 1
+    left=$((left - 1))
+  done
+}
+
+# Runs a command for at most so many seconds, then ends it.
+limited() { # <seconds> <command>...
+  limit=$1
+  shift
+  "$@" < /dev/null >&2 &
+  pid=$!
+  trap 'kill "$pid" 2> /dev/null; exit 1' TERM INT HUP
+  passed=no
+  if ended "$limit"; then
+    if wait "$pid"; then passed=yes; fi
+  else
+    say "It took too long."
+    kill "$pid" 2> /dev/null || true
+    ended 20 || kill -KILL "$pid" 2> /dev/null || true
+    wait "$pid" 2> /dev/null || true
+  fi
+  trap - TERM INT HUP
+  [ "$passed" = yes ]
+}
+
+# Builds the update beside this version, tries it, and becomes it. Comes back if that fails.
+# ponytail: takes for granted that nobody starts a second worker meanwhile. That one would call the
+# trial interrupted and undo it; if it ever matters, lock $settings.
+install_update() {
+  fetch || return 0
+  new="$next/schwartz-worker"
+  if [ ! -x "$new" ]; then
+    say "Installing update $(short "$id"), commit $next_commit..."
+    build >&2 || {
+      mark_failed "$id"
+      say "Update $(short "$id") could not be built. This machine keeps the version it has."
+      return 0
+    }
+  fi
+  allowed || give_up
+  saved=0
+  call '' rw home save || saved=$?
+  if [ "$saved" = 2 ]; then
+    mark_failed "$id"
+    if [ -n "$engine" ]; then
+      again="\`$engine volume rm schwartz-worker\`"
+    else
+      again="\`rm -r '$data/home'\`"
+    fi
+    say "Update $(short "$id") was not tried, because the worker's data could not be copied first; the line above says why. If the disk is full, make room. If not, something spoiled the data. Begin again without it: stop the worker, run $again, then join again with a new command from the console. Models are downloaded again. Then approve the update again."
+    return 0
+  fi
+  # Another worker uses the data.
+  [ "$saved" = 0 ] || return 0
+  # Flushed: a power cut must not keep what the trial did and lose the mark that undoes it.
+  put trial "$id" && sync || return 0
+  say "Trying update $(short "$id")..."
+  if limited "${TRIAL_SECONDS:-300}" "$new" run --trial; then
+    cp "$new" "$self.tmp"
+    sync
+    if ! allowed; then
+      rm -f "${self:?}.tmp"
+      undo "$id"
+      give_up
+    fi
+    mv "$self.tmp" "$self"
+    say "Updated to commit $next_commit."
+    clean
+    exec "$self" run
+  fi
+  undo "$id"
+  allowed || give_up
+  mark_failed "$id"
+  say "Update $(short "$id") did not work on this machine and was undone. It goes on with the version it had."
+  # One approved meanwhile, or another mode. What asked for a restart may have gone with the data that
+  # was put back.
+  if [ -n "$(get approved)" ] || [ "$(get mode)" != "$mode" ]; then exec "$self" run; fi
+}
+
+# Deletes every version but the new one, the one before it, and the one the operator read last.
+clean() {
+  last_shown=$(get shown)
+  for each in "$versions"/*; do
+    old=${each##*/}
+    case $old in
+      "$id" | "${update:-none}" | "${last_shown%% *}") continue ;;
+    esac
+    [ -z "$engine" ] || "$engine" image rm "schwartz-worker:$(short "$old")" > /dev/null 2>&1 || true
+    rm -rf "${versions:?}/${old:?}"
+  done
+}
+
+# Finishes what an earlier start began: a trial that this version passed, or one that was cut short.
+settle() {
+  tried=$(get trial)
+  [ -n "$tried" ] || return 0
+  if [ "$tried" = "$update" ]; then
+    call '' rw home forget && handled "$tried" && drop trial
+  else
+    undo "$tried"
+    mark_failed "$tried"
+    say "Update $(short "$tried") was interrupted while it was tried, and was undone."
+  fi
+}
+
+# Whether there is an update to install now.
+due() {
+  approved=$(get approved)
+  if [ -n "$approved" ]; then
+    # shellcheck disable=SC2086 # it is a list
+    describe approved $approved
+    return
+  fi
+  [ "$mode" = automatic ] && ask && [ "$state" = waiting ] &&
+    [ "$(get held)" != "$id $commit" ] && fetch || return 1
+  forward && return
+  put held "$id $commit" || true
+  say "$not_forward So it waits for your approval, in automatic mode too: schwartz-worker update show"
+  return 1
+}
+
+run() {
+  # Approvals from now on are for the next start.
+  export RESTART_SEEN
+  settle
+  if due; then install_update; fi
+  call exec rw run
+}
+
+page() {
+  if [ -t 1 ] && command -v less > /dev/null; then LESS='' LESSOPEN='' LESSSECURE=1 less; else cat; fi
+}
+
+# Git in the update's repository, which also finds what is only in the one this machine runs from.
+in_update() {
+  GIT_ALTERNATE_OBJECT_DIRECTORIES=${repo:+$repo/objects} git_ --git-dir="$next/repo.git" "$@"
+}
+
+# Everything the update changes. Fails if git cannot show all of it.
+changes() {
+  echo "Update $id"
+  echo "signed at $at, commit $next_commit"
+  forward || echo "$not_forward It is installed only if you approve it, in automatic mode too."
+  old=$commit
+  if [ -z "$old" ] || ! in_update cat-file -e "$old^{commit}" 2> /dev/null; then
+    echo "What this machine runs now is not in a repository here, so this is all of the source."
+    # The empty tree.
+    old=$(git_ --git-dir="$next/repo.git" hash-object -t tree /dev/null) || return 1
+    range=update
+  else
+    echo "from commit $old, which this machine runs now"
+    if in_update merge-base --is-ancestor update "$old"; then
+      echo "This goes BACK to an earlier commit."
+    fi
+    range="$old..update"
+  fi
+  echo
+  in_update log --no-color --no-show-signature --date=short --format='%h %ad %an: %s' "$range" &&
+    echo &&
+    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --stat=400 "$old" update &&
+    echo &&
+    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --text "$old" update
+}
+
+show() {
+  ask || exit 1
+  case $state in
+    waiting | failed) ;;
+    *) fail "There is no update to show." ;;
+  esac
+  fetch || exit 1
+  # Control characters, and letters that only look like others, could mislead whoever reads this in a
+  # terminal: only plain ASCII gets through. The locale matters to `cat -v` on a Mac. A few bytes can
+  # unpack to a diff that fills the disk, hence the limit: 128 MiB, or 256 where blocks count double.
+  (ulimit -f 262144 && changes > "$next/changes.raw" &&
+    LC_ALL=C cat -v "$next/changes.raw" > "$next/changes") || {
+    rm -f "${next:?}/changes.raw" "${next:?}/changes"
+    fail "The update cannot be shown in full, so do not approve it. Tell the node's owner."
+  }
+  rm -f "${next:?}/changes.raw"
+  page < "$next/changes"
+  put shown "$id $at $next_commit $bundle $size"
+  say ""
+  say "If you agree with all of it: schwartz-worker update approve $(short "$id")"
+  say "None of it has run. This text is in $next/changes, and the files in the git repository $next/repo.git."
+}
+
+# The running worker ends after its job, and the service manager starts this command again.
+# The mark is new each time; `run` hands over the last one it knew.
+restart() {
+  put restart "$(date +%s)-$$" && call '' rw restart "$(get restart)" ||
+    say "Restart the worker for this to take effect."
+}
+
+approve() { # <id>
+  [ ${#1} -ge 12 ] || fail "Give at least 12 characters of the id."
+  shown=$(get shown)
+  case $shown in
+    "$1"*) ;;
+    *) fail "That is not the update you were shown last. Read it first: schwartz-worker update show" ;;
+  esac
+  # shellcheck disable=SC2086 # it is a list
+  describe approved $shown
+  [ -d "$next/repo.git" ] || fail "Its files are gone. Read it again: schwartz-worker update show"
+  if [ "$(get failed)" = "$id" ]; then
+    drop failed
+    rm -rf "${next:?}/src" "${next:?}/schwartz-worker"
+  fi
+  put approved "$shown"
+  restart
+  say "Approved. The worker finishes its job, then installs update $(short "$id"). If it is not running, it does so when you start it."
+}
+
+set_mode() { # <mode>
+  case $1 in
+    approve) text="Updates wait for your approval." ;;
+    automatic) text="From now on this machine installs every update signed with its release key, without asking. Whoever holds that key can run anything here with your rights." ;;
+    *) fail "The mode is approve or automatic." ;;
+  esac
+  put mode "$1"
+  mode=$1
+  restart
+  say "$text"
+}
+
+trust() { # <key>
+  call '' ro release-key "$1" || exit 1
+  if [ "$key" = "$1" ]; then
+    # Repeated, perhaps because it was stopped before it told the running worker.
+    restart
+    say "This machine already trusts this key."
+    return
+  fi
+  # From an earlier time, if this key was trusted before.
+  rm -f "${settings:?}/$1/approved" "${settings:?}/$1/shown"
+  put key "$1" || fail "The key could not be saved."
+  key=$1
+  restart
+  say "From now on this machine takes only updates signed with this key. Its words are above, for the owner to confirm."
+}
+
+status() {
+  say "This machine runs ${commit:-a version of an unknown commit}."
+  if [ "$mode" = automatic ]; then
+    say "Updates are installed without asking, if they contain the version this machine runs."
+  else
+    say "Updates wait for your approval."
+  fi
+  if [ -n "$key" ]; then
+    say "It takes updates signed with the release key that has these words:"
+    call '' ro release-key "$key"
+  fi
+  ask || exit 1
+  case $state in
+    nothing) say "The node offers no update." ;;
+    current) say "The node offers no other version. Nothing to do." ;;
+  esac
+}
+
+join() {
+  offered=''
+  for each in "$@"; do
+    case $each in --release-key=*) offered=${each#*=} ;; esac
+  done
+  pinned=$key
+  if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
+    fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message, whether they changed it. If they did, run \`schwartz-worker update trust <key>\` with the key they give you, then this command again."
+  fi
+  call '' rw "$@"
+  if [ -z "$pinned" ] && [ -n "$offered" ]; then put key "$offered"; fi
+}
+
+case "${1:-} ${2:-}" in
+  'run ') run ;;
+  'enroll '*) join "$@" ;;
+  'update ') status ;;
+  'update show') show ;;
+  'update approve') approve "${3:-}" ;;
+  'update mode') set_mode "${3:-}" ;;
+  'update trust') trust "${3:-}" ;;
+  'update '*) fail "usage: schwartz-worker update [show | approve <id> | mode approve|automatic | trust <key>]" ;;
+  'weights add' | 'model add')
+    if [ -n "$engine" ] && [ $# -eq 3 ]; then with_file "$3" "$1" "$2"; fi
+    call exec rw "$@"
+    ;;
+  'inspect '*)
+    if [ -n "$engine" ] && [ $# -eq 2 ]; then with_file "$2" "$1"; fi
+    call exec rw "$@"
+    ;;
+  *) call exec rw "$@" ;;
+esac

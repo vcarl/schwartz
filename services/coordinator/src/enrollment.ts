@@ -27,6 +27,7 @@ import { appendLog } from "./log.ts"
 import { CoordinatorKey, iso, now, Site } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 import { newToken, shaOf } from "./token.ts"
+import { Updates } from "./updates.ts"
 import { type Assertion, passkeyOptions, verifyAssertion } from "./webauthn.ts"
 
 /** How long a token may be used, and then how long the operator has to confirm. */
@@ -93,7 +94,12 @@ export const createEnrollmentToken = Effect.fnUntraced(function* (operatorId: st
     createdAt: iso(at),
     expiresAt,
   })}`
-  const pairing = { coordinatorUrl: publicUrl.origin, coordinatorPublicKey: publicKey, token }
+  const pairing = {
+    coordinatorUrl: publicUrl.origin,
+    coordinatorPublicKey: publicKey,
+    token,
+    releaseKey: (yield* Updates).releaseKey,
+  }
   return { command: `schwartz-worker ${enrollArguments(pairing)}`, expiresAt }
 })
 

@@ -33,6 +33,14 @@ import {
   Untrusted,
   verifyAssignment,
 } from "./ticket.ts"
+import {
+  askForUpdate,
+  describeOffer,
+  installsItself,
+  reportedState,
+  restartAsked,
+  type UpdateSettings,
+} from "./update.ts"
 import { knownModelSpecs, knownSources, saveSources, storageHostPath } from "./weights.ts"
 
 export interface WorkerConfig {
@@ -46,6 +54,13 @@ export interface WorkerConfig {
   readonly pollSeconds: number
   /** For tests of resume: abort the process after it has run this many executions. 0 = never. */
   readonly crashAfter: number
+  readonly updates: UpdateSettings
+  /** How often to ask the node for an update (SPEC §5.8). */
+  readonly updateSeconds: number
+  /** The last request to restart that the command knew of when it started us. */
+  readonly restartSeen: string
+  /** An update's trial: stop at the first answered poll, and accept no ticket (SPEC §5.8). */
+  readonly trial: boolean
 }
 
 /** What happened to one ticket. */
@@ -252,7 +267,7 @@ const refusalAdvice = Effect.fnUntraced(function* (
       return `The node refuses our requests because ${known}: ${FIX_CLOCK}.`
     }
     default:
-      return `The node refuses our requests (${reason}). Update the worker; if that does not help, ask the node's owner.`
+      return `The node refuses our requests (${reason}). Update the worker: \`schwartz-worker update\` says what the node offers; if that does not help, ask the node's owner.`
   }
 })
 
@@ -261,13 +276,13 @@ const LOCKED_OUT_SECONDS = 600
 
 /**
  * One poll. No assignment when there is none or the coordinator cannot be reached; `lockedOut` when
- * the node no longer takes this key.
+ * the node no longer takes this key; `answered` when it answered as it should.
  */
 const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
   retried(coordinator.poll, Date.now() + 30_000, "poll", isOldNode).pipe(
     // No ticket is live, so no open result can be resumed. An unanswered poll proves nothing.
     Effect.tap((a) => Effect.sync(() => a === null && discardOthers(config.home, null))),
-    Effect.map((assignment) => ({ assignment, lockedOut: false })),
+    Effect.map((assignment) => ({ assignment, lockedOut: false, answered: true })),
     Effect.catch((e) =>
       Effect.gen(function* () {
         yield* Effect.logWarning(
@@ -279,7 +294,7 @@ const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
         )
         const lockedOut =
           e._tag === "RequestRefused" && ["revoked-key", "unknown-key"].includes(e.reason)
-        return { assignment: null, lockedOut }
+        return { assignment: null, lockedOut, answered: false }
       }),
     ),
   )
@@ -350,7 +365,45 @@ const watchModels = (config: WorkerConfig, runtime: Runtime["Service"]) => {
   })
 }
 
-/** Polls until interrupted. SIGTERM interrupts it: a held ticket is released first. */
+/**
+ * Between jobs, looks for an update when it is time to, whatever the node says to our polls. True if
+ * this worker should end, so that the command that started it installs one or reads new settings.
+ */
+const watchUpdates = (config: WorkerConfig, coordinator: Coordinator) => {
+  const { home, updates } = config
+  const automatic = updates.mode === "automatic"
+  const everyMs = config.updateSeconds * 1000
+  // In automatic mode the command has just asked, and ending again at once could go on for ever.
+  let askAt = automatic ? Date.now() + everyMs : 0
+  let said: string | null = null
+  return Effect.gen(function* () {
+    if (restartAsked(home, config.restartSeen)) return true
+    if (Date.now() < askAt) return false
+    askAt = Date.now() + everyMs
+    const offer = yield* Effect.tryPromise(() =>
+      askForUpdate(config.fetch, config.coordinatorUrl, updates),
+    ).pipe(
+      Effect.timeout("15 seconds"),
+      Effect.orElseSucceed(() => null),
+    )
+    // The poll says that the node does not answer.
+    if (offer === null) return false
+    yield* coordinator.updateStatus({
+      commit: updates.commit,
+      mode: updates.mode,
+      state: reportedState(offer),
+    })
+    const text = describeOffer(offer, updates)
+    if (text !== null && text !== said) yield* Effect.logWarning(text)
+    said = text
+    return installsItself(offer, updates)
+  })
+}
+
+/**
+ * Polls until interrupted. SIGTERM interrupts it: a held ticket is released first. Returns `update`
+ * when it should be started again, and in a trial whether that went well (SPEC §5.8).
+ */
 export const runForever = (config: WorkerConfig) =>
   Effect.gen(function* () {
     yield* lockHome(config.home)
@@ -368,9 +421,16 @@ export const runForever = (config: WorkerConfig) =>
       say: (text) => void process.stderr.write(`${text}\n`),
     }).pipe(Effect.forkScoped)
     const tellIdle = watchModels(config, runtime)
+    const updateDue = watchUpdates(config, coordinator)
     let downloads: Fiber.Fiber<never> | undefined
     while (true) {
-      const { assignment, lockedOut } = yield* pollOnce(config, coordinator)
+      if (!config.trial && (yield* updateDue)) return "update" as const
+      const { assignment, lockedOut, answered } = yield* pollOnce(config, coordinator)
+      if (config.trial) {
+        if (answered) return "trial-passed" as const
+        yield* Effect.sleep(1000 * config.pollSeconds)
+        continue
+      }
       // Only an accepted receipt may poll again at once: a released or dropped job comes straight
       // back, and would burn its attempts (SPEC §4.6).
       let done: Outcome | null = null

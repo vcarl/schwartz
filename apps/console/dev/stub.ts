@@ -68,6 +68,7 @@ const worker = (workerId: string, operatorHandle: string): WorkerSummary => ({
     issuedAt: iso(-60_000),
     leaseExpiresAt: iso(60_000),
   },
+  update: { commit: "c".repeat(40), mode: "approve", state: "waiting", signedAt: iso(-20_000) },
   last30Days: { accepted: 12, rejected: 1, expired: 0 },
 })
 const workers: Array<WorkerSummary> = [

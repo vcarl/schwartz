@@ -109,6 +109,40 @@ export const workerState = (w: WorkerSummary, now: number): WorkerState => {
       : w.advertisement.status
 }
 
+/**
+ * What the owner of a machine should know about its updates, and the command to run on it, if any
+ * (SPEC §4.16). This page belongs to the node, so it never names a key and never asks for approval.
+ */
+export const updateNotice = (
+  w: Pick<WorkerSummary, "update" | "revokedAt">,
+): { readonly text: string; readonly command: string | null } | null => {
+  if (w.update === null || w.revokedAt !== null) return null
+  const status = "schwartz-worker update"
+  switch (w.update.state) {
+    case "current":
+      return null
+    case "waiting":
+      return w.update.mode === "automatic"
+        ? {
+            text: "Updates after its current job, unless it says that it needs approval:",
+            command: status,
+          }
+        : {
+            text: "An update waits for approval. Read it on the machine:",
+            command: `${status} show`,
+          }
+    case "failed":
+      return { text: "An update was not installed. On the machine:", command: status }
+    case "refused":
+      return { text: "It refuses the update this node offers. On the machine:", command: status }
+    case "no-key":
+      return {
+        text: "It has no release key, so it cannot update. On the machine:",
+        command: status,
+      }
+  }
+}
+
 /** Sums of tickets per outcome across every worker. */
 export const ticketsByOutcome = (rows: ReadonlyArray<UsageSummary>): Array<[string, number]> => {
   const sums = new Map<string, number>()
