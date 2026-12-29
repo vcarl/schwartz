@@ -1,0 +1,16 @@
+{
+  "name": "@schwartz/tool-comms",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Reads what came in from the public, and posts what was approved (docs/comms).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
