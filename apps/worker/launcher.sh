@@ -506,7 +506,15 @@ join() {
     fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message, whether they changed it. If they did, run \`schwartz-worker update trust <key>\` with the key they give you, then this command again."
   fi
   call '' rw "$@"
-  if [ -z "$pinned" ] && [ -n "$offered" ]; then put key "$offered"; fi
+  if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi
+  # In one step that never replaces: the operator may have pinned a key meanwhile (SPEC §4.16).
+  put key.offered "$offered"
+  ln "$(where key.offered)" "$(where key)" 2> /dev/null || true
+  drop key.offered
+  pinned=$(get key)
+  [ -n "$pinned" ] || fail "The release key could not be saved."
+  [ "$pinned" = "$offered" ] ||
+    fail "The words above are not those of the key this machine trusts: you set another while it was joining, and yours was kept. To see its words: schwartz-worker update"
 }
 
 case "${1:-} ${2:-}" in
