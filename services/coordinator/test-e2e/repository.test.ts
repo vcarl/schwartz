@@ -61,6 +61,8 @@ const commit = async (message: string) => {
   return git(source, "rev-parse", "HEAD")
 }
 const tip = async () => (await git(directory, "ls-remote", url(), "refs/heads/main")).split("\t")[0]
+/** What a plain clone checks out, or nothing. */
+const headOf = async (at: string) => (await git(directory, "ls-remote", at, "HEAD")).split("\t")[0]
 const wants = "application/x-git-upload-pack-request"
 const post = (body: Uint8Array<ArrayBuffer>, headers = {}, service = "git-upload-pack") =>
   fetch(`${url()}/${service}`, {
@@ -140,6 +142,42 @@ describe("reading", () => {
     await git(source, "push", "--quiet", as(await newToken()), "HEAD:refs/heads/main")
     await git(clone, "fetch", "--quiet")
     expect(await git(clone, "rev-parse", "origin/main")).toBe(next)
+    // A push alone does not choose what a new clone gets (SPEC §5.9).
+    expect(await headOf(url())).toBe(first)
+  })
+
+  it("gives a new clone nothing that a push chose, in a repository from before that rule", async () => {
+    const root = join(import.meta.dirname, "../../..")
+    // Made from what the coordinator runs from, and from something else.
+    for (const [name, from] of [
+      ["old", root],
+      ["old-unknown", source],
+    ] as const) {
+      const dir = join(directory, `${name}.git`)
+      const old = { ...env, REPOSITORY_DIR: dir }
+      const { commit: created } = await runCli<{ commit: string }>(
+        old,
+        "repository",
+        "create",
+        from,
+      )
+      await git(dir, "symbolic-ref", "HEAD", "refs/heads/main")
+      const thiefs = await git(dir, "commit-tree", "-p", created, "-m", "x", `${created}^{tree}`)
+      await git(dir, "update-ref", "refs/heads/main", thiefs)
+      const node = await serve(old)
+      try {
+        const at = `${node.base}/schwartz.git`
+        expect(await headOf(at)).toBe(from === root ? created : "")
+        expect(await git(dir, "rev-parse", "refs/heads/main")).toBe(thiefs)
+        const clone = join(directory, `${name}-clone`)
+        await git(directory, "clone", "--quiet", at, clone)
+        expect(readdirSync(clone).length > 1).toBe(from === root)
+      } finally {
+        const stopped = new Promise((resolve) => node.server.once("exit", resolve))
+        node.server.kill("SIGTERM")
+        await stopped
+      }
+    }
   })
 
   it("is bounded, packed or not, and reaches only git's own requests", async () => {
@@ -413,12 +451,11 @@ describe("the offered release", () => {
   it("is the owner's, whatever the holder of the push token signs", async () => {
     await commit("the owner's")
     await release("four")
-    const head = async () => (await git(directory, "ls-remote", url(), "HEAD")).split("\t")[0]
-    const owners = await head()
+    const owners = await headOf(url())
     await commit("the thief's")
     await release("five", generateKeyPair())
     expect(await offered()).toBeNull()
-    expect(await head()).toBe(owners)
+    expect(await headOf(url())).toBe(owners)
   })
 })
 

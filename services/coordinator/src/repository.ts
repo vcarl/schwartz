@@ -115,7 +115,8 @@ export const createRepository = Effect.fnUntraced(
       })
     const commit = yield* inside("rev-parse", "--verify", "HEAD^{commit}")
     yield* inside("update-ref", MAIN, commit)
-    yield* inside("symbolic-ref", "HEAD", MAIN)
+    // At the commit itself: no push may choose what a plain clone checks out (SPEC §5.9).
+    yield* inside("update-ref", "--no-deref", "HEAD", commit)
     const branches = yield* inside("for-each-ref", "--format=%(refname)", "refs/heads")
     for (const branch of branches.split("\n"))
       if (branch !== MAIN) yield* inside("update-ref", "-d", branch)
@@ -216,6 +217,25 @@ export const checkOutForClones = Effect.fnUntraced(function* (commit: string) {
   yield* git([`--git-dir=${yield* repositoryDir}`, "update-ref", "--no-deref", "HEAD", commit])
 })
 
+/** No push can write it. */
+const NOTHING = "refs/schwartz/nothing"
+
+/**
+ * In a repository from before SPEC §5.9 said otherwise, `HEAD` follows `main`, and so whoever pushes.
+ * What this program runs from is the owner's choice.
+ */
+const stopFollowingMain = Effect.fnUntraced(function* (dir: string) {
+  const orEmpty = (...args: Array<string>) =>
+    git(args).pipe(Effect.catchTag("GitFailed", () => Effect.succeed("")))
+  if ((yield* orEmpty(`--git-dir=${dir}`, "symbolic-ref", "--quiet", "HEAD")) === "") return
+  const here = yield* orEmpty("-C", import.meta.dirname, "rev-parse", "--verify", "HEAD")
+  if (here !== "" && (yield* mainContains(here))) return yield* checkOutForClones(here)
+  yield* git([`--git-dir=${dir}`, "symbolic-ref", "HEAD", NOTHING])
+  yield* Effect.logWarning(
+    "a plain clone of the node's repository checks out nothing until the first release, because `main` does not contain the commit that this node runs (README, Worker updates)",
+  )
+})
+
 const answer = (status: number, text: string, headers = {}) =>
   HttpServerResponse.text(`${text}\n`, { status, headers })
 const notFound = answer(404, "This node hosts no code here.")
@@ -286,6 +306,8 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
         yield* git([`--git-dir=${dir}`, "prune", "--expire=1.hour.ago"]).pipe(
           Effect.catch((e) => Effect.logWarning(`the repository was not tidied: ${String(e)}`)),
         )
+      // By now a release that is on offer has set it.
+      if (dir !== null) yield* stopFollowingMain(dir)
 
       const serve = (request: HttpServerRequest.HttpServerRequest, path: string, service: string) =>
         Effect.gen(function* () {
