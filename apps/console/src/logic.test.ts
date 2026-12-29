@@ -35,16 +35,25 @@ describe("logic", () => {
   })
   it("a drained worker with a ticket is draining; a revoked one is revoked", () => {
     const w = { revokedAt: null, drainedAt: "t", currentTicket: {}, advertisement: null } as never
-    expect(workerState(w)).toBe("draining")
-    expect(workerState({ ...(w as object), revokedAt: "t" } as never)).toBe("revoked")
-    expect(
-      workerState({
-        revokedAt: null,
-        drainedAt: null,
-        currentTicket: null,
-        advertisement: null,
-      } as never),
-    ).toBe("waiting")
+    expect(workerState(w, now)).toBe("draining")
+    expect(workerState({ ...(w as object), revokedAt: "t" } as never, now)).toBe("revoked")
+    const fresh = { revokedAt: null, drainedAt: null, currentTicket: null, advertisement: null }
+    expect(workerState(fresh as never, now)).toBe("waiting")
+  })
+  it("a worker that has gone quiet is offline, whatever it said last (SPEC §8.2)", () => {
+    const seen = (lastSeenAt: string) =>
+      workerState(
+        {
+          revokedAt: null,
+          drainedAt: null,
+          currentTicket: null,
+          advertisement: { status: "online" },
+          lastSeenAt,
+        } as never,
+        now,
+      )
+    expect(seen("2026-12-27T11:58:30.000Z")).toBe("online")
+    expect(seen("2026-12-27T11:58:29.000Z")).toBe("offline")
   })
   it("an operator cannot resume what the owner drained", () => {
     const op = { handle: "ada", role: "operator" } as const

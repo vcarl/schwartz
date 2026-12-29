@@ -111,6 +111,7 @@ const jobs = [
     attempts: 0,
     attemptLimit: 5,
     queuedAt: iso(-5000),
+    reason: "no worker holds this model",
   },
   {
     jobId: randomUUID(),
@@ -123,6 +124,7 @@ const jobs = [
     attempts: 5,
     attemptLimit: 5,
     queuedAt: iso(-9e6),
+    reason: null,
   },
 ]
 const counts = {

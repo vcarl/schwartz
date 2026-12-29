@@ -169,7 +169,7 @@ const AddMachine = () => {
 const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; now: number }) => {
   const { error, busy, run } = useAction()
   const owner = session.role === "owner"
-  const state = workerState(w)
+  const state = workerState(w, now)
   const t = w.currentTicket
   const id = w.workerId
   const post = (done: string, f: Parameters<typeof call<unknown, unknown>>[0]) =>
@@ -372,12 +372,20 @@ const JobRow = ({ j }: { j: JobSummary }) => {
       <td>{j.purpose}</td>
       <td>{j.model.name ?? "unknown model"}</td>
       <td>{j.release.id}</td>
-      <td>{j.state}</td>
+      <td>
+        {j.state}
+        {j.reason !== null && (
+          <>
+            <br />
+            <small>{j.reason}</small>
+          </>
+        )}
+      </td>
       <td>
         {j.attempts}/{j.attemptLimit}
       </td>
       <td>
-        {j.state === "abandoned" && (
+        {j.state === "abandoned" && j.reason === null && (
           <>
             <Destructive
               label="Requeue"
@@ -402,6 +410,13 @@ const JobRow = ({ j }: { j: JobSummary }) => {
 export const Jobs = ({ session }: { session: Session }) => {
   const tickets = useView("tickets", (c) => c.console.tickets())
   const jobs = useView("jobs", (c) => c.console.jobs())
+  // Why a job waits changes with the machines and with time, and no event of this view says so.
+  const waiting = jobs.data?.some((j) => j.state === "queued") === true
+  useEffect(() => {
+    if (!waiting) return
+    const id = setInterval(jobs.refresh, 30_000)
+    return () => clearInterval(id)
+  }, [waiting, jobs.refresh])
   return (
     <Page title="Jobs">
       {session.role === "owner" && (
