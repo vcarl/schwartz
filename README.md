@@ -31,9 +31,11 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 
 ### First start
 
-In a clone of this repository or a fork, that you have read or otherwise decided to trust, with the Node version in `.node-version`, pnpm, and the settings above in the shell's environment:
+In a clone of this repository or a fork, that you have read or otherwise decided to trust, with the Node version in `.node-version` and the settings above in the shell's environment. The first two lines get pnpm: npm, which comes with Node.js, checks it against the hash that this repository pins, so the registry is not trusted for it. The `export` holds for one terminal, so repeat it in a new one.
 
 ```sh
+npm ci --prefix apps/worker/image/pnpm
+export PATH="$PWD/apps/worker/image/pnpm/node_modules/.bin:$PATH"
 pnpm install
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts keygen
@@ -88,6 +90,8 @@ A node keeps its code itself, in one git repository, and hosts it at `<ORIGIN>/s
 export RELEASE_KEY=PUBLIC_KEY REPOSITORY_DIR="$HOME/schwartz.git" &&
 git fetch origin &&
 git checkout --detach FULL_COMMIT_ID &&
+npm ci --prefix apps/worker/image/pnpm &&
+export PATH="$PWD/apps/worker/image/pnpm/node_modules/.bin:$PATH" &&
 pnpm install &&
 pnpm --filter @schwartz/console build &&
 node services/coordinator/src/main.ts migrate &&
@@ -100,9 +104,11 @@ It does not matter whom `origin` belongs to: git gives you the commit with that 
 - **`repository create <from>`** copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`. Instead of `.` it takes the address of a repository, but then you trust its host for what it sends: compare the `commit` it prints with your own copy. `REPOSITORY_DIR` cannot be a mounted volume itself: name a directory inside it.
 - **`repository token`** prints the push token, once. Keep it in your password manager. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything, nor choose what a clone gets.
 
-**On your own computer**, which is where you push and release from, use the copy you have. It needs [Node.js](https://nodejs.org) in the version that `.node-version` names, and pnpm (`npm install -g pnpm`). In it, once:
+**On your own computer**, which is where you push and release from, use the copy you have. It needs [Node.js](https://nodejs.org) in the version that `.node-version` names. In it, once:
 
 ```sh
+npm ci --prefix apps/worker/image/pnpm    # pnpm, checked against the hash that your copy pins
+export PATH="$PWD/apps/worker/image/pnpm/node_modules/.bin:$PATH"
 pnpm install
 git remote add node https://owner@node.example.org/schwartz.git
 ```
@@ -158,7 +164,7 @@ Never copy it to the node, and never paste it into a web page other than your pa
    ```
 
    `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does; if you mistype it, run the command again. It fails if the node does not offer the result, and warns if the node's `main` has commits that yours does not.
-3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them the commit that the node was set up with, for which `git rev-parse --short=20 <commit>` prints the characters in your copy.
+3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them the commit that the node was set up with, for which `git rev-parse --short=20 <commit>` prints the characters in your copy. A node set up with an older version let clones follow `main` until then: on its first start with this version, it gives them the commit it runs itself.
 
 Workers ask every 10 minutes. Nothing has to be copied to the node or restarted there.
 
@@ -175,6 +181,8 @@ Back up Postgres and `REPOSITORY_DIR` first. In your own copy, with the new vers
 ```sh
 git fetch "$REPOSITORY_DIR" main &&
 git checkout --detach FULL_COMMIT_ID &&
+npm ci --prefix apps/worker/image/pnpm &&
+export PATH="$PWD/apps/worker/image/pnpm/node_modules/.bin:$PATH" &&
 pnpm install &&
 pnpm --filter @schwartz/console build &&
 node services/coordinator/src/main.ts migrate
@@ -225,7 +233,7 @@ PORT=8080
 
 ## Development
 
-Requires the Node version in `.node-version` and pnpm (version pinned in `package.json`).
+Requires the Node version in `.node-version` and pnpm, which the first two lines under [First start](#first-start) get in the pinned version.
 
 ```sh
 pnpm install
