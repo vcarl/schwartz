@@ -39,6 +39,8 @@ write_command() {
     echo "update='${SCHWARTZ_UPDATE:-}'"
     echo "repo=$(quote "$repo")"
     echo "variant=$(quote "$asked")"
+    # A service manager starts the command with a shorter one, which may lack what an install needs.
+    echo "path=$(quote "$PATH")"
     cat - "$root/apps/worker/launcher.sh"
   } > "$command.tmp"
   chmod 755 "$command.tmp"

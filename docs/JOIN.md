@@ -206,6 +206,6 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | `model spec ... withdrawn` | The model did not load, and the line says why. It is tried again later by itself. Out of memory is the usual reason: drop the model or close other programs. |
 | `these models get no work here` | The lines below it name each model and what to do. `doctor` lists the same. |
 | `The node refuses our requests (bad-signature). Update the worker` | The node was updated and this worker was not. `schwartz-worker update` shows what waits. |
-| `update ... failed on this machine and was undone` | The log above it says why. Tell the node's owner. `update approve <id>` tries it again. |
+| `update ... failed on this machine and was undone` | The log above it says why. Tell the node's owner. `update show` and `update approve <id>` try it again. |
 | `signed with another release key`, `signature is wrong` or `older than` | The node offers something this machine will not take, and it keeps the version it has. Ask the owner, by phone or message, what happened. |
 | No jobs for a long time | Run `doctor`: it names every chosen model that cannot get work here, and why. In the console the machine should be `online`; it turns `offline` when the node has not heard from it for 90 seconds. If both are fine, there is no work for your models right now. |

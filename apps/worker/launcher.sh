@@ -198,8 +198,7 @@ install_update() {
     mkdir "$next/src"
     # shellcheck disable=SC2015,SC2086 # any failure counts; the variant is one word or none
     git_ --git-dir="$next/repo.git" --work-tree="$next/src" checkout --quiet --force update -- . &&
-      # A service manager may start us without Node.js on the PATH.
-      PATH="${node:+$(dirname -- "$node"):}$PATH" SCHWARTZ_COMMAND="$new" SCHWARTZ_COMMIT="$next_commit" SCHWARTZ_UPDATE="$id" \
+      PATH="$path" SCHWARTZ_COMMAND="$new" SCHWARTZ_COMMIT="$next_commit" SCHWARTZ_UPDATE="$id" \
         SCHWARTZ_REPO="$next/repo.git" sh "$next/src/apps/worker/install.sh" $variant < /dev/null >&2 || {
       put failed "$id"
       drop approved

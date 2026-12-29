@@ -254,7 +254,7 @@ export const describeOffer = (offer: Offer, settings: UpdateSettings): string | 
   const { commit, signedAt } = offer.update
   const what = `update ${offer.id.slice(0, 12)} (commit ${commit.slice(0, 12)}, signed ${signedAt})`
   if (offer.state === "failed")
-    return `${what} failed on this machine and was undone. It is not tried again until the owner signs a new one, or you run \`schwartz-worker update approve ${offer.id.slice(0, 12)}\`.`
+    return `${what} failed on this machine and was undone. It is not tried again until the owner signs a new one, or you read it with \`schwartz-worker update show\` and approve it.`
   return settings.mode === "automatic"
     ? `${what} is installed after the current job`
     : `${what} waits for your approval. To read what it changes: schwartz-worker update show. None of it runs before you approve it. Until then this machine keeps the version it has; if the node stops accepting that version, the machine gets no work until you approve.`
