@@ -85,7 +85,7 @@ node tools/update/src/main.ts sign --key ~/schwartz-release.key --out signed   #
 - **Order:** update the node first, then sign the version for its workers. If the new version has other runtime builds, run `runtime add` for each: `schwartz-worker doctor` on an updated machine prints the digest.
 - **Partners approve** each update on their machine. The console's Machines page shows which ones wait, or undid an update. Before a change that old workers cannot follow, give them time: a machine that has not updated gets no work.
 - **Your own machines:** `schwartz-worker update mode automatic`, on the machine.
-- **To go back,** sign the earlier commit again: `sign --key ... --out ... <commit>`. Workers go by the time you signed, not by the commit. To make machines retry one that failed, sign it again too.
+- **To go back,** sign the earlier commit again: `sign --key ... --out ... <commit>`. Workers go by the time you signed, not by the commit. The exception is a machine that was installed by hand and has accepted no update yet: it refuses a commit older than its own, and has to be installed by hand again. To make machines retry one that failed, sign it again too.
 - **Lost or stolen key:** make another, sign with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once: with the key and the node together, a thief can run code on every machine in automatic mode.
 
 ### Update a node
