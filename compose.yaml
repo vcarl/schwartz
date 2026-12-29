@@ -1,10 +1,12 @@
 # Local stack for `pnpm e2e` and development: Postgres and an S3 mock standing in for R2.
 # No volumes: `docker compose down` discards everything. Run a second stack beside this one with
 # SCHWARTZ_STACK=<name> and other ports.
+# The images are pinned by the digest of their index, which covers amd64 and arm64. For a new version:
+# docker buildx imagetools inspect <image>:<tag>
 name: schwartz-${SCHWARTZ_STACK:-dev}
 services:
   postgres:
-    image: postgres:18.1
+    image: postgres:18.1@sha256:1090bc3a8ccfb0b55f78a494d76f8d603434f7e4553543d6e807bc7bd6bbd17f
     environment:
       POSTGRES_USER: schwartz
       POSTGRES_PASSWORD: schwartz
@@ -20,7 +22,7 @@ services:
       timeout: 3s
       retries: 60
   s3:
-    image: andrewgaul/s3proxy:4.3.0
+    image: andrewgaul/s3proxy:4.3.0@sha256:5158d3f0ffb7412b44017819219e2b261bfad2ea2e94d845ce6306a40a30fc1b
     environment:
       JCLOUDS_PROVIDER: filesystem
       JCLOUDS_FILESYSTEM_BASEDIR: /data
