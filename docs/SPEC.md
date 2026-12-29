@@ -12,12 +12,13 @@ The trust model is **deter and detect**. On consumer hardware no software-only m
 
 ### Nodes
 
-A **node** is one deployment of schwartz: a coordinator, a verifier, their stores and one transparency log. There will be more than one, run by different people.
+A **node** is one deployment of schwartz: a coordinator, a verifier, their stores, one transparency log, and the git repository of the code that it and its workers run. There will be more than one, run by different people. A node is self-contained: the coordinator, which hands out the work, is one part of it, and no other server has a say in its code.
 
 - "Owner" always means the owner of that node, and "the network" means one node and the workers enrolled with it.
 - A worker takes its coordinator's URL and public key from configuration. Nothing in the worker, the contracts or the content names a particular node.
 - A worker enrolls with one node at a time. Workers that serve several nodes, and links between nodes, are out of scope.
 - A node's id is the key id (§6.4) of its first coordinator key, so it survives key rotation.
+- A node owns its code. Its repository may be this one or a fork, anyone who can reach the node can clone it, and only the owner can push to it (§5.9).
 
 ### Non-goals for v1
 
@@ -30,6 +31,7 @@ A **node** is one deployment of schwartz: a coordinator, a verifier, their store
 - **Third-party model specs.** Only the owner adds model specs.
 - **Bitwise reproducibility.** No result is ever judged by byte equality with another.
 - **Any upstream submission** of results to outside leaderboards or registries.
+- **More than hosting the node's code.** The node keeps one repository and takes pushes from its owner alone. Patches from operators are a later step. Sending patches to other nodes, code review, issues, a web view of the code, scheduled maintenance of it and further repositories are not planned.
 
 ## 2. Vocabulary
 
@@ -64,6 +66,7 @@ One definition each. Every other noun in this document is either ordinary Englis
 | **Release** | A frozen, public, versioned item set for the eval workload, with its scorers and errata. |
 | **Update** | One commit of the worker's code that the node's owner signed for the node's workers (§4.16). Not to be confused with a release, which is an item set. |
 | **Release key** | The owner's key that signs updates. It is kept off the node; each worker's operator pins its public half on the worker (§4.16). |
+| **Push token** | The secret with which the owner pushes code to the node's repository (§5.9). It releases nothing: that takes the release key. |
 | **Snapshot** | A deterministic, content-addressed publication of graded, accepted results for one release at one eval version. |
 
 ## 3. Guarantees
@@ -288,7 +291,7 @@ The owner operates at least one worker per runtime class that has live jobs, enr
 
 Workers get their code from their node, which may run a fork. A node is on the internet and can be taken over, so what a worker runs is decided by two others: the owner, whose release key signs every update, and the worker's operator, who pins that key and chooses the mode.
 
-- **The release key** is a P-256 key that never touches the node. The owner signs on another machine and copies the signed files to the node. An update names one commit and the SHA-256 of a git bundle that holds the commit and its whole history (§6.9). The signature therefore covers every byte of the source. Git's own SHA-1 ids only pick a commit inside bytes that are already verified.
+- **The release key** is a P-256 key that never touches the node. The owner signs on another machine and pushes the signed update to the node's repository (§5.9). An update names one commit and the SHA-256 of a git bundle that holds the commit and its whole history (§6.9). The signature therefore covers every byte of the source. Git's own SHA-1 ids only pick a commit inside bytes that are already verified.
 - **What the signature reaches.** The source pins what a build downloads: npm packages, the Node base image and llama.cpp builds by hash, Debian packages by a dated snapshot under Debian's own signature. A fork that drops those pins gives that up for its workers. Never covered: the machine's own Docker, Git, shell and, on a Mac, Node.js; and model files, which the node's owner chooses (§5.4).
 - **Pinning.** The worker takes the release key from the enrollment command if it has none, and prints its fingerprint: twelve words, the first 120 bits of its key id. The node made that command, so an operator who does not want to trust the node even then compares the words with the owner over another channel. After that, only the operator's own command on the machine (`update trust`) changes the pin. No message from the node, and nothing signed by the old key, can: a stolen key must not be able to appoint its successor. A rotated, lost or stolen key, and the first key of a worker enrolled before updates existed, are therefore all one case: the owner sends the operators the new public key over another channel. Until an operator pins it, the worker keeps the version it has.
 - **Older.** An update carries the time at which it was signed. A worker accepts only updates signed later than the newest one it has accepted from that key, and none signed more than a day in the future. No version numbers are involved. The owner goes back to earlier code by signing it again. A worker installed by hand has accepted none yet, and refuses one whose commit is an ancestor of its own.
@@ -301,9 +304,12 @@ What each party can do:
 | Who | Approve mode | Automatic mode |
 |---|---|---|
 | A compromised node | Withhold updates, make one fail by not answering during its trial, or offer any the owner signed later than the worker's newest. Runs no code of its own through updates | The same |
+| A thief of the push token | No more than a compromised node can. Main cannot be rewritten, but commits can be added to it, and signed updates put back or withdrawn | The same |
 | A thief of the release key, without the node | Nothing: the node delivers updates | Nothing |
 | Both together, or a malicious owner | Offer malicious code, which runs if the operator approves it. The operator's reading is the only defense | Run any code on the machine, with the rights of the user who runs the worker. For a member of the `docker` group that is root |
-| A node compromised when the worker is installed by hand or enrolled, again included | Everything, if the operator runs code from it without comparing its SHA-256 with the owner's, does not compare the release key's words, or pastes a command from the console that does more than enroll | The same |
+| A node compromised when the worker is installed by hand or enrolled, again included | Everything, if the operator runs code from it without comparing its commit id with the owner's, does not compare the release key's words, or pastes a command from the console that does more than enroll | The same |
+
+**Installing by hand** is the one time that no signature is checked. The operator clones the node's repository and compares the first 20 characters of the commit id with what the owner tells them over another channel. Git computes that id itself, from all files and history it received. A node that wants other code to have the same 20 characters has to find them by trial, which takes some 2^80 attempts whichever hash the repository uses. Fewer characters would not be honest: 10 are found in minutes.
 
 A withheld update cannot be detected by the worker, since the node is its only source. The operator sees when the newest one was signed.
 
@@ -326,7 +332,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 
 | Component | Owns | Runs |
 |---|---|---|
-| **Coordinator** | Accounts, passkeys, identity outcomes, the worker registry, advertisements, model specs and their download sources, the runtime manifest, the job queue, leases and tickets, intake checks, receipts, usage records, standing, the enforcement ladder, the transparency log, the owner API. Signs tickets, receipts and log checkpoints. | Owner-run service |
+| **Coordinator** | Accounts, passkeys, identity outcomes, the worker registry, advertisements, model specs and their download sources, the runtime manifest, the job queue, leases and tickets, intake checks, receipts, usage records, standing, the enforcement ladder, the transparency log, the owner API, and access to the node's repository (§5.9). Signs tickets, receipts and log checkpoints. | Owner-run service |
 | **Verifier** | Grading (scorers in a sandbox with no network), recheck selection and comparison, canary evaluation, plausibility bands, erratum counts, snapshot building. Never talks to workers directly: it enqueues recheck jobs through the coordinator. | Owner-run service on a VM with a container runtime |
 | **Worker daemon** | Pulling tickets, fetching and verifying inputs and weights, supervising the runtime, executing jobs with resume, sealing results, signing envelopes, uploading. Never grades. | On operators' machines |
 | **Mac app** | The macOS shell around the daemon: Secure Enclave key, App Attest, Swift hardware probe, bundled signed runtimes, the operator's local view. | On operators' Macs |
@@ -342,8 +348,9 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback. A grade is written only when the answer's code started, its whole output was received, and the container runtime confirms that it ended by itself or at one of the sandbox's own limits. A failure before the code starts is an outage: it is retried for as long as it lasts and never counts against the answer. A failure after that is retried, and becomes a `scorer_error` grade after 5 tries.
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
-6. **Owner → coordinator.** The owner is an operator with the `owner` role. Owner actions (adding model specs, releases, runtime builds, confirming revocations) are logged.
+6. **Owner → coordinator.** The owner is an operator with the `owner` role. Owner actions (adding model specs, releases, runtime builds, confirming revocations) are logged. Pushes to the repository take the push token, which the owner makes on the node's command line (§5.9).
 7. **Node → worker's code.** The update a node serves, and the git repository in it, are hostile input to the worker. Nothing of it is parsed by git before its hash matches the signed one, and nothing of it is executed, configured from or built before it is approved, or accepted in automatic mode (§4.16, §5.8).
+8. **Anyone → the node's repository.** Reading needs no account, so what a reader sends is hostile and bounded: the request, the number of git processes and their time (§5.9).
 
 ### 5.3 Intake checks
 
@@ -380,7 +387,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 - **Coordinator keys.** The coordinator signs with one P-256 key held in the host's secret store. Its public key is the first log entry; a rotation is a log entry signed by both old and new keys. A worker starts from the public key in its configuration, the site from the first log entry; both follow rotations through the log.
 - **Worker builds.** The Mac app and the Linux image are signed and listed on the runtime manifest with their bundled runtime digests. A worker on a withdrawn build receives no tickets and the console tells its operator to update. The Mac app updates itself. The command-line worker, on Linux or a Mac, builds each update from the source its node serves (§5.8).
 - **Coordinator outage.** A worker that cannot reach the coordinator keeps executing its current ticket and retries heartbeats with backoff. Leases expire on the coordinator's clock as usual, except that the coordinator logs its own downtime and extends every lease live at the start of an outage by at least its length (never past the ticket's hard expiry), so an outage never counts as abandonment. A Postgres outage counts as a coordinator outage. The worker likewise keeps working and retrying until the coordinator says that the lease has ended or the ticket reaches its hard expiry.
-- **Durability.** R2 objects and the log are the record. Postgres account, registry and standing tables are backed up daily with point-in-time recovery; every index table is rebuildable from R2 and the log, and a rebuild command proves it in CI.
+- **Durability.** R2 objects and the log are the record. Postgres account, registry and standing tables are backed up daily with point-in-time recovery; every index table is rebuildable from R2 and the log, and a rebuild command proves it in CI. The node's repository is the source of truth for its code and is backed up like Postgres; any full clone holds all of it but the signed update.
 - **Orphans.** Objects under `incoming/` that no accepted result references are deleted after 7 days.
 - **Clocks.** All deadlines use coordinator time. Worker timestamps are recorded, never trusted beyond the lease-window check.
 
@@ -409,7 +416,7 @@ v1 ships `eval` (single or scripted multi-turn chat completions, graded) and `re
 
 ### 5.8 Updating a worker
 
-**Hosting.** The node serves two static files from a directory the owner fills: the signed update (§6.9) and its git bundle. There is no git server, and nothing to push to. The bundle is also what a new operator clones to install the worker. Anyone who can reach the node can read it, as the license requires.
+**Hosting.** The node serves two static files: the signed update (§6.9) and its git bundle, which the owner published through the node's repository (§5.9). A worker never talks to the git server. With git's own protocol its git would have to parse what the node sends before there was anything to check a signature against; of a file it can check every byte first.
 
 **Finding.** The running worker asks for the update every 10 minutes, whether or not the node accepts its other requests. These paths and formats carry no version and never change, so a worker too old to get work still finds, verifies and applies an update. It logs what waits and how to read and approve it, and reports the same to the node, which shows it to the operator beside the machine.
 
@@ -425,6 +432,17 @@ v1 ships `eval` (single or scripted multi-turn chat completions, graded) and `re
 **Rolling back.** If the trial fails or takes too long, or the machine stops during it, the data directory is put back as it was, including files that the new version changed, added or deleted, and the old version goes on. Weights are left as they are: every file is named by its digest and checked against it before each load, so a changed one is never used, and one that is damaged or missing has to be downloaded or added again. The update is marked as failed and not tried again until the operator approves it or the owner signs a new one. If the build fails, nothing was touched, and it is marked the same way. A version that passed its trial is not rolled back; since the command looks for an update at every start in automatic mode, even a version that crashes at once is replaced by the owner's next one.
 
 **What an update must contain**, so that the version before it can install it: only plain files, no links or submodules; `apps/worker/install.sh`, which writes the new command to the path in `SCHWARTZ_COMMAND` and changes nothing else that the installed version uses, and a command that accepts `run --trial`.
+
+### 5.9 The node's repository
+
+The node hosts one bare git repository at `/schwartz.git` under its own address, for `git clone`, `git fetch` and the owner's `git push`. The coordinator runs git's own server program, `git http-backend`, for each request. All that knows about git on the node is one module of the coordinator.
+
+- **Reading** is open to anyone who can reach the node: the whole history, as the license requires. A commit with a secret in it must therefore never be pushed.
+- **Pushing** takes the push token, sent as the password of HTTP Basic authentication. There is one at a time: making a new one replaces it, and it can be revoked. The node stores only its SHA-256. No branch can be deleted, or moved to a commit that does not contain the one before.
+- **Pushing releases nothing.** Workers act only on a signed update. A **release** is one more push: an object with the signed update and its bundle, to `refs/schwartz/release`, together with the commit itself to `main` if `main` does not contain it yet. Both arrive or neither does. After every push, and when it starts, the coordinator reads that ref. It offers the update only if the signature is that of the key it names, the bundle is the one it names, and `main` contains the commit, so that anyone can clone what workers are offered. Workers trust none of these checks.
+- **What a plain clone checks out** is the newest released commit, not the tip of `main`: from the first release on, the repository's `HEAD` stands at that commit. Someone who installs a worker gets what the owner released.
+- **Bounds.** A reader's request is at most 4 MiB, unpacked. At most 8 git processes serve readers and 2 serve pushes; whoever comes when all are taken is told to try again. Each ends after 10 minutes. A push is at most 512 MiB. None of this touches the workers' requests, updates included, for which no git process runs.
+- **Hostile input.** Git runs with an environment and a configuration of the coordinator's own, without hooks, and checks every object that is pushed. Only the three requests that git's smart HTTP protocol consists of reach it.
 
 ## 6. Wire contracts
 
@@ -580,7 +598,7 @@ These objects and paths are frozen: a new format gets new paths, and the node go
 | `releaseKey` | The public half of the key that signed it, so that a worker with another pin can say so. It is never trusted for being here |
 | `signature` | Over all other fields |
 
-An update's **id** is the digest of all fields but `signature`. The bundle is at `GET /updates/<bundle>.bundle`, and also at `GET /updates/source.bundle` for a person who installs the worker. A node without an update answers 404.
+An update's **id** is the digest of all fields but `signature`. The bundle is at `GET /updates/<bundle>.bundle`. A node without an update answers 404.
 
 **Update status** (signed by the machine key), sent to `POST /updates/status` after each check: `kind` `"update-status"`, `node`, `machineKeyId`, `signedAt`, `commit` (the one it runs, or null if unknown), `mode` (`approve` or `automatic`), `state` (`current`, `waiting`, `failed`, `refused` for an update it may not accept, `no-key` if none is pinned), `signature`. It is what the machine says about itself, for its operator and the owner to see. Nothing depends on it.
 
@@ -691,7 +709,7 @@ apps/
   mac/             Swift Mac app; bundles worker + signed runtimes
   worker/          worker daemon entrypoint and Linux image
 services/
-  coordinator/     HttpApi, queue, leases, intake, standing, log
+  coordinator/     HttpApi, queue, leases, intake, standing, log, git repository
   verifier/        grading, rechecks, canaries, plausibility, snapshots
 packages/
   contracts/       Schemas for every wire object and the HttpApi definition
