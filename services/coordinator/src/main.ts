@@ -20,6 +20,7 @@ import {
   usageOf,
   warnOfBuildsWithoutFamily,
 } from "./owner.ts"
+import { createPushToken, createRepository, revokePushToken } from "./repository.ts"
 import { layerServer } from "./server.ts"
 import { keepAlive } from "./tickets.ts"
 
@@ -88,6 +89,15 @@ const job = Command.make("job").pipe(
     Command.make("show", jobId, ({ jobId }) => printed(showJob(jobId)).pipe(database, settings)),
   ]),
 )
+const repository = Command.make("repository").pipe(
+  Command.withSubcommands([
+    Command.make("create", { from: Argument.String("from") }, ({ from }) =>
+      printed(createRepository(from)),
+    ),
+    Command.make("token", {}, () => printed(createPushToken).pipe(database)),
+    Command.make("revoke", {}, () => printed(revokePushToken).pipe(database)),
+  ]),
+)
 
 const coordinator = Command.make("coordinator").pipe(
   Command.withSubcommands([
@@ -114,6 +124,7 @@ const coordinator = Command.make("coordinator").pipe(
     runtime,
     model,
     job,
+    repository,
     Command.make("usage", jobId, ({ jobId }) => printed(usageOf(jobId)).pipe(database)),
   ]),
 )

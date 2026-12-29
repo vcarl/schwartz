@@ -1,0 +1,306 @@
+/**
+ * The node's git repository (SPEC §5.9): what makes it, who may push, git's server program behind
+ * HTTP, and the signed update that the owner pushed. Nothing else on the node knows about git.
+ */
+import { gunzip } from "node:zlib"
+import { RELEASE_REF } from "@schwartz/contracts"
+import { ByteSize, Config, Data, Effect, FileSystem, Option, Stream } from "effect"
+import {
+  HttpIncomingMessage,
+  HttpRouter,
+  type HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http"
+import { ChildProcess, type ChildProcessSpawner } from "effect/process"
+import { SqlClient } from "effect/sql"
+import { iso, now, OwnerError } from "./node.ts"
+import { newToken, shaOf } from "./token.ts"
+
+const MAIN = "refs/heads/main"
+const READ_BYTES = 4 * 1024 * 1024
+const PUSH_BYTES = 512 * 1024 * 1024
+const READERS = 8
+const PUSHERS = 2
+const TIME_LIMIT = "10 minutes"
+
+const repositoryDir = Config.NonEmptyString("REPOSITORY_DIR")
+
+/** Nothing of the host's git settings, and none of the variables that would point git elsewhere. */
+const ENV = {
+  PATH: process.env["PATH"],
+  HOME: "/nonexistent",
+  LC_ALL: "C",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_NO_REPLACE_OBJECTS: "1",
+}
+
+/** These win over the repository's own configuration, and reach the programs that git starts. */
+const SETTINGS = Object.entries({
+  "core.hooksPath": "/dev/null",
+  "transfer.fsckObjects": "true",
+  "receive.denyDeletes": "true",
+  "receive.denyNonFastForwards": "true",
+  "receive.maxInputSize": PUSH_BYTES,
+  // Cleaning up belongs to the push that caused it, not to a process that outlives it.
+  "gc.autoDetach": "false",
+  "maintenance.autoDetach": "false",
+}).flatMap(([name, value]) => ["-c", `${name}=${value}`])
+
+class GitFailed extends Data.TaggedError("GitFailed")<{ readonly message: string }> {}
+
+/** What a git command prints. `env` defaults to one that knows nothing of this host. */
+const git = Effect.fnUntraced(function* (
+  args: ReadonlyArray<string>,
+  env: Record<string, string | undefined> = ENV,
+) {
+  const child = yield* ChildProcess.make("git", [...SETTINGS, ...args], {
+    env,
+    stdin: "ignore",
+    // On the terminal of the owner, whom `create` may have to ask for a password.
+    detached: false,
+  })
+  const text = (from: typeof child.stdout) => Stream.mkString(Stream.decodeText(from))
+  const [out, err] = yield* Effect.all([text(child.stdout), text(child.stderr)], {
+    concurrency: 2,
+  })
+  if ((yield* child.exitCode) !== 0) return yield* new GitFailed({ message: err.trim() })
+  return out.trim()
+}, Effect.scoped)
+
+/**
+ * Makes the repository from any clone, or the address of one, with what is checked out there as main.
+ * Its hash is the source's: git cannot push between two kinds.
+ */
+export const createRepository = Effect.fnUntraced(
+  function* (from: string) {
+    const fs = yield* FileSystem.FileSystem
+    const dir = yield* repositoryDir
+    // Asking for a password, or reading a file, is up to the owner's own git settings here.
+    // `--no-local`: a plain copy would bring along what is only on other branches.
+    const only = ["--bare", "--no-local", "--single-branch", "--no-tags", "--template="]
+    yield* git(["clone", "--quiet", ...only, "--", from, dir], process.env)
+    const inside = (...args: Array<string>) => git([`--git-dir=${dir}`, ...args])
+    if ((yield* inside("rev-parse", "--is-shallow-repository")) === "true") {
+      yield* fs.remove(dir, { recursive: true })
+      return yield* new OwnerError({
+        message: `${from} has only part of the history: run \`git fetch --unshallow\` there first`,
+      })
+    }
+    const commit = yield* inside("rev-parse", "--verify", "HEAD^{commit}")
+    yield* inside("update-ref", MAIN, commit)
+    yield* inside("symbolic-ref", "HEAD", MAIN)
+    const branches = yield* inside("for-each-ref", "--format=%(refname)", "refs/heads")
+    for (const branch of branches.split("\n"))
+      if (branch !== MAIN) yield* inside("update-ref", "-d", branch)
+    // It may hold a password.
+    yield* inside("config", "--remove-section", "remote.origin")
+    return { repository: dir, commit }
+  },
+  Effect.catchTag("GitFailed", ({ message }) => new OwnerError({ message })),
+)
+
+/** Ends the token before it. Shown once, here (SPEC §5.9). */
+export const createPushToken = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const token = newToken()
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`DELETE FROM push_tokens`
+      yield* sql`INSERT INTO push_tokens ${sql.insert({
+        tokenSha: shaOf(token),
+        createdAt: iso(yield* now),
+      })}`
+    }),
+  )
+  return { token }
+})
+
+export const revokePushToken = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const revoked = yield* sql`DELETE FROM push_tokens RETURNING 1`
+  return { revoked: revoked.length }
+})
+
+/** The password of HTTP Basic authentication. The user name says nothing. */
+const mayPush = Effect.fnUntraced(function* (authorization: string | undefined) {
+  const sql = yield* SqlClient.SqlClient
+  const basic = /^basic ([A-Za-z0-9+/=]+)$/i.exec(authorization ?? "")?.[1] ?? ""
+  const password = Buffer.from(basic, "base64").toString().split(":").slice(1).join(":")
+  return (yield* sql`SELECT 1 FROM push_tokens WHERE token_sha = ${shaOf(password)}`).length > 0
+})
+
+/** What the owner released last, unchecked (SPEC §5.9). */
+export interface Release {
+  /** Names these contents: another release has another. */
+  readonly version: string
+  readonly updateJson: string
+  readonly bundle: Stream.Stream<Uint8Array, unknown, ChildProcessSpawner.ChildProcessSpawner>
+}
+
+const UPDATE_BYTES = 16 * 1024
+
+/** Null if there is none, or no repository. */
+export const lastRelease = Effect.gen(function* () {
+  const dir = Option.getOrNull(yield* Config.option(repositoryDir))
+  if (dir === null) return null
+  const inside = (...args: Array<string>) => git([`--git-dir=${dir}`, ...args])
+  const version = yield* inside("for-each-ref", "--format=%(objectname)", RELEASE_REF)
+  if (version === "") return null
+  const file = `${version}:update.json`
+  if (Number(yield* inside("cat-file", "-s", file)) > UPDATE_BYTES)
+    return yield* new GitFailed({ message: "its update.json is too large" })
+  const updateJson = yield* inside("cat-file", "blob", file)
+  const bundle = Stream.unwrap(
+    ChildProcess.make("git", [`--git-dir=${dir}`, "cat-file", "blob", `${version}:bundle`], {
+      env: ENV,
+      stdin: "ignore",
+      stderr: "inherit",
+    }).pipe(Effect.map((child) => child.stdout)),
+  )
+  return { version, updateJson, bundle } satisfies Release
+})
+
+/** Makes a plain clone check out this commit. Fails unless main contains it. */
+export const checkOutForClones = Effect.fnUntraced(function* (commit: string) {
+  const inside = [`--git-dir=${yield* repositoryDir}`]
+  yield* git([...inside, "merge-base", "--is-ancestor", commit, MAIN]).pipe(
+    Effect.mapError(() => new GitFailed({ message: `main does not contain its commit ${commit}` })),
+  )
+  yield* git([...inside, "update-ref", "--no-deref", "HEAD", commit])
+})
+
+const answer = (status: number, text: string, headers = {}) =>
+  HttpServerResponse.text(`${text}\n`, { status, headers })
+const notFound = answer(404, "This node hosts no code here.")
+
+/** The whole request, unpacked, unless that is too much for one who only reads. */
+const readBody = Effect.fnUntraced(function* (request: HttpServerRequest.HttpServerRequest) {
+  const body = yield* request.arrayBuffer.pipe(
+    Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(READ_BYTES)),
+    Effect.mapError(() => answer(413, "The request is too large.")),
+  )
+  if (request.headers["content-encoding"] === undefined) return new Uint8Array(body)
+  return yield* Effect.callback<Uint8Array, HttpServerResponse.HttpServerResponse>((resume) =>
+    gunzip(body, { maxOutputLength: READ_BYTES }, (e, unpacked) =>
+      resume(
+        e === null
+          ? Effect.succeed(unpacked)
+          : Effect.fail(
+              (e as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE"
+                ? answer(413, "The request is too large.")
+                : answer(400, "The request is not gzip."),
+            ),
+      ),
+    ),
+  )
+})
+
+/** Splits a CGI program's output into status, headers and body (RFC 3875 §6). */
+const cgiResponse = Effect.fnUntraced(function* <E>(output: Stream.Stream<Uint8Array, E>) {
+  const pull = yield* Stream.toPull(output)
+  let head = Buffer.alloc(0)
+  let end = -1
+  while (end < 0) {
+    if (head.length > 16 * 1024) return yield* Effect.die("git http-backend sent no headers")
+    const more = yield* Effect.catchCause(pull, () => Effect.die("git http-backend did not answer"))
+    head = Buffer.concat([head, ...more])
+    end = head.indexOf("\r\n\r\n")
+  }
+  const headers: Record<string, string> = {}
+  for (const line of head.subarray(0, end).toString("latin1").split("\r\n")) {
+    const colon = line.indexOf(":")
+    headers[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim()
+  }
+  const { status, ...rest } = headers
+  const body = Stream.concat(
+    Stream.succeed<Uint8Array>(head.subarray(end + 4)),
+    Stream.fromPull(Effect.succeed(pull)),
+  )
+  return { status: status === undefined ? 200 : Number.parseInt(status, 10), headers: rest, body }
+})
+
+/**
+ * The three requests of git's smart HTTP protocol, and nothing else. `pushed` runs after each push,
+ * before git on the other side hears that it is over.
+ * ponytail: readers share their places, so 8 slow ones keep others out for up to 10 minutes. Limit
+ * them by address too if that happens; workers never come here.
+ */
+export const layerRepository = (pushed: Effect.Effect<void>) =>
+  HttpRouter.use((router) =>
+    Effect.gen(function* () {
+      const dir = Option.getOrNull(yield* Config.option(repositoryDir))
+      const running = { read: 0, push: 0 }
+
+      const serve = (request: HttpServerRequest.HttpServerRequest, path: string, service: string) =>
+        Effect.gen(function* () {
+          if (dir === null || !/^git-(upload|receive)-pack$/.test(service)) return notFound
+          const kind = service === "git-receive-pack" ? "push" : "read"
+          const { headers, method } = request
+          if (kind === "push" && !(yield* mayPush(headers["authorization"])))
+            return answer(401, "Pushing takes the node's push token, as the password.", {
+              "www-authenticate": 'Basic realm="the push token, as the password"',
+            })
+          const post = method === "POST"
+          const body = post && kind === "read" ? yield* readBody(request) : new Uint8Array()
+          if (running[kind] >= (kind === "push" ? PUSHERS : READERS))
+            return answer(503, "Too many others are at it. Try again in a minute.", {
+              "retry-after": "60",
+            })
+          const command = ChildProcess.make(
+            "git",
+            [...SETTINGS, "-c", `http.receivepack=${kind === "push"}`, "http-backend"],
+            {
+              env: {
+                ...ENV,
+                PATH_TRANSLATED: `${dir}${path}`,
+                GIT_HTTP_EXPORT_ALL: "1",
+                REQUEST_METHOD: method,
+                QUERY_STRING: post ? "" : `service=${service}`,
+                CONTENT_TYPE: post ? `application/x-${service}-request` : "",
+                CONTENT_LENGTH: kind === "read" ? String(body.length) : undefined,
+                GIT_PROTOCOL: /^version=[12]$/.exec(headers["git-protocol"] ?? "")?.[0],
+              },
+              stdin: post && kind === "push" ? Stream.orDie(request.stream) : Stream.make(body),
+              stderr: "inherit",
+              forceKillAfter: "10 seconds",
+            },
+          )
+          // The process belongs to the request, and ends with it. Its place is free once it ended.
+          const child = yield* Effect.gen(function* () {
+            running[kind]++
+            const free = Effect.sync(() => void running[kind]--)
+            const child = yield* command.pipe(Effect.onError(() => free))
+            yield* child.exitCode.pipe(
+              Effect.timeout(TIME_LIMIT),
+              Effect.catch(() => Effect.ignore(child.kill())),
+              Effect.ensuring(free),
+              Effect.forkScoped({ startImmediately: true }),
+            )
+            return child
+          }).pipe(Effect.uninterruptible)
+          const { status, headers: answered, body: output } = yield* cgiResponse(child.stdout)
+          return HttpServerResponse.stream(
+            post && kind === "push" ? Stream.ensuring(output, pushed) : output,
+            { status, headers: answered },
+          )
+        }).pipe(Effect.catchIf(HttpServerResponse.isHttpServerResponse, Effect.succeed))
+
+      yield* router.add("GET", "/schwartz.git/info/refs", (request) =>
+        serve(
+          request,
+          "/info/refs",
+          new URLSearchParams(request.url.split("?")[1]).get("service") ?? "",
+        ),
+      )
+      yield* router.add("POST", "/schwartz.git/git-upload-pack", (request) =>
+        serve(request, "/git-upload-pack", "git-upload-pack"),
+      )
+      yield* router.add("POST", "/schwartz.git/git-receive-pack", (request) =>
+        serve(request, "/git-receive-pack", "git-receive-pack"),
+      )
+      // Not the console's page, which git would take for a broken repository.
+      yield* router.add("*", "/schwartz.git/*", notFound)
+    }),
+  )

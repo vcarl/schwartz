@@ -4,6 +4,7 @@ import { Config, Effect, String as Str } from "effect"
 import init from "./migrations/0001-init.ts"
 import workerContract from "./migrations/0002-worker-contract.ts"
 import workerUpdates from "./migrations/0003-worker-updates.ts"
+import pushToken from "./migrations/0004-push-token.ts"
 
 /**
  * Postgres at `DATABASE_URL`. Columns are snake_case in SQL and camelCase in rows; the contents
@@ -22,5 +23,6 @@ export const migrate = PgMigrator.run({
     "1_init": init,
     "2_worker_contract": workerContract,
     "3_worker_updates": workerUpdates,
+    "4_push_token": pushToken,
   }),
 }).pipe(Effect.provide(NodeServices.layer))

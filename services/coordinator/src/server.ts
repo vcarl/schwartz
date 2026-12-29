@@ -23,6 +23,7 @@ import { layerConsole } from "./console.ts"
 import { checkFresh, enrollmentStatus, requestEnrollment } from "./enrollment.ts"
 import { boundsOf, finalize, Intake } from "./intake.ts"
 import { iso, now, Site } from "./node.ts"
+import { layerRepository } from "./repository.ts"
 import { rowsOf } from "./sql.ts"
 import {
   heartbeat,
@@ -189,6 +190,7 @@ export const layerServer = Layer.merge(
       HttpApiBuilder.layer(UpdatesApi).pipe(Layer.provide(UpdateHandlers)),
       OldWorkers,
       layerUpdates,
+      Layer.unwrap(Effect.map(Updates, ({ refresh }) => layerRepository(refresh))),
       layerConsole,
     ),
     { disableListenLog: true },

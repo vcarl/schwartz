@@ -1,43 +1,79 @@
-/** The worker update this node offers (SPEC §5.8, §6.9): two files that the owner puts in `UPDATE_DIR`. */
+/** The worker update this node offers (SPEC §5.8, §6.9), which the owner pushed to its repository. */
+import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { Update, verifyObject } from "@schwartz/contracts"
-import { Config, Context, Effect, FileSystem, Layer, Option, Schema } from "effect"
+import { Context, Effect, FileSystem, Layer, Schema, Semaphore, Stream } from "effect"
 import { HttpRouter, HttpServerResponse } from "effect/http"
+import { checkOutForClones, lastRelease } from "./repository.ts"
 
 /**
- * Reads the update that is offered now, or null. Read anew each time, so that the owner's copy takes
- * effect without a restart. Checking it here only catches mistakes: workers trust their own pin.
+ * Reads the release when the node starts and after each push. The bundle is kept as a file meanwhile,
+ * so that no worker's request starts a process. The checks only catch mistakes: workers trust their
+ * own pin.
  */
 export class Updates extends Context.Service<
   Updates,
-  { readonly dir: string; readonly current: Effect.Effect<Update | null> }
+  {
+    readonly current: Effect.Effect<Update | null>
+    readonly bundleFile: string
+    readonly refresh: Effect.Effect<void>
+  }
 >()("@schwartz/coordinator/Updates") {
   static readonly layer = Layer.effect(
     Updates,
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
-      const dir = Option.getOrNull(yield* Config.option(Config.NonEmptyString("UPDATE_DIR")))
-      if (dir === null) return { dir: "", current: Effect.succeed(null) }
-      const file = join(dir, "update.json")
-      const current = Effect.gen(function* () {
-        if (!(yield* fs.exists(file))) return null
-        const update = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Update))(
-          yield* fs.readFileString(file),
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "schwartz-update-" })
+      const bundleFile = join(dir, "bundle")
+      let known: string | null = null
+      let update: Update | null = null
+
+      const read = Effect.gen(function* () {
+        const release = yield* lastRelease
+        if (release === null) return null
+        if (release.version === known) return update
+        const next = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Update))(
+          release.updateJson,
           { onExcessProperty: "error" },
         )
-        if (!verifyObject(update.releaseKey, update))
+        if (!verifyObject(next.releaseKey, next))
           return yield* Effect.fail("its signature does not match")
-        const { size } = yield* fs.stat(join(dir, `${update.bundle}.bundle`))
-        if (Number(size) !== update.size) return yield* Effect.fail("its bundle has another size")
-        return update
-      }).pipe(
+        const hash = createHash("sha256")
+        let size = 0
+        const file = join(dir, "next")
+        yield* release.bundle.pipe(
+          Stream.tap((chunk) =>
+            Effect.sync(() => {
+              hash.update(chunk)
+              size += chunk.length
+            }),
+          ),
+          Stream.run(fs.sink(file)),
+        )
+        if (size !== next.size || hash.digest("hex") !== next.bundle)
+          return yield* Effect.fail("its bundle is not the one it names")
+        yield* checkOutForClones(next.commit)
+        yield* fs.rename(file, bundleFile)
+        known = release.version
+        return next
+      })
+      const refresh = read.pipe(
         Effect.catch((e) =>
-          Effect.logWarning(`${file} is not offered to workers: ${String(e)}`).pipe(
+          Effect.logWarning(`the pushed release is not offered to workers: ${String(e)}`).pipe(
             Effect.as(null),
           ),
         ),
+        Effect.flatMap((next) =>
+          Effect.sync(() => {
+            if (next === null) known = null
+            update = next
+          }),
+        ),
+        Semaphore.makeUnsafe(1).withPermits(1),
+        Effect.provide(yield* Effect.context<Effect.Services<typeof read>>()),
       )
-      return { dir, current }
+      yield* refresh
+      return { current: Effect.sync(() => update), bundleFile, refresh }
     }),
   )
 }
@@ -47,7 +83,7 @@ const notFound = HttpServerResponse.empty({ status: 404 })
 /** Open to everyone: it is the source of what runs here, which the license offers to all. */
 export const layerUpdates = HttpRouter.use((router) =>
   Effect.gen(function* () {
-    const { dir, current } = yield* Updates
+    const { bundleFile, current } = yield* Updates
     yield* router.add(
       "GET",
       "/updates/:file",
@@ -56,9 +92,8 @@ export const layerUpdates = HttpRouter.use((router) =>
         const update = yield* current
         if (update === null) return notFound
         if (file === "update.json") return HttpServerResponse.jsonUnsafe(update)
-        // Only the current bundle, whose name was decoded as a digest.
-        if (file !== "source.bundle" && file !== `${update.bundle}.bundle`) return notFound
-        return yield* HttpServerResponse.file(join(dir, `${update.bundle}.bundle`), {
+        if (file !== `${update.bundle}.bundle`) return notFound
+        return yield* HttpServerResponse.file(bundleFile, {
           contentType: "application/octet-stream",
         }).pipe(Effect.orElseSucceed(() => notFound))
       }),
