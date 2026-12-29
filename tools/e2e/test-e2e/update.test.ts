@@ -723,6 +723,13 @@ describe("the owner's tool", () => {
     release.kill("SIGINT")
     await ended
     expect(await readdir(temporary)).toEqual([])
+    // Nor a git that still waits for the node. A signal to git alone does not reach its helpers.
+    const processes = async () => (await run("ps", ["-A", "-o", "args"])).stdout.split("\n")
+    await expect
+      .poll(async () => (await processes()).filter((p) => p.includes(`127.0.0.1:${port}`)), {
+        timeout: 20_000,
+      })
+      .toEqual([])
   })
 
   it.each([
