@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Where Schwartz is going</title>
-    <meta name="description" content="The long-term plan for Schwartz, what works today, what is in development, and what we don't know yet." />
+    <meta name="description" content="The long-term plan for Schwartz, what works today, and what we don't know yet." />
     <link rel="canonical" href="%VITE_ORIGIN%/vision/" />
     <meta property="og:title" content="Where Schwartz is going" />
     <meta property="og:description" content="The long-term plan, what works today, and what we don't know yet." />
@@ -51,8 +51,8 @@
           keeps the records. We expect more than one, run by different people.
         </p>
         <p>
-          In development: a node that hosts its own code in its own git repository. The plan is for
-          it to take patches to that code from the people in its network, so that those who depend
+          A node can host its own code in its own git repository, for anyone who can reach it to
+          clone. Today only its owner can change that code. The plan is for it to take patches to that code from the people in its network, so that those who depend
           on it can propose changes. Who decides what gets in is still an open question.
         </p>
         <p>
@@ -72,15 +72,13 @@
               <li>The node grades the answers</li>
               <li>Code written by a model is graded in a sandbox without network access</li>
               <li>If a machine crashes and isn't back in time, its job goes back in the queue</li>
+              <li>
+                Worker updates are signed, and by default a machine installs one only after the
+                person running it approves
+              </li>
+              <li>A node can host its own code</li>
               <li>An invited person can add a machine with one command, once the worker, the program
                 that does the jobs, is installed</li>
-            </ul>
-          </div>
-          <div>
-            <h3>In development</h3>
-            <ul>
-              <li>Signed worker updates, which the machine's owner can read before approving</li>
-              <li>A node that hosts its own code</li>
             </ul>
           </div>
           <div>
@@ -93,7 +91,7 @@
             </ul>
           </div>
         </div>
-        <p>Our automated tests cover the first column, using a stand-in for llama.cpp, the program that runs the models.</p>
+        <p>Our automated tests cover the first list, using a stand-in for llama.cpp, the program that runs the models.</p>
       </section>
 
       <section>
