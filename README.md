@@ -94,7 +94,7 @@ node services/coordinator/src/main.ts repository token
 
 Start both again. If `create` says that the checkout has only part of the history, run `git fetch --unshallow origin` and repeat it.
 
-- **`repository create <from>`** copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`. Instead of `.` it takes the address of a repository, such as `https://github.com/you/schwartz.git` for your fork.
+- **`repository create <from>`** copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`. Instead of `.` it takes the address of a repository, such as `https://github.com/you/schwartz.git` for your fork. `REPOSITORY_DIR` cannot be a mounted volume itself: name a directory inside it.
 - **`repository token`** prints the push token, once. Keep it in your password manager. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything.
 
 **On your own computer**, which is where you push and release from, install [Node.js](https://nodejs.org) in the version that `.node-version` names, and pnpm (`npm install -g pnpm`). Then, once:
@@ -108,7 +108,7 @@ pnpm install
 
 `-o node` names the node's repository `node`. After a commit, `git push node main` sends it. Git asks for a password: the push token. If you have a clone already, `git remote add node https://owner@node.example.org/schwartz.git` does for it.
 
-A push can write branches and releases, and no branch can be deleted or rewritten by one. To begin again with another history, stop `serve`, move the repository away and run `repository create`. Back it up with Postgres: a copy of the directory, or `git clone --mirror`.
+A push can write branches and releases, and no branch can be deleted or rewritten by one. Tags are refused: if you have set `push.followTags`, use `git push --no-follow-tags node main`. To begin again with another history, stop `serve`, move the repository away and run `repository create`. Back it up with Postgres: a copy of the directory, or `git clone --mirror`.
 
 ### Worker updates
 
@@ -138,7 +138,7 @@ Never copy it to the node. Send each operator the words, or the public key itsel
    op document get "schwartz release key" | node tools/update/src/main.ts release node --key -
    ```
 
-   `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does. It fails if the node does not offer the result.
+   `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does; if you mistype it, run the command again. It fails if the node does not offer the result.
 3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them `main`, for which `git rev-parse --short=20 main` prints the characters in your clone.
 
 Workers ask every 10 minutes. Nothing has to be copied to the node or restarted there.
