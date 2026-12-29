@@ -2,7 +2,7 @@
  * The owner's side of worker updates (SPEC §4.16, §5.9). Runs where the release key is, which is not
  * the node. See `USAGE`.
  */
-import { type ChildProcess, execFile } from "node:child_process"
+import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   createReadStream,
@@ -36,13 +36,19 @@ const USAGE = `usage: node tools/update/src/main.ts <command>
                                              as what its workers should run. <node> is a git remote
                                              or an address; with \`--key -\` the key comes from stdin`
 
-/** Stopped by the person at the keyboard: ends the git that runs, so that what follows cleans up. */
-let running: ChildProcess | undefined
+/**
+ * Stopped by the person at the keyboard: ends the git that runs, so that what follows cleans up. Its
+ * helpers have to end too: on Linux they outlive it, and hold its output open until the node answers.
+ * So git leads a process group of its own, but where it asks for a password, as that takes away the
+ * terminal.
+ */
+const alone = (args: ReadonlyArray<string>) => args[0] !== "credential"
+let endGit = () => {}
 let stopped = false
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   process.on(signal, () => {
     stopped = true
-    running?.kill()
+    endGit()
   })
 
 const git = (
@@ -51,18 +57,29 @@ const git = (
 ): Promise<string> =>
   new Promise((done, failed) => {
     if (stopped) throw new Error("Interrupted.")
-    running = execFile(
-      "git",
-      args,
-      { cwd, env, encoding: "utf8", maxBuffer: Number.POSITIVE_INFINITY },
-      (e, stdout) => {
-        if (stopped) failed(new Error("Interrupted."))
-        else if (e === null) done(stdout.trim())
-        else failed(e)
-      },
-    )
+    const child = spawn("git", args, { cwd, env, detached: alone(args) })
+    endGit = () => {
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+      if (alone(args)) return void process.kill(-child.pid, "SIGTERM")
+      child.kill()
+      child.stdout.destroy()
+      child.stderr.destroy()
+    }
+    let [out, stderr] = ["", ""]
+    child.stdout.setEncoding("utf8").on("data", (text) => {
+      out += text
+    })
+    child.stderr.setEncoding("utf8").on("data", (text) => {
+      stderr += text
+    })
+    child.on("error", failed)
+    child.on("close", (code) => {
+      if (stopped) failed(new Error("Interrupted."))
+      else if (code === 0) done(out.trim())
+      else failed(Object.assign(new Error(`git ${args[0]} failed (${code})`), { stderr }))
+    })
     // It may end without reading it.
-    running.stdin?.on("error", () => {}).end(input)
+    child.stdin.on("error", () => {}).end(input)
   })
 
 const describe = (publicKey: string) => ({
