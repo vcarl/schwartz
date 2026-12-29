@@ -146,8 +146,16 @@ it("reads the console's command and saves the node; the environment wins (SPEC ย
     coordinatorUrl: "https://node.example",
     coordinatorPublicKey: generateKeyPair().publicKey,
   }
-  const args = enrollArguments({ ...node, token: `-${"A".repeat(21)}` }).split(" ")
-  expect(parsePairing(args.slice(1))).toEqual({ ...node, token: `-${"A".repeat(21)}` })
+  const pairing = { ...node, token: `-${"A".repeat(21)}`, releaseKey: null }
+  const args = enrollArguments(pairing).split(" ")
+  expect(parsePairing(args.slice(1))).toEqual(pairing)
+  const offering = { ...pairing, releaseKey: generateKeyPair().publicKey }
+  const more = enrollArguments(offering).split(" ")
+  expect(parsePairing(more.slice(1))).toEqual(offering)
+  // The node writes this command, and may not choose the update mode with it (SPEC ยง4.16).
+  expect(parsePairing([...args.slice(1), "--mode=automatic"])).toBeNull()
+  expect(parsePairing([...more.slice(1), "--mode=automatic"])).toBeNull()
+  expect(parsePairing([...args.slice(1), "--release-key=short"])).toBeNull()
   expect(parsePairing(args.slice(2))).toBeNull()
   expect(parsePairing([...args.slice(1, 3), "--token=short"])).toBeNull()
 

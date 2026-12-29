@@ -9,6 +9,7 @@ import {
   Purpose,
   Receipt,
   ReleaseRef,
+  UpdateStatusRequest,
   UsageCounts,
 } from "@schwartz/contracts"
 import {
@@ -48,6 +49,7 @@ const WorkerView = Schema.Struct({
   drainedAt: Schema.NullOr(Time),
   drainedBy: Schema.NullOr(Schema.String),
   revokedAt: Schema.NullOr(Time),
+  updateStatus: Schema.NullOr(UpdateStatusRequest),
   ticket: Schema.NullOr(StoredTicket),
   progress: Schema.NullOr(Schema.Int),
   leaseExpiresAt: Schema.NullOr(Time),
@@ -60,7 +62,8 @@ export const workers = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   const rows = yield* rowsOf(WorkerView)(sql`
     SELECT o.handle AS operator_handle, w.enrollment, w.advertisement,
-      w.last_seen_at, w.drained_at, d.handle AS drained_by, w.revoked_at, t.ticket, t.progress, t.lease_expires_at, ended.*
+      w.last_seen_at, w.drained_at, d.handle AS drained_by, w.revoked_at,
+      w.update_status, t.ticket, t.progress, t.lease_expires_at, ended.*
     FROM workers w
     JOIN operators o ON o.id = w.operator_id
     LEFT JOIN operators d ON d.id = w.drained_by
@@ -118,6 +121,12 @@ export const workers = Effect.gen(function* () {
               issuedAt: ticket.issuedAt,
               leaseExpiresAt: r.leaseExpiresAt.toISOString(),
             },
+      update: r.updateStatus && {
+        commit: r.updateStatus.commit,
+        mode: r.updateStatus.mode,
+        state: r.updateStatus.state,
+        signedAt: r.updateStatus.signedAt,
+      },
       last30Days: { accepted: r.accepted, rejected: r.rejected, expired: r.expired },
     }
   })

@@ -122,8 +122,10 @@ export const enrollArguments = (pairing: {
   readonly coordinatorUrl: string
   readonly coordinatorPublicKey: string
   readonly token: string
+  /** Null if the node offers no updates (SPEC §4.16). */
+  readonly releaseKey: string | null
 }): string =>
-  `enroll --coordinator=${pairing.coordinatorUrl} --coordinator-key=${pairing.coordinatorPublicKey} --token=${pairing.token}`
+  `enroll --coordinator=${pairing.coordinatorUrl} --coordinator-key=${pairing.coordinatorPublicKey} --token=${pairing.token}${pairing.releaseKey === null ? "" : ` --release-key=${pairing.releaseKey}`}`
 
 /** A worker's current claim of what it offers, signed by its machine key. */
 export const Advertisement = Schema.Struct({

@@ -3,6 +3,7 @@
  * drives this host's Docker engine through its socket and shares no files with it. The commands come
  * from the file itself, so a wrong step fails here. The runtime is the stand-in, laid over the image
  * the install built; the weights come from a local HTTPS server. The systemd unit cannot run here.
+ * The code comes from the node, and so does an update, which is built and tried for real.
  */
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -25,13 +26,22 @@ import {
 import {
   containerHostIp,
   type Proc,
+  ROOT,
   type Scenario,
   spawnCommand,
   startScenario,
   waitFor,
 } from "../src/harness.ts"
-import { docker, guideBlock, guideSpans, serveOverHttps, writeContext } from "../src/join-guide.ts"
-import { jobState, tickets, waitForPolls, workerRows } from "../src/queries.ts"
+import {
+  docker,
+  guideBlock,
+  guideSpans,
+  nextVersion,
+  publishUpdate,
+  serveOverHttps,
+  writeContext,
+} from "../src/join-guide.ts"
+import { jobState, tickets, updateStatus, waitForPolls, workerRows } from "../src/queries.ts"
 import { Transcript } from "../src/review.ts"
 
 const MACHINE = "schwartz-e2e-machine"
@@ -45,7 +55,7 @@ const inMachine = (command: string, pathAdded = true): Proc =>
     "docker",
     [
       // The wrapper passes ALLOW_HTTP on from its caller: the node here is plain http.
-      ...["exec", "-w", "/root", "-e", "ALLOW_HTTP=1"],
+      ...["exec", "-w", "/root", "-e", "ALLOW_HTTP=1", "-e", "UPDATE_SECONDS=5"],
       ...(pathAdded ? ["-e", `PATH=${PATH_IN_MACHINE}`] : []),
       ...[MACHINE, "sh", "-c", command],
     ],
@@ -64,6 +74,17 @@ const logged = async (title: string, command: string, proc: Proc) => {
   const code = await proc.exited
   transcript.add(title, command, { stdout: proc.stdout(), stderr: proc.stderr(), code })
   return proc
+}
+
+/** Every version of the worker that is installed: an update has a tag of its own. */
+const images = async () =>
+  (await docker("images", "--format", "{{.Repository}}:{{.Tag}}", "schwartz-worker"))
+    .split("\n")
+    .filter((image) => image !== "")
+const stopWorkers = async () => {
+  for (const image of await images())
+    for (const id of (await docker("ps", "-q", "--filter", `ancestor=${image}`)).split("\n"))
+      if (id !== "") await docker("kill", id).catch(() => "")
 }
 
 const exists = async (...args: Array<string>) => (await docker(...args)).trim() !== ""
@@ -95,17 +116,27 @@ afterAll(async () => {
   // Only what this test made: the checks above showed that none of it existed before.
   const quiet = (...args: Array<string>) => docker(...args).catch(() => "")
   await quiet("rm", "-f", MACHINE)
-  for (const id of (await quiet("ps", "-aq", "--filter", "ancestor=schwartz-worker")).split("\n"))
-    if (id !== "") await quiet("rm", "-f", id)
+  const made = await images().catch(() => [])
+  for (const image of made)
+    for (const id of (await quiet("ps", "-aq", "--filter", `ancestor=${image}`)).split("\n"))
+      if (id !== "") await quiet("rm", "-f", id)
   await quiet("network", "rm", NETWORK)
   await quiet("volume", "rm", "schwartz-worker")
-  await quiet("image", "rm", "schwartz-worker")
+  for (const image of made) await quiet("image", "rm", image)
   await rm(scratch, { recursive: true, force: true })
 })
 
 describe("Linux on CPU", () => {
-  it("installs, checks, joins, chooses a model, runs unattended, survives a restart, drains and leaves", async () => {
-    // The machine: its own network, the repository copied in (the guide says `git clone`).
+  it("installs, checks, joins, chooses a model, runs unattended, survives a restart, updates, drains and leaves", async () => {
+    const started = await startScenario({ console: true, reachableFromContainers: true })
+    scenario = started.scenario
+    closeScenario = started.close
+    const s = scenario
+    const releaseKey = s.releaseKey.file
+    const pushTo = await s.hostCode(ROOT)
+    const { commit } = await publishUpdate(ROOT, releaseKey, pushTo)
+
+    // The machine, in its own network. Git is in its image.
     await docker("network", "create", NETWORK)
     await docker(
       "run",
@@ -121,21 +152,14 @@ describe("Linux on CPU", () => {
       "docker:cli",
       "infinity",
     )
-    await ok(
-      spawnCommand(
-        "sh",
-        ["-c", `git archive --prefix=schwartz/ HEAD | docker cp - ${MACHINE}:/root`],
-        process.env,
-      ),
-    )
 
-    const [clone, ...install] = await guideBlock("Install")
-    // A local copy stands in for the clone; the line itself must name this repository over https.
-    expect(clone).toMatch(/^git clone https:\/\/\S+\/schwartz(\.git)?$/)
-    const installed = await ok(
-      await logged("Install", install.join("\n"), inMachine(install.join("\n"), false)),
-    )
+    const node = `http://${await containerHostIp()}:${new URL(s.origin).port}`
+    const install = [...(await guideBlock("Install")), ...(await guideBlock("Install", 1))]
+      .join(" && \\\n")
+      .replace("https://node.example.org", node)
+    const installed = await ok(await logged("Install", install, inMachine(install, false)))
     expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
+    expect(installed.stdout()).toContain(`${commit.slice(0, 20)}\n`)
     // The script says the directory is not on the PATH, as the guide says it may: it is added above.
     expect(installed.stderr()).toContain("Add /root/.local/bin to your PATH")
 
@@ -163,10 +187,6 @@ describe("Linux on CPU", () => {
       await docker("run", "--rm", "schwartz-worker", "inspect", "/opt/runtime"),
     ) as { runtimeBuild: string }
 
-    const started = await startScenario({ console: true, reachableFromContainers: true })
-    scenario = started.scenario
-    closeScenario = started.close
-    const s = scenario
     const spec = standIn.modelSpec
     const sources = [
       {
@@ -193,6 +213,7 @@ describe("Linux on CPU", () => {
     expect(await wordsShown(alice)).toEqual(printed)
     await alice.page.getByRole("button", { name: /^Confirm machine / }).click()
     await ok(await logged("Join: the command from the console", joinCommand, proc))
+    expect(proc.stderr()).toContain("these twelve words")
     const workerId = (
       JSON.parse(proc.stdout().trim().split("\n").at(-1) ?? "{}") as { workerId: string }
     ).workerId
@@ -228,8 +249,7 @@ describe("Linux on CPU", () => {
     })
 
     // The container dies; the worker comes back with the data it kept, and is the same worker.
-    for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))
-      if (id !== "") await docker("kill", id)
+    await stopWorkers()
     await worker.exited
     transcript.add(
       "Run unattended: `schwartz-worker run`, until the container was killed",
@@ -250,8 +270,39 @@ describe("Linux on CPU", () => {
     expect((await workerRows(s)).map((w) => w.id)).toEqual([workerId])
     expect((await tickets(s)).map((t) => t.workerId)).toEqual([workerId, workerId])
 
-    // Pause, from the console.
+    // An update, read and approved on the machine. The worker ends, and the service manager starts
+    // the command again, which builds the update, tries it and becomes it.
+    const update = await publishUpdate(await nextVersion(join(scratch, "next")), releaseKey, pushTo)
     await alice.page.getByRole("link", { name: "Machines" }).click()
+    await visible(alice.page.getByText("An update waits for approval."))
+    const show = await ok(
+      await logged(
+        "Updates: show",
+        "schwartz-worker update show",
+        inMachine("schwartz-worker update show"),
+      ),
+    )
+    expect(show.stdout()).toContain("+// The next version.")
+    const approve = `schwartz-worker update approve ${update.id.slice(0, 12)}`
+    await ok(await logged("Updates: approve", approve, inMachine(approve)))
+    expect(await worker.exited, worker.stderr()).toBe(75)
+    worker = serve()
+    await waitFor(
+      "the update to run",
+      async () => {
+        const status = await updateStatus(s, workerId)
+        if (status?.state === "failed") throw new Error("the update failed")
+        return status?.commit === update.commit && status.state === "current"
+      },
+      600,
+    ).catch((e) => {
+      throw new Error(`${e.message}\n--- worker\n${worker.stderr()}`)
+    })
+    const image = `schwartz-worker:${update.id.slice(0, 12)}`
+    expect(await exists("ps", "-q", "--filter", `ancestor=${image}`)).toBe(true)
+    expect(await images()).toContain("schwartz-worker:latest")
+
+    // Pause, from the console.
     await alice.page.getByRole("button", { name: `Drain worker ${workerId}` }).click()
     await visible(
       alice.page
@@ -270,11 +321,10 @@ describe("Linux on CPU", () => {
         .getByRole("row", { name: new RegExp(workerId) })
         .getByRole("cell", { name: "revoked" }),
     )
-    for (const id of (await docker("ps", "-q", "--filter", "ancestor=schwartz-worker")).split("\n"))
-      if (id !== "") await docker("kill", id)
+    await stopWorkers()
     await worker.exited
     transcript.add(
-      "Run unattended: `schwartz-worker run`, started again with the data it kept",
+      "Run unattended: `schwartz-worker run`, started again to install the update",
       "schwartz-worker run",
       {
         stdout: worker.stdout(),

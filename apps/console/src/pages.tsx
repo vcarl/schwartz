@@ -15,6 +15,7 @@ import {
   msUntilNextExpiry,
   remaining,
   ticketsByOutcome,
+  updateNotice,
   workerState,
 } from "./logic.ts"
 import { getAssertion } from "./passkey.ts"
@@ -172,6 +173,7 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
   const state = workerState(w, now)
   const t = w.currentTicket
   const id = w.workerId
+  const notice = updateNotice(w)
   const post = (done: string, f: Parameters<typeof call<unknown, unknown>>[0]) =>
     run(done, () => call(f))
   return (
@@ -180,6 +182,13 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
         {id}
         <br />
         <small>{w.hardwareClass}</small>
+        {notice !== null && (
+          <p>
+            <small>
+              {notice.text} {notice.command !== null && <code>{notice.command}</code>}
+            </small>
+          </p>
+        )}
       </th>
       {owner && <td>{w.operatorHandle}</td>}
       <td>{state}</td>

@@ -5,6 +5,7 @@ export { type EnrollOutcome, enroll } from "./enroll.ts"
 export { fakeRuntimeLayer } from "./fake-runtime.ts"
 export { readGgufHeader } from "./gguf.ts"
 export { llamacppRuntimeLayer } from "./llamacpp.ts"
+export { lockHome } from "./lock.ts"
 export { type Outcome, runForever, runOnce, type WorkerConfig } from "./loop.ts"
 export {
   enrollmentRequest,
@@ -18,6 +19,16 @@ export { makeNetwork, type Network } from "./network.ts"
 export { Runtime } from "./runtime.ts"
 export { type NodeAddress, parsePairing, readNode, saveNode } from "./settings.ts"
 export { seal } from "./ticket.ts"
+export {
+  askForUpdate,
+  askRestart,
+  describeOffer,
+  fetchBundle,
+  forgetHome,
+  restoreHome,
+  saveHome,
+  updateSettings,
+} from "./update.ts"
 export {
   addModelSpec,
   addWeights,

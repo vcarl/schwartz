@@ -1,0 +1,204 @@
+/**
+ * The owner's side of worker updates (SPEC §4.16, §5.9). Runs where the release key is, which is not
+ * the node. See `USAGE`.
+ */
+import { type ChildProcess, execFile } from "node:child_process"
+import { createHash } from "node:crypto"
+import {
+  createReadStream,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { pipeline } from "node:stream/promises"
+import {
+  exportPrivateKey,
+  generateKeyPair,
+  importPrivateKey,
+  keyIdOf,
+  RELEASE_REF,
+  releaseKeyWordsOf,
+  signObject,
+  UPDATE_PATH,
+  UPDATE_REF,
+  updateIdOf,
+} from "@schwartz/contracts"
+
+const USAGE = `usage: node tools/update/src/main.ts <command>
+  keygen <file>                              make a release key, in a file outside any clone. Keep it
+                                             off the node, and back it up
+  release <node> --key <file> [<commit>]     sign a commit (default: HEAD) of the repository in the
+                                             current directory, and push it to the node's repository
+                                             as what its workers should run. <node> is a git remote
+                                             or an address; with \`--key -\` the key comes from stdin`
+
+/** Stopped by the person at the keyboard: ends the git that runs, so that what follows cleans up. */
+let running: ChildProcess | undefined
+let stopped = false
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
+  process.on(signal, () => {
+    stopped = true
+    running?.kill()
+  })
+
+const git = (
+  args: ReadonlyArray<string>,
+  { cwd = process.cwd(), input = "", env = process.env } = {},
+): Promise<string> =>
+  new Promise((done, failed) => {
+    if (stopped) throw new Error("Interrupted.")
+    running = execFile(
+      "git",
+      args,
+      { cwd, env, encoding: "utf8", maxBuffer: Number.POSITIVE_INFINITY },
+      (e, stdout) => {
+        if (stopped) failed(new Error("Interrupted."))
+        else if (e === null) done(stdout.trim())
+        else failed(e)
+      },
+    )
+    // It may end without reading it.
+    running.stdin?.on("error", () => {}).end(input)
+  })
+
+const describe = (publicKey: string) => ({
+  releaseKey: publicKey,
+  words: releaseKeyWordsOf(keyIdOf(publicKey)).join(" "),
+})
+
+const readKey = (file: string) => {
+  const pem = readFileSync(file === "-" ? 0 : file, "utf8")
+  try {
+    return importPrivateKey(pem)
+  } catch {
+    throw new Error(
+      "What it was given is no release key. It has to be the whole file, with its lines.",
+    )
+  }
+}
+
+const release = async (remote: string, keyFile: string, name: string) => {
+  const pair = readKey(keyFile)
+  const repository = resolve(await git(["rev-parse", "--absolute-git-dir"]))
+  if ((await git(["rev-parse", "--is-shallow-repository"])) === "true")
+    throw new Error("This clone has only part of the history. Run `git fetch --unshallow` first.")
+  const url = await git(["ls-remote", "--get-url", "--", remote])
+  if (!/^https?:\/\//.test(url)) throw new Error(`${remote} is not the address of a node: ${url}`)
+  const commit = await git(["rev-parse", "--verify", "--end-of-options", `${name}^{commit}`])
+  // The version before this one calls it (SPEC §5.8).
+  await git(["cat-file", "-e", `${commit}:apps/worker/install.sh`])
+  const odd = (await git(["ls-tree", "-r", "--full-tree", commit]))
+    .split("\n")
+    .find((line) => !/^100[67][45][45] blob /.test(line))
+  if (odd !== undefined)
+    throw new Error(`Workers take only plain files, no links or submodules: ${odd}`)
+
+  const work = mkdtempSync(join(tmpdir(), "schwartz-release-"))
+  try {
+    // A repository with nothing but this commit's history, so that no other branch gets out.
+    const bare = join(work, "repo.git")
+    const format = await git(["rev-parse", "--show-object-format"])
+    await git(["init", "--quiet", "--bare", `--object-format=${format}`, bare])
+    // fsck, as workers do it: better refused here than on every machine.
+    const fetch = ["-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags"]
+    await git([...fetch, repository, `+${commit}:${UPDATE_REF}`], { cwd: bare })
+    await git(["symbolic-ref", "HEAD", UPDATE_REF], { cwd: bare })
+    const file = join(work, "bundle")
+    await git(["bundle", "create", "--quiet", file, "HEAD", UPDATE_REF], { cwd: bare })
+    const hash = createHash("sha256")
+    await pipeline(createReadStream(file), hash)
+    const update = signObject(pair, {
+      kind: "worker-update" as const,
+      commit,
+      bundle: hash.digest("hex"),
+      size: statSync(file).size,
+      signedAt: new Date().toISOString(),
+      releaseKey: pair.publicKey,
+    })
+    writeFileSync(join(work, "update.json"), JSON.stringify(update))
+
+    // One push for the code and the release: both arrive or neither. The commit goes to main unless
+    // main has it already, as when the owner goes back to an earlier one.
+    const files: Array<string> = []
+    for (const name of ["bundle", "update.json"]) {
+      const blob = await git(["hash-object", "-w", "--no-filters", join(work, name)], { cwd: bare })
+      files.push(`100644 blob ${blob}\t${name}\n`)
+    }
+    const tree = await git(["mktree"], { cwd: bare, input: files.join("") })
+    // The push token goes along from the first request on: whoever has it does not wait for readers.
+    const credential = await git(["credential", "fill"], { input: `url=${url}\n\n` })
+    const [user, token] = ["username", "password"].map(
+      (name) => new RegExp(`^${name}=(.*)$`, "m").exec(credential)?.[1] ?? "",
+    )
+    const settings = Number(process.env["GIT_CONFIG_COUNT"] ?? 0)
+    const env = {
+      ...process.env,
+      GIT_CONFIG_COUNT: `${settings + 1}`,
+      [`GIT_CONFIG_KEY_${settings}`]: "http.extraHeader",
+      [`GIT_CONFIG_VALUE_${settings}`]: `Authorization: Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`,
+    }
+    await git([...fetch, url, "+refs/heads/main:refs/node/main"], { cwd: bare, env })
+    const missing = await git(["rev-list", "--max-count=1", commit, "^refs/node/main"], {
+      cwd: bare,
+    })
+    // Whoever has the push token can add commits there. The owner is the one to know theirs.
+    const others = await git(["rev-list", "--count", "refs/node/main", `^${commit}`], { cwd: bare })
+    if (others !== "0")
+      process.stderr.write(
+        `The node's main holds ${others} commit${others === "1" ? "" : "s"} that this release does not. That is right if you go back to an earlier version. If you did not push them, someone else has the push token: run \`repository token\` on the node.\n`,
+      )
+    const code = missing === "" ? [] : [`${commit}:refs/heads/main`]
+    await git(["push", "--quiet", "--atomic", url, ...code, `+${tree}:${RELEASE_REF}`], {
+      cwd: bare,
+      env,
+    })
+    await git(["credential", "approve"], { input: `${credential}\n\n` })
+
+    const id = updateIdOf(update)
+    const offered = await (
+      await globalThis.fetch(new URL(UPDATE_PATH, new URL(url).origin), {
+        signal: AbortSignal.timeout(60_000),
+      })
+    ).text()
+    if (!offered.includes(update.signature))
+      throw new Error(
+        "The release was pushed, but the node does not offer it. Its log says why. Is this key the node's RELEASE_KEY?",
+      )
+    return { id, commitToCompare: commit.slice(0, 20), ...update }
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+const main = async (): Promise<unknown> => {
+  const args = process.argv.slice(2)
+  const [command, file] = args
+  if (command === "keygen" && file !== undefined && args.length === 2) {
+    // Git does not ignore it, and one `git add` too many would publish it.
+    const inside = await git(["rev-parse", "--is-inside-work-tree"], {
+      cwd: dirname(resolve(file)),
+    }).catch(() => "")
+    if (inside === "true")
+      throw new Error(`${resolve(file)} is inside a clone. Name a place outside it.`)
+    const pair = generateKeyPair()
+    writeFileSync(file, exportPrivateKey(pair), { flag: "wx", mode: 0o600 })
+    return describe(pair.publicKey)
+  }
+  if (command === "release" && args[2] === "--key" && args.length <= 5) {
+    const [remote, key, commit = "HEAD"] = [args[1], args[3], args[4]]
+    if (remote !== undefined && key !== undefined) return release(remote, key, commit)
+  }
+  throw new Error(USAGE)
+}
+
+main().then(
+  (value) => void process.stdout.write(`${JSON.stringify(value)}\n`),
+  (e: Error & { stderr?: string }) => {
+    process.stderr.write(`${e.stderr?.trim() || e.message}\n`)
+    process.exitCode = 1
+  },
+)
