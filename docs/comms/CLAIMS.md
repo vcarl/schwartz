@@ -20,17 +20,17 @@ Public copy about Schwartz states only the facts listed here: site, posts, newsl
 | `what` | Schwartz is an early prototype of a network where people's own machines run AI models. The first use is testing how well models perform. | [`README.md`](../../README.md) | Don't state or suggest the size of the network. |
 | `open` | The code is public under the AGPL-3.0. | [`LICENSE`](../../LICENSE) | |
 | `join` | An invited person can add a machine with one command, then check that the same six words appear on both screens. | [`join-linux.test.ts`](../../tools/e2e/test-e2e/join-linux.test.ts), [`JOIN.md`](../JOIN.md) | Installing the worker comes first. Invite-only, and not taking new operators now. |
-| `platforms` | The worker is written for Linux, for Windows through WSL2, and for Macs with Apple silicon. | [`JOIN.md`](../JOIN.md) | The automated join test covers Linux on a CPU. The Mac test covers installing and the self-check. |
+| `platforms` | The worker is written for Linux, for Windows through WSL2, and for Macs with Apple silicon. | [`JOIN.md`](../JOIN.md) | The automated join test covers Linux on a CPU. The Mac test covers only installing and the self-check, and isn't part of CI. No automated test covers NVIDIA GPUs or WSL2, so don't say "tested on" for those. |
 | `runtime` | Models run on llama.cpp. | [`llamacpp.ts`](../../packages/worker-core/src/llamacpp.ts), [`runtime.test.ts`](../../tools/e2e/test-e2e/runtime.test.ts) | The automated tests use a stand-in for llama.cpp. |
 | `assigned` | The node assigns the work; operators don't pick their jobs. | [`job.test.ts`](../../tools/e2e/test-e2e/job.test.ts) | Operators do choose which models their machine holds. |
-| `signed` | Each result is signed by the machine that sent it, and the node answers with a signed receipt. | [`job.test.ts`](../../tools/e2e/test-e2e/job.test.ts), [`refused.test.ts`](../../tools/e2e/test-e2e/refused.test.ts) | Shows which key sent a result, not which model produced it. |
-| `graded` | The node grades the answers. Machines send back what the model wrote, never a score. | [`job.test.ts`](../../tools/e2e/test-e2e/job.test.ts), [`rules.test.ts`](../../tools/boundaries/src/rules.test.ts) | A grade judges the answer. It doesn't show which model wrote it. |
+| `signed` | Each result is signed by the machine that sent it. The node gives a signed receipt for each one it checks, whether it accepts or rejects it. | [`job.test.ts`](../../tools/e2e/test-e2e/job.test.ts), [`refused.test.ts`](../../tools/e2e/test-e2e/refused.test.ts) | Shows which key sent a result, not which model produced it. A result that is late or from an unknown key is refused without a receipt. |
+| `graded` | The node grades the answers. Machines send back what the model wrote and measurements of the run, never a score. | [`job.test.ts`](../../tools/e2e/test-e2e/job.test.ts), [`rules.test.ts`](../../tools/boundaries/src/rules.test.ts) | A grade judges the answer. It doesn't show which model wrote it. |
 | `sandbox` | Code written by a model is graded in a sandbox without network access, on the node's side. | [`sandbox.test.ts`](../../packages/scorers/test-e2e/sandbox.test.ts) | |
 | `text-only` | Your machine runs the model, but never runs code that the model writes. | [`JOIN.md`](../JOIN.md), [`rules.test.ts`](../../tools/boundaries/src/rules.test.ts) | Model files are the main risk: a malicious one could exploit a bug in llama.cpp. Link to `JOIN.md` when discussing safety. |
 | `outbound` | The worker only makes outgoing connections, so there is no port to open in your router. | [`JOIN.md`](../JOIN.md), [`network.test.ts`](../../packages/worker-core/test/network.test.ts) | |
-| `recovery` | If a machine crashes partway through a job, the job goes back in the queue for another machine. | [`crash.test.ts`](../../tools/e2e/test-e2e/crash.test.ts) | If the machine is back in time, it continues the job itself. |
+| `recovery` | If a machine crashes partway through a job and isn't back in time, the job goes back in the queue, where another machine that has the model can take it. | [`crash.test.ts`](../../tools/e2e/test-e2e/crash.test.ts) | If the machine is back in time, it continues the job itself. By default a job stops after five failed attempts, until the node's owner queues it again. |
 | `evals` | Earlier work, at vcarl.com/evals, tests dozens of open-weight models on one workstation. | <https://vcarl.com/evals/llms.txt> | It is the predecessor's data, not Schwartz's. For exact counts, read the page that day and give the date. |
-| `why` | A benchmark score describes one combination of weights, quantization and machine. Yours is probably a different one. | <https://vcarl.com/evals/llms/methodology.md> | |
+| `why` | A benchmark score describes one setup: the weights, quantization, runtime and settings. Speed and memory use also depend on the machine. Yours is probably a different setup. | <https://vcarl.com/evals/llms/methodology.md> | Don't say that the same setup answers better or worse on other hardware. We have no results that show it. |
 
 ## Unmerged
 
@@ -49,7 +49,7 @@ Public copy about Schwartz states only the facts listed here: site, posts, newsl
 | `capacity` | The long-term plan includes selling capacity you don't use and buying more for a burst. None of that is built. |
 | `many-nodes` | We expect more than one node, run by different people. Links between nodes aren't designed yet. |
 | `patches` | The plan is for a node to take patches to its code from the people in its network. |
-| `maintenance` | Later, some of the work a network hands out could be maintaining the network itself. |
+| `maintenance` | One idea for later, not designed or built: some of the work a network hands out could be maintaining the network itself. |
 | `people` | Further out, we want nodes to help coordinate people as well as machines. |
 
 ## Never say

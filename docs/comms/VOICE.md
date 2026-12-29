@@ -33,8 +33,8 @@ Avoid hype ("revolutionary", "unlock", "the future of"), urgency, engagement bai
 
 | Instead of | Write |
 |---|---|
-| Unlock the power of your idle GPU! | A benchmark score describes one combination of weights, quantization and machine. Yours is probably a different one. |
-| Join our decentralized AI revolution | It's an early prototype, and we're not taking new operators yet. You can ask to hear when that changes. |
+| Unlock the power of your idle GPU! | A benchmark score describes one setup: the weights, quantization, runtime and settings. Speed and memory use also depend on the machine. Yours is probably a different setup. |
+| Join our decentralized AI revolution | It's an early prototype, and we're not taking new operators yet. |
 | Trustless, verified inference | Each result is signed by the machine that sent it. That shows which key sent it, not which model wrote it. |
 
 ## The agent's humor
