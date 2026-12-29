@@ -8,6 +8,8 @@ To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md).
 
 A node is the coordinator, the verifier, Postgres, an S3-compatible store and a git repository with the code it runs. The coordinator serves the console, the workers' API and the repository over plain HTTP on one local port. An HTTPS proxy goes in front of it.
 
+**`compose.yaml` in this repository is not for a node that is meant to last.** It keeps Postgres and the object store in memory (`tmpfs`), so all of it is lost whenever their containers are stopped or recreated. Such a node needs a named volume for each of the two.
+
 ### Settings
 
 The coordinator (`node services/coordinator/src/main.ts <command>`) and the verifier (`node services/verifier/src/main.ts run`) read these from the environment:
@@ -175,6 +177,8 @@ Workers ask every 10 minutes. Nothing has to be copied to the node or restarted 
 - **Lost or stolen key:** make another, set it as `RELEASE_KEY` on the node, restart `serve`, release with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once: with the key and the node together, a thief can run code on every machine in automatic mode.
 
 ### Update a node
+
+If Postgres and the object store run from this repository's `compose.yaml`, [everything in them is in memory](#run-a-node), and a `docker compose up` after its image lines changed recreates both containers, which loses all of it. Copy both to named volumes before you run it.
 
 Back up Postgres and `REPOSITORY_DIR` first. In your own copy, with the new version checked out, `git push node HEAD:main` sends it and `git rev-parse HEAD` prints its full commit id. Stop `serve` and the verifier. Then, in the checkout that the node runs from, with the node's settings in the shell's environment, put that id in place of `FULL_COMMIT_ID`. Never check out `main` itself: someone else may have added to it. A node from before it had a repository does [this](#the-nodes-code) instead, once.
 
