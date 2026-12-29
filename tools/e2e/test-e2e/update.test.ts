@@ -3,10 +3,11 @@
  * command, over small repositories made here. Their install.sh is a stand-in that puts the real
  * launcher.sh around this checkout's worker, with a line of its own; join-linux builds a real one.
  */
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, readdir, readFile, rename, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
+import { connect } from "node:net"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import {
@@ -563,6 +564,68 @@ describe("the node's repository (SPEC §5.9)", () => {
     const outsider = { ...repo, node: `${s.coordinatorUrl}/schwartz.git` }
     await expect(publish(outsider, key)).rejects.toThrow("could not read Username")
     expect(await offered()).toBeNull()
+  })
+})
+
+describe("the owner's tool", () => {
+  it("releases while anonymous readers hold all their places", async () => {
+    const repo = await repository("crowded")
+    const key = await newKey("crowded")
+    const { port } = new URL(s.coordinatorUrl)
+    const readers = Array.from({ length: 12 }, () => {
+      const socket = connect(Number(port), "127.0.0.1").on("error", () => {})
+      socket.write(
+        "POST /schwartz.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nx",
+      )
+      return socket
+    })
+    onTestFinished(() => void readers.map((socket) => socket.destroy()))
+    const refs = `${s.coordinatorUrl}/schwartz.git/info/refs?service=git-upload-pack`
+    await waitFor("the places to be taken", async () => (await fetch(refs)).status === 503)
+    const { commit } = await publish(repo, key)
+    expect((await fetch(refs)).status).toBe(503)
+    expect((await offered())?.commit).toBe(commit)
+  })
+
+  it("leaves nothing behind when it is interrupted", async () => {
+    const repo = await repository("interrupted")
+    const key = await newKey("interrupted")
+    const temporary = join(s.dir, "owner-tmp")
+    await mkdir(temporary)
+    let asked = false
+    const silent = createServer(() => {
+      asked = true
+    })
+    await new Promise<void>((r) => silent.listen(0, "127.0.0.1", r))
+    onTestFinished(() => {
+      silent.closeAllConnections()
+      silent.close()
+    })
+    const { port } = silent.address() as { port: number }
+    const main = join(ROOT, "tools/update/src/main.ts")
+    const node = `http://owner:secret@127.0.0.1:${port}/schwartz.git`
+    const release = spawn(process.execPath, [main, "release", node, "--key", key.file], {
+      cwd: repo.dir,
+      env: { ...process.env, TMPDIR: temporary },
+      stdio: "ignore",
+    })
+    const ended = new Promise((resolve) => release.once("exit", resolve))
+    await waitFor("it to ask the node", async () => asked)
+    expect(await readdir(temporary)).toHaveLength(1)
+    release.kill("SIGINT")
+    await ended
+    expect(await readdir(temporary)).toEqual([])
+  })
+
+  it("writes no key into a clone, and says when what it is given is none", async () => {
+    const repo = await repository("careless")
+    const inside = join(repo.dir, "release.key")
+    await expect(tool(repo.dir, "keygen", "release.key")).rejects.toThrow("inside a clone")
+    await expect(tool(s.dir, "keygen", inside)).rejects.toThrow("inside a clone")
+    expect(existsSync(inside)).toBe(false)
+    await expect(publish(repo, { file: join(repo.dir, "flavor.sh") })).rejects.toThrow(
+      "no release key",
+    )
   })
 })
 
