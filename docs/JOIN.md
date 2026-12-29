@@ -151,6 +151,7 @@ After a crash or a power cut the worker starts again, and continues the job it h
 - **Pause:** press **Drain** for the machine in the console. It finishes its job and gets no new one until you resume it.
 - **Stop:** `systemctl --user stop schwartz-worker`, or on a Mac `launchctl bootout gui/$(id -u)/schwartz-worker`. A job in progress goes to another machine, so drain first if you can wait.
 - **Update:** `git pull`, `sh apps/worker/install.sh`, then `systemctl --user restart schwartz-worker`, or on a Mac `launchctl kickstart -k gui/$(id -u)/schwartz-worker`.
+  If `doctor` or the worker then says that a model was chosen in an older format, choose it again: `schwartz-worker model list`, then `schwartz-worker model choose <name>`. Its files stay, so nothing is downloaded again. If it says that the node does not know this version of the worker, the node has to be updated first; tell its owner.
 - **Changed hardware:** a machine whose processor, memory or GPUs changed must join again. Press **Add machine** and run the new command. Its models stay.
 - **Leave:** revoke the machine in the console and stop the service. Then delete the service file, `~/.local/bin/schwartz-worker`, this checkout and the data, models included: `docker volume rm schwartz-worker` and `docker image rm schwartz-worker` on Linux (or `podman`), `~/.local/share/schwartz-worker` on a Mac.
 
@@ -175,4 +176,6 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | `another worker is running with this WORKER_HOME` | The service is running. Stop it before running `run` by hand. |
 | `the hardware or the runtime's backend changed` | Join again, as above. If you changed nothing, a GPU is missing: `nvidia-smi` shows whether the driver sees it. |
 | `model spec ... withdrawn` | The model did not load, and the line says why. It is tried again later by itself. Out of memory is the usual reason: drop the model or close other programs. |
-| No jobs for a long time | Look in the console: the machine should be online and its chosen models on disk. There may be no work for them right now. |
+| `these models get no work here` | The lines below it name each model and what to do. `doctor` lists the same. |
+| `The node refuses our requests (bad-signature). Update the worker` | The node was updated and this worker was not. Update it, as above. |
+| No jobs for a long time | Run `doctor`: it names every chosen model that cannot get work here, and why. In the console the machine should be `online`; it turns `offline` when the node has not heard from it for 90 seconds. If both are fine, there is no work for your models right now. |
