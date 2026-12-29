@@ -133,9 +133,10 @@ describe("Linux on CPU", () => {
     closeScenario = started.close
     const s = scenario
     const releaseKey = join(scratch, "release.key")
-    await publishUpdate(ROOT, releaseKey, s.updateDir)
+    const pushTo = await s.hostCode(ROOT)
+    const { commit } = await publishUpdate(ROOT, releaseKey, pushTo)
 
-    // The machine: its own network, and curl, which every full system has.
+    // The machine, in its own network. Git is in its image.
     await docker("network", "create", NETWORK)
     await docker(
       "run",
@@ -151,14 +152,14 @@ describe("Linux on CPU", () => {
       "docker:cli",
       "infinity",
     )
-    await ok(inMachine("apk add --quiet --no-cache curl"))
 
     const node = `http://${await containerHostIp()}:${new URL(s.origin).port}`
-    const install = (await guideBlock("Install"))
+    const install = [...(await guideBlock("Install")), ...(await guideBlock("Install", 1))]
       .join(" && \\\n")
       .replace("https://node.example.org", node)
     const installed = await ok(await logged("Install", install, inMachine(install, false)))
     expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
+    expect(installed.stdout()).toContain(`${commit.slice(0, 20)}\n`)
     // The script says the directory is not on the PATH, as the guide says it may: it is added above.
     expect(installed.stderr()).toContain("Add /root/.local/bin to your PATH")
 
@@ -271,11 +272,7 @@ describe("Linux on CPU", () => {
 
     // An update, read and approved on the machine. The worker ends, and the service manager starts
     // the command again, which builds the update, tries it and becomes it.
-    const update = await publishUpdate(
-      await nextVersion(join(scratch, "next")),
-      releaseKey,
-      s.updateDir,
-    )
+    const update = await publishUpdate(await nextVersion(join(scratch, "next")), releaseKey, pushTo)
     await alice.page.getByRole("link", { name: "Machines" }).click()
     await visible(alice.page.getByText("An update waits for approval."))
     const show = await ok(

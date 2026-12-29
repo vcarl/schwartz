@@ -32,7 +32,8 @@ it.skipIf(!isMac)(
     const home = join(scratch, "home")
     await mkdir(home)
     const key = join(scratch, "release.key")
-    const { releaseKey } = await publishUpdate(ROOT, key, s.updateDir)
+    const node = await s.hostCode(ROOT)
+    const { commit, releaseKey } = await publishUpdate(ROOT, key, node)
     const env = {
       HOME: home,
       PATH: `${home}/.local/bin:${process.env["PATH"]}`,
@@ -49,9 +50,13 @@ it.skipIf(!isMac)(
       return proc
     }
 
-    const install = (await guideBlock("Install")).join(" && ")
+    const install = [...(await guideBlock("Install")), ...(await guideBlock("Install", 1))].join(
+      " && ",
+    )
     const installed = await ok(install.replace("https://node.example.org", s.coordinatorUrl))
     expect(installed.stderr(), "install").toContain("Installed ")
+    // What the owner reads out, and the operator compares.
+    expect(installed.stdout()).toContain(`${commit.slice(0, 20)}\n`)
 
     const [check] = await guideBlock("Check")
     const init = await ok("schwartz-worker init")
@@ -62,7 +67,7 @@ it.skipIf(!isMac)(
 
     await ok(`schwartz-worker update trust ${releaseKey}`)
     await ok("schwartz-worker update mode automatic")
-    const update = await publishUpdate(await nextVersion(join(scratch, "next")), key, s.updateDir)
+    const update = await publishUpdate(await nextVersion(join(scratch, "next")), key, node)
     // As launchd starts it: by its path, with little on the PATH.
     const start = () =>
       sh(`exec '${home}/.local/bin/schwartz-worker' run`, { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" })

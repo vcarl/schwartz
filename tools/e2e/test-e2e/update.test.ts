@@ -5,21 +5,18 @@
  */
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
-import {
-  copyFile,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  rmdir,
-  symlink,
-  writeFile,
-} from "node:fs/promises"
+import { mkdir, readdir, readFile, rename, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { digestBytes, importPrivateKey, signObject, UPDATE_REF } from "@schwartz/contracts"
+import {
+  digestBytes,
+  importPrivateKey,
+  RELEASE_REF,
+  signObject,
+  UPDATE_REF,
+  type Update,
+} from "@schwartz/contracts"
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest"
 import {
   type Proc,
@@ -37,7 +34,6 @@ let s: Scenario
 let close: (() => Promise<void>) | undefined
 beforeAll(async () => {
   ;({ scenario: s, close } = await startScenario({ acceptSeconds: 60, leaseSeconds: 30 }))
-  await mkdir(s.updateDir)
 })
 afterAll(() => close?.())
 
@@ -58,7 +54,7 @@ chmod 755 "$command.tmp"
 mv "$command.tmp" "$command"
 `
 
-/** A repository for the owner to sign from. */
+/** A repository for the owner to release from, and the node's, made from it. */
 const repository = async (name: string, format = "sha1") => {
   const dir = join(s.dir, name)
   const git = async (...args: Array<string>) =>
@@ -88,7 +84,7 @@ const repository = async (name: string, format = "sha1") => {
     return git("rev-parse", "HEAD")
   }
   const first = await commit("first", { "apps/worker/install.sh": INSTALL, "flavor.sh": "" })
-  return { dir, git, commit, first }
+  return { dir, git, commit, first, node: await s.hostCode(dir) }
 }
 type Repository = Awaited<ReturnType<typeof repository>>
 
@@ -101,23 +97,38 @@ const newKey = async (name: string): Promise<{ file: string; releaseKey: string 
   const file = join(s.dir, `${name}.key`)
   return { file, ...(await tool(s.dir, "keygen", file)) }
 }
-/** Signs a commit, and puts both files on the node as the owner would. */
-const publish = async (repo: Repository, key: { file: string }, commit = "HEAD") => {
-  const out = join(s.dir, `signed-${crypto.randomUUID()}`)
-  const update = (await tool(repo.dir, "sign", "--key", key.file, "--out", out, commit)) as {
+/** Releases a commit, as the owner does. */
+const publish = (repo: Repository, key: { file: string }, commit = "HEAD") =>
+  tool(repo.dir, "release", repo.node, "--key", key.file, commit) as Promise<{
     id: string
     commit: string
     bundle: string
-  }
-  await offer(out)
-  return { ...update, out }
+  }>
+/** Pushes a release that the tool would not make, and the code with it. */
+const push = async (repo: Repository, update: object, bundle: Uint8Array) => {
+  await writeFile(join(repo.dir, ".git/bundle"), bundle)
+  await writeFile(join(repo.dir, ".git/update.json"), JSON.stringify(update))
+  const blob = (file: string) => repo.git("hash-object", "-w", "--no-filters", `.git/${file}`)
+  await writeFile(
+    join(repo.dir, ".git/tree"),
+    `100644 blob ${await blob("bundle")}\tbundle\n100644 blob ${await blob("update.json")}\tupdate.json\n`,
+  )
+  const tree = (await run("sh", ["-c", "git mktree < .git/tree"], { cwd: repo.dir })).stdout.trim()
+  await repo.git("push", "--quiet", repo.node, "HEAD:refs/heads/main", `+${tree}:${RELEASE_REF}`)
 }
-/** The same for a commit that the tool refuses to sign. */
+/** What the node offers now. */
+const offered = async () => {
+  const response = await fetch(`${s.coordinatorUrl}/updates/update.json`)
+  return response.status === 404 ? null : ((await response.json()) as Update)
+}
+const offeredBundle = async ({ bundle }: { bundle: string }) =>
+  new Uint8Array(await (await fetch(`${s.coordinatorUrl}/updates/${bundle}.bundle`)).arrayBuffer())
+/** Signs a commit that the tool refuses to sign. */
 const publishByHand = async (repo: Repository, key: { file: string; releaseKey: string }) => {
   const commit = await repo.git("rev-parse", "HEAD")
   await repo.git("update-ref", UPDATE_REF, commit)
-  await repo.git("bundle", "create", "--quiet", "bundle", UPDATE_REF)
-  const bytes = await readFile(join(repo.dir, "bundle"))
+  await repo.git("bundle", "create", "--quiet", ".git/by-hand", UPDATE_REF)
+  const bytes = await readFile(join(repo.dir, ".git/by-hand"))
   const update = signObject(importPrivateKey(await readFile(key.file, "utf8")), {
     kind: "worker-update" as const,
     commit,
@@ -126,12 +137,29 @@ const publishByHand = async (repo: Repository, key: { file: string; releaseKey: 
     signedAt: new Date().toISOString(),
     releaseKey: key.releaseKey,
   })
-  await writeFile(join(s.updateDir, `${update.bundle}.bundle`), bytes)
-  await writeFile(join(s.updateDir, "update.json"), JSON.stringify(update))
+  await push(repo, update, bytes)
 }
-const offer = async (out: string) => {
-  const files = await readdir(out)
-  for (const file of files.sort()) await copyFile(join(out, file), join(s.updateDir, file))
+
+/** Stands between a worker and the node, and may change what the node answers. Returns its address. */
+const inFront = async (
+  change: (response: Response) => Promise<{ readonly status: number; readonly body: Buffer }>,
+) => {
+  const server = createServer(async (req, res) => {
+    const chunks: Array<Buffer> = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const { status, body } = await change(
+      await fetch(s.coordinatorUrl + req.url, {
+        method: req.method ?? "GET",
+        headers: { "content-type": "application/json" },
+        ...(req.method === "POST" ? { body: Buffer.concat(chunks) } : {}),
+      }),
+    )
+    res.writeHead(status, { "content-type": "application/json" }).end(body)
+  })
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+  onTestFinished(() => void server.close())
+  const { port } = server.address() as { port: number }
+  return `http://127.0.0.1:${port}`
 }
 
 /** Every file of a worker home with its contents, but for what is no data: locks and the restart mark. */
@@ -472,6 +500,72 @@ fi
   })
 })
 
+describe("the node's repository (SPEC §5.9)", () => {
+  /** What someone gets who installs a worker from this node: docs/JOIN.md. */
+  const cloned = async (repo: Repository) => {
+    const dir = join(s.dir, `clone-${crypto.randomUUID()}`)
+    await repo.git("clone", "--quiet", `${s.coordinatorUrl}/schwartz.git`, dir)
+    return (await run("git", ["rev-parse", "HEAD"], { cwd: dir })).stdout.trim()
+  }
+
+  it("gives code that is pushed but not released to nobody who did not ask for it", async () => {
+    const repo = await repository("unreleased")
+    const key = await newKey("unreleased")
+    await publish(repo, key)
+    const rita = await machine("rita", repo)
+    await rita.ok("update", "trust", key.releaseKey)
+    await rita.ok("update", "mode", "automatic")
+    const service = rita.service()
+    await rita.reaches("current", repo.first)
+
+    const second = await repo.commit("second", { "flavor.sh": "# second\n" })
+    await repo.git("push", "--quiet", repo.node, "HEAD:refs/heads/main")
+    expect(await repo.git("ls-remote", repo.node, "refs/heads/main")).toContain(second)
+    expect((await offered())?.commit).toBe(repo.first)
+    expect(await cloned(repo)).toBe(repo.first)
+    // Three more checks at least, as often as this worker makes them.
+    await new Promise((r) => setTimeout(r, 5_000))
+    expect(await rita.status()).toMatchObject({ state: "current", commit: repo.first })
+    expect(service.log()).not.toContain("Installing update")
+
+    // One command releases it, and one goes back.
+    await publish(repo, key)
+    expect(await cloned(repo)).toBe(second)
+    await rita.reaches("current", second)
+    await publish(repo, key, repo.first)
+    expect(await cloned(repo)).toBe(repo.first)
+    expect(await repo.git("ls-remote", repo.node, "refs/heads/main")).toContain(second)
+  })
+
+  it("offers no release that is damaged, or whose code cannot be cloned", async () => {
+    const repo = await repository("damaged")
+    const key = await newKey("damaged")
+    await publish(repo, key)
+    const good = (await offered()) as Update
+    const bundle = await offeredBundle(good)
+    const second = await repo.commit("second", { "flavor.sh": "# second\n" })
+    await repo.git("push", "--quiet", repo.node, "HEAD:refs/heads/main")
+
+    await push(repo, { ...good, commit: second }, bundle)
+    expect(await offered()).toBeNull()
+    await push(repo, good, bundle)
+    expect(await offered()).toEqual(good)
+    await push(repo, good, bundle.with(100, (bundle[100] ?? 0) ^ 1))
+    expect(await offered()).toBeNull()
+    const elsewhere = signObject(importPrivateKey(await readFile(key.file, "utf8")), {
+      ...(({ signature: _, ...rest }) => rest)(good),
+      commit: "0".repeat(40),
+    })
+    await push(repo, elsewhere, bundle)
+    expect(await offered()).toBeNull()
+
+    // And none from someone without the push token, whatever they sign.
+    const outsider = { ...repo, node: `${s.coordinatorUrl}/schwartz.git` }
+    await expect(publish(outsider, key)).rejects.toThrow("could not read Username")
+    expect(await offered()).toBeNull()
+  })
+})
+
 describe("automatic mode", () => {
   /** A machine that takes what `key` signs. */
   const automatic = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv = {}) => {
@@ -536,12 +630,20 @@ fi
 
   it("refuses a wrong signature, another key, an older update and a changed bundle", async () => {
     const repo = await repository("refuses")
-    const erin = await automatic("erin", repo)
+    let lies = false
+    const node = await inFront(async (response) => {
+      const body = Buffer.from(await response.arrayBuffer())
+      if (lies && response.url.endsWith(".bundle"))
+        body[body.length - 30] = (body[body.length - 30] ?? 0) ^ 1
+      return { status: response.status, body }
+    })
+    const erin = await automatic("erin", repo, { COORDINATOR_URL: node })
     const service = erin.service()
     const versions = async () =>
       (await readdir(join(erin.data, "versions")).catch(() => [])).filter((v) => v !== "none")
     await repo.commit("second", { "flavor.sh": "# second\n" })
     const second = await publish(repo, erin.key)
+    const [older, olderBundle] = [(await offered()) ?? {}, await offeredBundle(second)]
     await erin.reaches("current", second.commit)
     const [ranBefore, versionsBefore] = [await erin.ran(), await versions()]
 
@@ -560,7 +662,7 @@ fi
     // The node cannot rename the key: the coordinator refuses to serve what does not verify, so
     // this one comes from a node that lies.
     const third = await publish(repo, erin.key, "HEAD~1")
-    const signed = JSON.parse(await readFile(join(third.out, "update.json"), "utf8"))
+    const signed = await offered()
     const lying = createServer((_req, res) =>
       res.end(JSON.stringify({ ...signed, commit: repo.first })),
     )
@@ -585,14 +687,14 @@ fi
     expect(
       await readFile(join(erin.data, "update", erin.key.releaseKey, "newest"), "utf8"),
     ).toContain(third.id)
-    await refuses("older than one this machine already accepted", () => offer(second.out))
+    await refuses("older than one this machine already accepted", () =>
+      push(repo, older, olderBundle),
+    )
 
     // The signed name, with other bytes of the same length.
+    lies = true
     const fourth = await publish(repo, erin.key)
-    const file = join(s.updateDir, `${fourth.bundle}.bundle`)
-    const bytes = await readFile(file)
-    bytes[bytes.length - 30] = (bytes[bytes.length - 30] ?? 0) ^ 1
-    await writeFile(file, bytes)
+    expect(fourth.commit).not.toBe(second.commit)
     await waitFor("the bytes to be refused", async () =>
       service.log().includes("not what the owner signed"),
     )
@@ -600,7 +702,6 @@ fi
     expect(
       (await versions()).filter((v) => existsSync(join(erin.data, "versions", v, "repo.git"))),
     ).toEqual(versionsBefore)
-    await rm(file)
   })
 
   it("refuses an update with a link once, not at every check", async () => {
@@ -642,24 +743,26 @@ fi
     await grace.ok("update", "approve", update.id)
     await grace.reaches("current", update.commit)
     await accepted(await s.addJob("on-the-fork"))
+    const clone = join(s.dir, "fork-clone")
+    await fork.git("clone", "--quiet", `${s.coordinatorUrl}/schwartz.git`, clone)
+    expect((await run("git", ["rev-parse", "HEAD"], { cwd: clone })).stdout.trim()).toBe(
+      update.commit,
+    )
     expect(service.log()).toContain(`Updated to commit ${update.commit}`)
   })
 
   it("updates a worker so old that the node refuses everything else it asks", async () => {
     // As the node treats workers from before a breaking change (SPEC §6.8).
-    const old = createServer(async (req, res) => {
-      if (req.url?.startsWith("/v2/worker/"))
-        return void res
-          .writeHead(403, { "content-type": "application/json" })
-          .end(JSON.stringify({ _tag: "RequestRefused", reason: "bad-signature" }))
-      const upstream = await fetch(s.coordinatorUrl + req.url)
-      res.writeHead(upstream.status).end(Buffer.from(await upstream.arrayBuffer()))
-    })
-    await new Promise<void>((r) => old.listen(0, "127.0.0.1", r))
-    onTestFinished(() => void old.close())
-    const { port } = old.address() as { port: number }
+    const old = await inFront(async (response) =>
+      new URL(response.url).pathname.startsWith("/v2/worker/")
+        ? {
+            status: 403,
+            body: Buffer.from(JSON.stringify({ _tag: "RequestRefused", reason: "bad-signature" })),
+          }
+        : { status: response.status, body: Buffer.from(await response.arrayBuffer()) },
+    )
     const repo = await repository("too-old")
-    const heidi = await automatic("heidi", repo, { COORDINATOR_URL: `http://127.0.0.1:${port}` })
+    const heidi = await automatic("heidi", repo, { COORDINATOR_URL: old })
     const service = heidi.service()
     await waitFor("the refusal", async () => service.log().includes("Update the worker"))
     await repo.commit("speaks to it again", {

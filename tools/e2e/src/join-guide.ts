@@ -72,16 +72,16 @@ export const serveOverHttps = async (
   }
 }
 
-/** Signs a commit of `repository` as the owner does, and puts it on the node (README, Worker updates). */
+/** Releases what is checked out in `repository`, as the owner does (README, Worker updates). */
 export const publishUpdate = async (
   repository: string,
   keyFile: string,
-  updateDir: string,
+  node: string,
 ): Promise<{ readonly id: string; readonly commit: string; readonly releaseKey: string }> => {
   const tool = (...args: Array<string>) =>
     run(process.execPath, [join(ROOT, "tools/update/src/main.ts"), ...args], { cwd: repository })
   if (!existsSync(keyFile)) await tool("keygen", keyFile)
-  return JSON.parse((await tool("sign", "--key", keyFile, "--out", updateDir)).stdout)
+  return JSON.parse((await tool("release", node, "--key", keyFile)).stdout)
 }
 
 /** This repository with one more commit, which changes the worker's program but not what it does. */
