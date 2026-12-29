@@ -8,7 +8,6 @@ import {
   readlinkSync,
   statSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -148,10 +147,12 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     return dir
   }
 
-  it("comes back as it was, weights without a copy", () => {
+  it("comes back as it was, but for weights, which stay where they are", () => {
     const dir = home()
     const { ino } = statSync(join(dir, "weights/big"))
     saveHome(dir)
+    // They may be on another disk, where no link or copy is possible.
+    expect(readdirSync(join(dir, "before-update")).sort()).toEqual(["machine-key.pem", "models"])
     // What an update may do to it.
     writeFileSync(join(dir, "machine-key.pem"), "other")
     chmodSync(join(dir, "machine-key.pem"), 0o644)
@@ -163,7 +164,7 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     expect(readFileSync(join(dir, "machine-key.pem"), "utf8")).toBe("key")
     expect(statSync(join(dir, "machine-key.pem")).mode & 0o777).toBe(0o600)
     expect(readdirSync(join(dir, "models"))).toEqual(["a.json"])
-    expect(readdirSync(join(dir, "weights")).sort()).toEqual(["big", "linked"])
+    expect(readdirSync(join(dir, "weights")).sort()).toEqual(["added", "big", "linked"])
     expect(statSync(join(dir, "weights/big")).ino).toBe(ino)
     expect(readlinkSync(join(dir, "weights/linked"))).toBe("/elsewhere/model.gguf")
     // Nothing is saved now, so nothing changes.
@@ -190,14 +191,17 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
   })
 })
 
-it("a restart counts only if it was asked after the command looked", () => {
+it("a restart counts once, and only if the command did not know of it", () => {
   const dir = mkdtempSync(join(tmpdir(), "schwartz-home-"))
-  expect(restartAsked(dir, 0)).toBe(false)
-  askRestart(dir)
-  expect(restartAsked(dir, Date.now() - 5_000)).toBe(true)
-  utimesSync(join(dir, "restart"), 1, 1)
-  expect(restartAsked(dir, Date.now() - 5_000)).toBe(false)
-  // A mark from the future would end every start.
-  utimesSync(join(dir, "restart"), Date.now() / 1000 + 3600, Date.now() / 1000 + 3600)
-  expect(restartAsked(dir, Date.now() - 5_000)).toBe(false)
+  expect(restartAsked(dir, "")).toBe(false)
+  askRestart(dir, "1-1")
+  // The command looked after that, be it in the same second.
+  expect(restartAsked(dir, "1-1")).toBe(false)
+  askRestart(dir, "1-2")
+  expect(restartAsked(dir, "1-1")).toBe(true)
+  expect(restartAsked(dir, "1-1")).toBe(false)
+  // Left behind by something else, it ends one start and not every one.
+  mkdirSync(join(dir, "restart"))
+  expect(restartAsked(dir, "1-1")).toBe(true)
+  expect(restartAsked(dir, "1-1")).toBe(false)
 })

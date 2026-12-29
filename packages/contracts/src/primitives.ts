@@ -160,7 +160,7 @@ export const UpdateState = Schema.Literals([
   "current",
   /** For the operator's approval, or for the running job to end. */
   "waiting",
-  /** It was tried, and undone. */
+  /** It was refused for what it holds, did not build, or was tried and undone. */
   "failed",
   /** The node offers something this worker may not accept. */
   "refused",

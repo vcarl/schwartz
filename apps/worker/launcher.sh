@@ -18,12 +18,24 @@ fail() {
   exit 1
 }
 short() { printf %.12s "$1"; }
-get() { cat "$settings/$1" 2> /dev/null || true; }
+# Where a setting is kept. What was accepted, approved or tried belongs to the pinned key, so pinning
+# another one leaves all of it behind in one step.
+where() {
+  case $1 in
+    newest | failed | approved | shown) echo "$settings/$(get key)/$1" ;;
+    *) echo "$settings/$1" ;;
+  esac
+}
+get() { cat "$(where "$1")" 2> /dev/null || true; }
 # All or nothing: a full disk must not leave an empty pin or an empty time.
 put() {
-  mkdir -p "$settings" && printf '%s\n' "$2" > "$settings/$1.tmp" && mv "$settings/$1.tmp" "$settings/$1"
+  place=$(where "$1")
+  mkdir -p "${place%/*}" && printf '%s\n' "$2" > "$place.tmp" && mv "$place.tmp" "$place"
 }
-drop() { for each in "$@"; do rm -f "${settings:?}/${each:?}"; done; }
+drop() {
+  place=$(where "$1")
+  rm -f "${place:?}"
+}
 
 # call <exec or nothing> <rw or ro: the worker's data> <arguments of the program>...
 # shellcheck disable=SC2086 # some are lists, or nothing
@@ -47,7 +59,7 @@ call() {
   [ "$access" = rw ] || extra=''
   [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name"
   $how "$engine" run --rm --init --interactive $extra \
-    --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env LAUNCHED_AT \
+    --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
     --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env WORKER_COMMIT \
     --volume "schwartz-worker:/data:$access" --read-only --tmpfs /tmp \
     --cap-drop ALL --security-opt no-new-privileges --log-driver none \
@@ -182,7 +194,13 @@ undo() { # <id>
   call '' rw home restore ||
     fail "The worker's data could not be put back as it was before the update. Start the worker again to retry."
   put failed "$1" || true
-  drop approved trial
+  handled "$1"
+  drop trial
+}
+
+# Ends the approval of this update. There may be one of another by now.
+handled() { # <id>
+  case $(get approved) in "$1 "*) drop approved ;; esac
 }
 
 # Whether $pid ends within so many seconds.
@@ -225,17 +243,19 @@ install_update() {
     say "Installing update $(short "$id"), commit $next_commit..."
     build >&2 || {
       put failed "$id" || true
-      drop approved
+      handled "$id"
       say "Update $(short "$id") could not be built. This machine keeps the version it has."
       return 0
     }
   fi
   # This also fails while another worker uses the data.
   call '' rw home save || return 0
-  put trial "$id" || return 0
+  # Flushed: a power cut must not keep what the trial did and lose the mark that undoes it.
+  put trial "$id" && sync || return 0
   say "Trying update $(short "$id")..."
   if limited "${TRIAL_SECONDS:-300}" "$new" run --trial; then
     cp "$new" "$self.tmp"
+    sync
     mv "$self.tmp" "$self"
     say "Updated to commit $next_commit."
     clean
@@ -243,6 +263,8 @@ install_update() {
   fi
   undo "$id"
   say "Update $(short "$id") did not work on this machine and was undone. It goes on with the version it had."
+  # One approved meanwhile. What asked for a restart may have gone with the data that was put back.
+  [ -z "$(get approved)" ] || exec "$self" run
 }
 
 # Deletes every version but the new one, the one before it, and the one the operator read last.
@@ -251,7 +273,7 @@ clean() {
   for each in "$versions"/*; do
     old=${each##*/}
     case $old in
-      "$id" | "${update:-none}" | "${last_shown%% *}" | '*') continue ;;
+      "$id" | "${update:-none}" | "${last_shown%% *}") continue ;;
     esac
     [ -z "$engine" ] || "$engine" image rm "schwartz-worker:$(short "$old")" > /dev/null 2>&1 || true
     rm -rf "${versions:?}/${old:?}"
@@ -263,7 +285,7 @@ settle() {
   tried=$(get trial)
   [ -n "$tried" ] || return 0
   if [ "$tried" = "$update" ]; then
-    call '' rw home forget && drop trial approved
+    call '' rw home forget && handled "$tried" && drop trial
   else
     undo "$tried"
     say "Update $(short "$tried") was interrupted while it was tried, and was undone."
@@ -283,8 +305,8 @@ due() {
 
 run() {
   # Approvals from now on are for the next start.
-  LAUNCHED_AT=$(date +%s)
-  export LAUNCHED_AT
+  RESTART_SEEN=$(get restart)
+  export RESTART_SEEN
   settle
   if due; then install_update; fi
   call exec rw run
@@ -348,7 +370,11 @@ show() {
 }
 
 # The running worker ends after its job, and the service manager starts this command again.
-restart() { call '' rw restart || say "Restart the worker for this to take effect."; }
+# The mark is new each time; `run` hands over the last one it knew.
+restart() {
+  put restart "$(date +%s)-$$" && call '' rw restart "$(get restart)" ||
+    say "Restart the worker for this to take effect."
+}
 
 approve() { # <id>
   [ ${#1} -ge 12 ] || fail "Give at least 12 characters of the id."
@@ -383,12 +409,14 @@ set_mode() { # <mode>
 trust() { # <key>
   call '' ro release-key "$1" || exit 1
   if [ "$(get key)" = "$1" ]; then
+    # Repeated, perhaps because it was stopped before it told the running worker.
+    restart
     say "This machine already trusts this key."
     return
   fi
+  # From an earlier time, if this key was trusted before.
+  rm -f "${settings:?}/$1/approved" "${settings:?}/$1/shown"
   put key "$1" || fail "The key could not be saved."
-  # They are about the other key.
-  drop newest failed approved shown
   restart
   say "From now on this machine takes only updates signed with this key. Its words are above, for the owner to confirm."
 }

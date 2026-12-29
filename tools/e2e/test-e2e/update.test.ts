@@ -112,6 +112,23 @@ const publish = async (repo: Repository, key: { file: string }, commit = "HEAD")
   await offer(out)
   return { ...update, out }
 }
+/** The same for a commit that the tool refuses to sign. */
+const publishByHand = async (repo: Repository, key: { file: string; releaseKey: string }) => {
+  const commit = await repo.git("rev-parse", "HEAD")
+  await repo.git("update-ref", UPDATE_REF, commit)
+  await repo.git("bundle", "create", "--quiet", "bundle", UPDATE_REF)
+  const bytes = await readFile(join(repo.dir, "bundle"))
+  const update = signObject(importPrivateKey(await readFile(key.file, "utf8")), {
+    kind: "worker-update" as const,
+    commit,
+    bundle: digestBytes(bytes),
+    size: bytes.length,
+    signedAt: new Date().toISOString(),
+    releaseKey: key.releaseKey,
+  })
+  await writeFile(join(s.updateDir, `${update.bundle}.bundle`), bytes)
+  await writeFile(join(s.updateDir, "update.json"), JSON.stringify(update))
+}
 const offer = async (out: string) => {
   const files = await readdir(out)
   for (const file of files.sort()) await copyFile(join(out, file), join(s.updateDir, file))
@@ -280,25 +297,97 @@ describe("approve mode, the default", () => {
     await repo.commit("a link", {}, ["link"])
     await expect(publish(repo, key)).rejects.toThrow("plain files")
 
-    // Signed all the same, with another tool.
-    const commit = await repo.git("rev-parse", "HEAD")
-    await repo.git("update-ref", UPDATE_REF, commit)
-    await repo.git("bundle", "create", "--quiet", "bundle", UPDATE_REF)
-    const bytes = await readFile(join(repo.dir, "bundle"))
-    const linked = signObject(importPrivateKey(await readFile(key.file, "utf8")), {
-      kind: "worker-update" as const,
-      commit,
-      bundle: digestBytes(bytes),
-      size: bytes.length,
-      signedAt: new Date().toISOString(),
-      releaseKey: key.releaseKey,
-    })
-    await writeFile(join(s.updateDir, `${linked.bundle}.bundle`), bytes)
-    await writeFile(join(s.updateDir, "update.json"), JSON.stringify(linked))
+    await publishByHand(repo, key)
     const refused = await judy.command("update", "show")
     expect(refused.code).toBe(1)
     expect(refused.stderr).toContain("plain files")
   })
+
+  it("does not show, or take an approval for, more than a disk should have to hold", async () => {
+    const repo = await repository("huge")
+    const key = await newKey("huge")
+    const mia = await machine("mia", repo)
+    await mia.ok("update", "trust", key.releaseKey)
+    // Small to send, but 320 MB as a diff.
+    const text = `${"x".repeat(99)}\n`.repeat(200_000)
+    await repo.commit(
+      "many",
+      Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`f${i}`, text])),
+    )
+    const update = await publish(repo, key)
+    const shown = await mia.command("update", "show")
+    expect(shown.code).toBe(1)
+    expect(shown.stderr).toContain("cannot be shown in full")
+    expect(await readdir(join(mia.data, "versions", update.id))).toEqual(["repo.git"])
+    expect((await mia.command("update", "approve", update.id)).code).toBe(1)
+  })
+
+  it("keeps the old key and its limits if the new one cannot be saved", async () => {
+    const repo = await repository("unsaved")
+    const [key, next] = [await newKey("unsaved"), await newKey("unsaved-next")]
+    const nora = await machine("nora", repo)
+    await nora.ok("update", "trust", key.releaseKey)
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    await publish(repo, key)
+    await nora.ok("update", "show")
+    const before = await snapshot(join(nora.data, "update"))
+    // Every write of the key fails, as on a full disk.
+    await mkdir(join(nora.data, "update/key.tmp"))
+    const trust = await nora.command("update", "trust", next.releaseKey)
+    expect(trust.code).toBe(1)
+    expect(trust.stderr).toContain("could not be saved")
+    expect(await snapshot(join(nora.data, "update"))).toEqual(before)
+  })
+
+  it("installs nothing approved under an old key, wherever `trust` was stopped", async () => {
+    const repo = await repository("stopped")
+    const [old, next] = [await newKey("stopped"), await newKey("stopped-next")]
+    const olga = await machine("olga", repo)
+    await olga.ok("update", "trust", old.releaseKey)
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    const update = await publish(repo, old)
+    await olga.ok("update", "show")
+    await olga.ok("update", "approve", update.id)
+    // `trust` was stopped just after it saved the key, and is repeated.
+    await writeFile(join(olga.data, "update/key"), `${next.releaseKey}\n`)
+    await olga.ok("update", "trust", next.releaseKey)
+    const service = olga.service()
+    await olga.reaches("refused", repo.first)
+    // Nor when the old key is trusted again.
+    await olga.ok("update", "trust", old.releaseKey)
+    await olga.reaches("waiting", repo.first)
+    expect(await olga.ran()).toBe(`installed ${repo.first}\n`)
+    // And `trust` ended the running worker once, not the one that followed it.
+    expect(service.log().split("exited 75").length - 1).toBe(1)
+  })
+
+  it.each(["passes", "fails"])(
+    "keeps an approval that is given while another update is tried, which then %s",
+    async (how) => {
+      const repo = await repository(`during-${how}`)
+      const key = await newKey(`during-${how}`)
+      const pat = await machine(`pat-${how}`, repo)
+      await pat.ok("update", "trust", key.releaseKey)
+      await repo.commit("tried", {
+        "flavor.sh": `if [ "$*" = "run --trial" ]; then
+  while [ ! -e "$TEST_DATA/go" ]; do sleep 1; done
+  ${how === "fails" ? "exit 1" : ""}
+fi
+`,
+      })
+      const first = await publish(repo, key)
+      await pat.ok("update", "show")
+      await pat.ok("update", "approve", first.id)
+      const service = pat.service()
+      await waitFor("the trial", async () => service.log().includes("Trying update"))
+      await repo.commit("next", { "flavor.sh": "" })
+      const second = await publish(repo, key)
+      await pat.ok("update", "show")
+      await pat.ok("update", "approve", second.id)
+      await writeFile(join(pat.data, "go"), "")
+      await pat.reaches("current", second.commit)
+    },
+  )
 
   it("keeps the newest time it has seen, and its worker, when its disk fails it", async () => {
     const repo = await repository("disk")
@@ -312,7 +401,7 @@ describe("approve mode, the default", () => {
     await repo.commit("third", { "flavor.sh": "# third\n" })
     const third = await publish(repo, key)
     await kim.ok("update", "show")
-    const newest = () => readFile(join(kim.data, "update/newest"), "utf8")
+    const newest = () => readFile(join(kim.data, "update", key.releaseKey, "newest"), "utf8")
     expect(await newest()).toContain(third.id)
 
     // The approved one cannot be unpacked: the worker starts all the same.
@@ -409,7 +498,7 @@ describe("automatic mode", () => {
   })
 
   it.each([
-    ["fails", 'rm -rf "$WORKER_HOME/weights"; exit 1'],
+    ["fails", "exit 1"],
     ["hangs", "trap '' TERM; while :; do sleep 1; done"],
     ["cannot be built", null],
   ])("undoes an update that %s, with the files it changed", async (how, end) => {
@@ -493,7 +582,9 @@ fi
     // Signed well, but before the one it runs.
     await erin.reaches("current", second.commit)
     await erin.ok("update")
-    expect(await readFile(join(erin.data, "update/newest"), "utf8")).toContain(third.id)
+    expect(
+      await readFile(join(erin.data, "update", erin.key.releaseKey, "newest"), "utf8"),
+    ).toContain(third.id)
     await refuses("older than one this machine already accepted", () => offer(second.out))
 
     // The signed name, with other bytes of the same length.
@@ -510,6 +601,18 @@ fi
       (await versions()).filter((v) => existsSync(join(erin.data, "versions", v, "repo.git"))),
     ).toEqual(versionsBefore)
     await rm(file)
+  })
+
+  it("refuses an update with a link once, not at every check", async () => {
+    const repo = await repository("linked")
+    const quinn = await automatic("quinn", repo)
+    const service = quinn.service()
+    await symlink("flavor.sh", join(repo.dir, "link"))
+    await repo.commit("a link", {}, ["link"])
+    await publishByHand(repo, quinn.key)
+    await quinn.reaches("failed", repo.first)
+    await new Promise((r) => setTimeout(r, 4_000))
+    expect(service.log().split("other than plain files").length - 1).toBe(1)
   })
 
   it("refuses the past of a version that was installed by hand", async () => {

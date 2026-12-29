@@ -129,7 +129,7 @@ export const updateNotice = (
             command: `${status} show`,
           }
     case "failed":
-      return { text: "An update failed and was undone. On the machine:", command: status }
+      return { text: "An update was not installed. On the machine:", command: status }
     case "refused":
       return { text: "It refuses the update this node offers. On the machine:", command: status }
     case "no-key":

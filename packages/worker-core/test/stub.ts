@@ -79,7 +79,7 @@ export const makeStub = (options: Options = {}) => {
     crashAfter: 0,
     updates: { mode: "approve", releaseKey: null, newest: null, failed: null, commit: null },
     updateSeconds: 600,
-    startedAt: Date.now(),
+    restartSeen: "",
     trial: false,
     // No download ever ends, and the node offers no update.
     fetch: ((url: URL | string) =>

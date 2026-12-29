@@ -29,7 +29,6 @@ import {
 
 const USAGE = `usage: node tools/update/src/main.ts <command>
   keygen <file>                              make a release key. Keep it off the node, and back it up
-  key <file>                                 print its public half and its twelve words again
   sign --key <file> --out <directory> [<commit>]
                                              sign a commit (default: HEAD) of the repository in the
                                              current directory, for the node's UPDATE_DIR`
@@ -97,8 +96,6 @@ const main = async (): Promise<unknown> => {
     writeFileSync(file, exportPrivateKey(pair), { flag: "wx", mode: 0o600 })
     return describe(pair.publicKey)
   }
-  if (command === "key" && file !== undefined && args.length === 2)
-    return describe(importPrivateKey(readFileSync(file, "utf8")).publicKey)
   if (command === "sign" && args[1] === "--key" && args[3] === "--out" && args.length <= 6) {
     const [key, out, commit = "HEAD"] = [args[2], args[4], args[5]]
     if (key !== undefined && out !== undefined) return sign(key, out, commit)

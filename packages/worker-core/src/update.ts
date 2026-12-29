@@ -9,15 +9,12 @@ import { createHash } from "node:crypto"
 import {
   cpSync,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
-  readlinkSync,
+  readFileSync,
   renameSync,
   rmSync,
-  statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
@@ -187,34 +184,22 @@ export const fetchBundle = async (
 }
 
 const SAVED = "before-update"
-/** Locks are held through these files, so they stay where they are. */
-const stays = (name: string) => name.startsWith(SAVED) || /^(download-)?lock(-|$)/.test(name)
+/**
+ * Not copied, nor put back. Locks are held through their files. Weights may be large or on another
+ * disk, and need no copy: each file is checked against the digest it is named by before every load.
+ */
+const stays = (name: string) =>
+  name === "weights" || name.startsWith(SAVED) || /^(download-)?lock(-|$)/.test(name)
 
-/** Weights are large and never change under their name, so another link to each is a copy. */
-const link = (from: string, to: string) => {
-  mkdirSync(to, { recursive: true, mode: 0o700 })
-  for (const name of readdirSync(from)) {
-    const [source, target] = [join(from, name), join(to, name)]
-    const file = lstatSync(source)
-    // macOS links to what a symbolic link names, which may be on another disk.
-    if (file.isSymbolicLink()) symlinkSync(readlinkSync(source), target)
-    else if (file.isDirectory()) link(source, target)
-    else linkSync(source, target)
-  }
-}
 const copyHome = (from: string, to: string) => {
   mkdirSync(to, { recursive: true, mode: 0o700 })
   for (const name of readdirSync(from))
-    if (!stays(name)) {
-      const [source, target] = [join(from, name), join(to, name)]
-      if (name === "weights" && statSync(source).isDirectory()) link(source, target)
-      else
-        cpSync(source, target, {
-          recursive: true,
-          verbatimSymlinks: true,
-          preserveTimestamps: true,
-        })
-    }
+    if (!stays(name))
+      cpSync(join(from, name), join(to, name), {
+        recursive: true,
+        verbatimSymlinks: true,
+        preserveTimestamps: true,
+      })
 }
 
 /** To the disk, before something that relies on the copies: a power cut could leave them empty. */
@@ -232,8 +217,7 @@ export const forgetHome = (home: string): void => {
   // In one step, so that nothing is ever put back from a copy that is half deleted.
   rmSync(join(home, `${SAVED}.tmp`), { recursive: true, force: true })
   if (existsSync(join(home, SAVED))) renameSync(join(home, SAVED), join(home, `${SAVED}.tmp`))
-  for (const name of [SAVED, `${SAVED}.tmp`])
-    rmSync(join(home, name), { recursive: true, force: true })
+  rmSync(join(home, `${SAVED}.tmp`), { recursive: true, force: true })
 }
 
 /** Puts it back, without what was added since. If it stops half way, running it again finishes it. */
@@ -250,12 +234,25 @@ export const restoreHome = (home: string): void => {
 const restartPath = (home: string) => join(home, "restart")
 
 /** Asks the running worker to end after its job, so that the command starts anew. */
-export const askRestart = (home: string): void => writeFileSync(restartPath(home), "")
+export const askRestart = (home: string, mark: string): void =>
+  writeFileSync(restartPath(home), mark)
 
-/** Whether that was asked since `since`, in ms. A mark from the future would end every start. */
-export const restartAsked = (home: string, since: number): boolean => {
-  const at = statSync(restartPath(home), { throwIfNoEntry: false })?.mtimeMs ?? -1
-  return at >= since && at <= Date.now() + 60_000
+/**
+ * Whether that was asked after the command looked, when it knew the mark `seen`. No clock is involved,
+ * and the mark is removed, so one that nobody can explain costs one restart and not a loop.
+ */
+export const restartAsked = (home: string, seen: string): boolean => {
+  const path = restartPath(home)
+  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return false
+  let mark: string | null = null
+  try {
+    mark = readFileSync(path, "utf8")
+  } catch {
+    // No file of ours.
+  }
+  if (mark === seen) return false
+  rmSync(path, { recursive: true, force: true })
+  return true
 }
 
 /** For the operator's log and the console. Null when there is nothing to say. */
@@ -265,7 +262,7 @@ export const describeOffer = (offer: Offer, settings: UpdateSettings): string | 
   const { commit, signedAt } = offer.update
   const what = `update ${offer.id.slice(0, 12)} (commit ${commit.slice(0, 12)}, signed ${signedAt})`
   if (offer.state === "failed")
-    return `${what} failed on this machine and was undone. It is not tried again until the owner signs a new one, or you read it with \`schwartz-worker update show\` and approve it.`
+    return `${what} was not installed on this machine. It is not tried again until the owner signs a new one, or you read it with \`schwartz-worker update show\` and approve it.`
   return settings.mode === "automatic"
     ? `${what} is installed after the current job`
     : `${what} waits for your approval. To read what it changes: schwartz-worker update show. None of it runs before you approve it. Until then this machine keeps the version it has; if the node stops accepting that version, the machine gets no work until you approve.`

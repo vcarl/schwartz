@@ -56,8 +56,8 @@ export interface WorkerConfig {
   readonly updates: UpdateSettings
   /** How often to ask the node for an update (SPEC §5.8). */
   readonly updateSeconds: number
-  /** When the command that started us looked for approvals, in ms. */
-  readonly startedAt: number
+  /** The last request to restart that the command knew of when it started us. */
+  readonly restartSeen: string
   /** An update's trial: stop at the first answered poll, and accept no ticket (SPEC §5.8). */
   readonly trial: boolean
 }
@@ -376,7 +376,7 @@ const watchUpdates = (config: WorkerConfig, coordinator: Coordinator) => {
   let askAt = automatic ? Date.now() + everyMs : 0
   let said: string | null = null
   return Effect.gen(function* () {
-    if (restartAsked(home, config.startedAt)) return true
+    if (restartAsked(home, config.restartSeen)) return true
     if (Date.now() < askAt) return false
     askAt = Date.now() + everyMs
     const offer = yield* Effect.tryPromise(() =>

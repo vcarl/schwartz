@@ -350,7 +350,7 @@ const forLauncher = Effect.gen(function* () {
     if (first === "restore") return restoreHome(home)
     return forgetHome(home)
   }
-  if (name === "restart") return askRestart(path("WORKER_HOME"))
+  if (name === "restart") return askRestart(path("WORKER_HOME"), first ?? "")
   const { coordinatorUrl } = savedNode()
   // Plain, so that it is told to the operator.
   const failure = (e: unknown): never => {
@@ -392,7 +392,7 @@ const withRuntime = Effect.gen(function* () {
     crashAfter: number("CRASH_AFTER", 0),
     updates: updateSettings(),
     updateSeconds: number("UPDATE_SECONDS", 600),
-    startedAt: number("LAUNCHED_AT", Date.now() / 1000) * 1000,
+    restartSeen: process.env["RESTART_SEEN"] ?? "",
     trial: command === "run --trial",
   }
   if (command === "run --once") return out((yield* runOnce(config)) ?? { outcome: "none" })
