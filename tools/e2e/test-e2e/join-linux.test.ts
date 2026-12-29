@@ -294,6 +294,7 @@ describe("Linux on CPU", () => {
       "the update to run",
       async () => {
         const status = await updateStatus(s, workerId)
+        if (status?.state === "failed") throw new Error("the update failed")
         return status?.commit === update.commit && status.state === "current"
       },
       600,
