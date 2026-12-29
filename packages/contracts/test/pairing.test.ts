@@ -14,7 +14,7 @@ import {
   generateKeyPair,
   HardwareProfile,
   hardwareIdOf,
-  ModelSpec,
+  SourcedModel,
   signObject,
   sortedGpus,
   WORDS,
@@ -120,16 +120,16 @@ describe("enrollment (SPEC §6.4)", () => {
   })
 })
 
-it.effect("a model spec names at most one HTTPS source per weights file (SPEC §5.4)", () =>
+it.effect("a model has at most one HTTPS source per weights file (SPEC §5.4)", () =>
   Effect.gen(function* () {
-    const decode = decodeStrict(ModelSpec)
+    const decode = decodeStrict(SourcedModel)
     const source = {
       digest: fakeModelSpec.weightsDigests[0],
       size: 1,
       url: "https://example.org/model.gguf",
     }
     const spec = (...weightsSources: ReadonlyArray<object>) => ({
-      ...fakeModelSpec,
+      modelSpec: fakeModelSpec,
       weightsSources,
     })
     yield* decode(spec(source))

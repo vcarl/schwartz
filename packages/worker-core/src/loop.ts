@@ -9,11 +9,18 @@ import {
   type Ticket,
 } from "@schwartz/contracts"
 import { Data, Effect, Fiber, Ref } from "effect"
-import { type Coordinator, makeCoordinator, retried } from "./coordinator.ts"
+import {
+  type Coordinator,
+  isOldNode,
+  makeCoordinator,
+  oldNodeAdvice,
+  retried,
+} from "./coordinator.ts"
 import { clockSkew, describeSkew, FIX_CLOCK } from "./doctor.ts"
 import { keepWeights } from "./download.ts"
 import { lockHome } from "./lock.ts"
 import type { Machine } from "./machine.ts"
+import { idleModels, offeredModels } from "./models.ts"
 import { discardOthers, openPath, readSealed, writeSealed } from "./open-result.ts"
 import { Runtime } from "./runtime.ts"
 import {
@@ -26,7 +33,7 @@ import {
   Untrusted,
   verifyAssignment,
 } from "./ticket.ts"
-import { storageHostPath } from "./weights.ts"
+import { knownModelSpecs, knownSources, saveSources, storageHostPath } from "./weights.ts"
 
 export interface WorkerConfig {
   readonly machine: Machine
@@ -257,7 +264,7 @@ const LOCKED_OUT_SECONDS = 600
  * the node no longer takes this key.
  */
 const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
-  retried(coordinator.poll, Date.now() + 30_000, "poll").pipe(
+  retried(coordinator.poll, Date.now() + 30_000, "poll", isOldNode).pipe(
     // No ticket is live, so no open result can be resumed. An unanswered poll proves nothing.
     Effect.tap((a) => Effect.sync(() => a === null && discardOthers(config.home, null))),
     Effect.map((assignment) => ({ assignment, lockedOut: false })),
@@ -266,7 +273,9 @@ const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
         yield* Effect.logWarning(
           e._tag === "RequestRefused"
             ? yield* refusalAdvice(e.reason, config.coordinatorUrl)
-            : `poll failed: ${e._tag}`,
+            : isOldNode(e)
+              ? oldNodeAdvice(config.coordinatorUrl)
+              : `poll failed: ${e._tag}`,
         )
         const lockedOut =
           e._tag === "RequestRefused" && ["revoked-key", "unknown-key"].includes(e.reason)
@@ -290,6 +299,57 @@ export const runOnce = (config: WorkerConfig) =>
     return assignment === null ? null : yield* handleAssignment(config, coordinator, assignment)
   }).pipe(Effect.scoped)
 
+/** How often the node is asked again what it offers, unless the chosen models change. */
+const OFFERS_MS = 10 * 60_000
+
+/**
+ * Says which chosen models can get no work here, whenever that changes (SPEC §5.6), and takes over
+ * new download sources for them (SPEC §5.4). Run it after a poll that gave nothing.
+ */
+const watchModels = (config: WorkerConfig, runtime: Runtime["Service"]) => {
+  const { home } = config
+  let offered: ReadonlySet<string> = new Set()
+  let chosen: string | undefined
+  let askAt = 0
+  let said = ""
+  return Effect.gen(function* () {
+    const known = knownModelSpecs(home)
+    const now = [...known.keys()].join()
+    if (now !== chosen || Date.now() >= askAt) {
+      const offers = yield* offeredModels(
+        config.machine,
+        config.coordinatorUrl,
+        runtime.ref.artifactDigest,
+      ).pipe(Effect.catchDefect(() => Effect.succeed(null)))
+      // The poll says what is wrong with the node, if anything is.
+      if (offers === null) return
+      for (const { digest, name, weightsSources } of offers) {
+        if (!known.has(digest)) continue
+        yield* Effect.try({
+          try: () => {
+            if (digestOf(knownSources(home, digest)) !== digestOf(weightsSources))
+              saveSources(home, digest, weightsSources)
+          },
+          catch: String,
+        }).pipe(
+          Effect.catch((e) =>
+            Effect.logWarning(`could not save where to download ${name} from: ${e}`),
+          ),
+        )
+      }
+      offered = new Set(offers.map((o) => o.digest))
+      chosen = now
+      askAt = Date.now() + OFFERS_MS
+    }
+    const idle = idleModels(home, runtime.ref, offered, runtime.modelSpecs()).join("\n  ")
+    if (idle === said) return
+    said = idle
+    yield* idle === ""
+      ? Effect.logInfo("every chosen model can get work here now")
+      : Effect.logWarning(`these models get no work here:\n  ${idle}`)
+  })
+}
+
 /** Polls until interrupted. SIGTERM interrupts it: a held ticket is released first. */
 export const runForever = (config: WorkerConfig) =>
   Effect.gen(function* () {
@@ -304,9 +364,10 @@ export const runForever = (config: WorkerConfig) =>
     const startDownloads = keepWeights({
       home: config.home,
       fetch: config.fetch,
-      runtimeBuild: runtime.ref.artifactDigest,
+      runtimeFamily: runtime.ref.family,
       say: (text) => void process.stderr.write(`${text}\n`),
     }).pipe(Effect.forkScoped)
+    const tellIdle = watchModels(config, runtime)
     let downloads: Fiber.Fiber<never> | undefined
     while (true) {
       const { assignment, lockedOut } = yield* pollOnce(config, coordinator)
@@ -319,6 +380,7 @@ export const runForever = (config: WorkerConfig) =>
         downloads = undefined
         if (assignment !== null) done = yield* handleAssignment(config, coordinator, assignment)
       }
+      if (assignment === null && !lockedOut) yield* tellIdle
       // Not before the node has answered: where it is decides where weights may be.
       if (!lockedOut) downloads ??= yield* startDownloads
       if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")

@@ -21,14 +21,11 @@ export const fakeModelSpec: ModelSpec = {
   kind: "model-spec",
   name: "fake-model",
   weightsDigests: [named("weights")],
-  weightsSources: [],
   runtimeFamily: FAKE_RUNTIME.family,
-  runtimeBuilds: [FAKE_RUNTIME.artifactDigest],
   chatTemplateDigest: named("chat template"),
   sampling: { temperature: 0, topP: 1, topK: 0, minP: 0 },
   systemPrompt: "Answer with the answer only.",
   contextSize: 4096,
-  maxTokens: 64,
 }
 
 const ask = (content: string): InputBlob => ({
@@ -49,6 +46,7 @@ export const fakeJobFile: JobFile = {
   release: { id: "2027.1-rc1", itemSetDigest: named("item set") },
   requiresAttestation: "none",
   samples: 2,
+  maxTokens: 64,
   terms: { deadline: null, serviceClass: "interruptible" },
   items: [
     {

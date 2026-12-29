@@ -13,6 +13,7 @@ import {
   ServiceClass,
   Ticket,
   UsageRecord,
+  WeightsSources,
   Workload,
 } from "@schwartz/contracts"
 import { Role } from "@schwartz/contracts/console"
@@ -115,12 +116,20 @@ export const EnrollmentRow = Schema.Struct({
 })
 export type EnrollmentRow = typeof EnrollmentRow.Type
 
-export const RuntimeBuildRow = Schema.Struct({ digest: Schema.String, addedAt: Time })
+export const RuntimeBuildRow = Schema.Struct({
+  digest: Schema.String,
+  /** Null: it serves nothing until it is added again with one (SPEC §4.5). */
+  family: Schema.NullOr(Schema.String),
+  addedAt: Time,
+})
 export type RuntimeBuildRow = typeof RuntimeBuildRow.Type
 
 export const ModelSpecRow = Schema.Struct({
   digest: Schema.String,
+  /** Of a retired one, only what the current format reads: its digest covers more. */
   spec: ModelSpec,
+  sources: WeightsSources,
+  retired: Schema.Boolean,
   addedAt: Time,
 })
 export type ModelSpecRow = typeof ModelSpecRow.Type
@@ -166,6 +175,13 @@ export const TicketState = Schema.Literals([
   "cancelled",
 ])
 
+/** Any ticket ever signed: those from before the job had the limit have no `maxTokens` (SPEC §6.1). */
+export const StoredTicket = Schema.Struct({
+  ...Ticket.fields,
+  maxTokens: Schema.optionalKey(Ticket.fields.maxTokens),
+})
+
+/** For live tickets, which all have a limit. Read the `ticket` of an old one as `StoredTicket`. */
 export const TicketRow = Schema.Struct({
   id: Schema.String,
   jobId: Schema.String,

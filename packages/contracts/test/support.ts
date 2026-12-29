@@ -29,7 +29,7 @@ export const hardwareProfile: HardwareProfile = {
 export const executionFor = (item: number, sample: number): Execution => {
   const input = fakeJobFile.items[item]?.input
   if (input === undefined) throw new Error("no such item")
-  const request = buildRequest(fakeModelSpec, input, 7)
+  const request = buildRequest(fakeModelSpec, input, { seed: 7, maxTokens: 64 })
   return {
     inputDigest: digestOf(input),
     sample,

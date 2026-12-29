@@ -18,6 +18,7 @@ import {
   revoke,
   showJob,
   usageOf,
+  warnOfBuildsWithoutFamily,
 } from "./owner.ts"
 import { layerServer } from "./server.ts"
 import { keepAlive } from "./tickets.ts"
@@ -30,6 +31,7 @@ const migrateAll = Effect.gen(function* () {
   const store = yield* ArtifactStore
   yield* store.createBucket
   yield* logCoordinatorKey
+  yield* warnOfBuildsWithoutFamily
   const { publicKey, keyId } = yield* CoordinatorKey
   return { publicKey, keyId }
 })
@@ -47,6 +49,7 @@ const serve = Effect.gen(function* () {
 const database = Effect.provide(layerDatabase)
 const store = Effect.provide(ArtifactStore.layer)
 const key = Effect.provide(CoordinatorKey.layer)
+const settings = Effect.provide(Settings.layer)
 
 const file = (name: string) => ({ file: Argument.String(name) })
 const jobId = { jobId: Argument.String("jobId") }
@@ -60,25 +63,29 @@ const account = Command.make("account").pipe(
 )
 const runtime = Command.make("runtime").pipe(
   Command.withSubcommands([
-    Command.make("add", { digest: Argument.String("digest") }, ({ digest }) =>
-      printed(addRuntime(digest)).pipe(database),
+    Command.make(
+      "add",
+      { family: Argument.String("family"), digest: Argument.String("digest") },
+      ({ family, digest }) => printed(addRuntime(family, digest)).pipe(database),
     ),
   ]),
 )
 const model = Command.make("model").pipe(
   Command.withSubcommands([
-    Command.make("add", file("modelspec.json"), ({ file }) =>
-      printed(addModel(file)).pipe(database),
+    Command.make(
+      "add",
+      { ...file("modelspec.json"), sources: Flag.String("sources").pipe(Flag.optional) },
+      ({ file, sources }) => printed(addModel(file, sources)).pipe(database),
     ),
   ]),
 )
 const job = Command.make("job").pipe(
   Command.withSubcommands([
     Command.make("add", file("job.json"), ({ file }) =>
-      printed(addJob(file)).pipe(database, store),
+      printed(addJob(file)).pipe(database, store, settings),
     ),
     Command.make("requeue", jobId, ({ jobId }) => printed(requeueJob(jobId)).pipe(database)),
-    Command.make("show", jobId, ({ jobId }) => printed(showJob(jobId)).pipe(database)),
+    Command.make("show", jobId, ({ jobId }) => printed(showJob(jobId)).pipe(database, settings)),
   ]),
 )
 

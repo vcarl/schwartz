@@ -14,7 +14,7 @@ import {
 } from "@schwartz/contracts"
 import { WorkerRow } from "@schwartz/db-schema"
 import { ByteSize, Config, Effect, Layer, Schedule, Schema } from "effect"
-import { HttpIncomingMessage, HttpRouter } from "effect/http"
+import { HttpIncomingMessage, HttpRouter, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { SqlClient } from "effect/sql"
 import { RateLimit, remoteAddress } from "./access.ts"
@@ -121,8 +121,7 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
         const worker = yield* authenticate(payload)
         const sql = yield* SqlClient.SqlClient
         const { row } = yield* sql.withTransaction(lockLiveTicket(worker.id, payload.ticketDigest))
-        const bounds = boundsOf(row.ticket, yield* modelSpecOf(row.ticket.modelSpecDigest))
-        if (payload.size > resultBytesLimit(bounds))
+        if (payload.size > resultBytesLimit(boundsOf(row.ticket)))
           return yield* new RequestRefused({ reason: "too-large" })
         const store = yield* ArtifactStore
         const ttl = yield* secondsLeft(row.ticket)
@@ -134,6 +133,23 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
         return yield* finalize(yield* authenticate(payload), payload.envelope)
       }).pipe(answer),
     ),
+)
+
+/**
+ * What a worker from before the contracts changed gets, whatever it asks (SPEC §6.8). Its own words
+ * for this reason are "The node refuses our requests (bad-signature). Update the worker". An
+ * `assignment: null` would leave it idle without a word, and a 404 would look like an outage.
+ */
+const OldWorkers = HttpRouter.add(
+  "*",
+  "/v1/worker/*",
+  HttpServerResponse.jsonUnsafe(
+    { _tag: "RequestRefused", reason: "bad-signature" } satisfies {
+      _tag: RequestRefused["_tag"]
+      reason: RequestRefused["reason"]
+    },
+    { status: 403 },
+  ),
 )
 
 /** Ends tickets whose lease ran out. A failed round is logged and the next one tries again. */
@@ -148,7 +164,11 @@ const Sweeper = Layer.effectDiscard(
 /** Both APIs and the console on `HOST`:`PORT`, and the sweep. Provides the `HttpServer`, for its address. */
 export const layerServer = Layer.merge(
   HttpRouter.serve(
-    Layer.merge(HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)), layerConsole),
+    Layer.mergeAll(
+      HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)),
+      OldWorkers,
+      layerConsole,
+    ),
     { disableListenLog: true },
   ),
   Sweeper,

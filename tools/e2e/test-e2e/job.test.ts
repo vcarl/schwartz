@@ -104,7 +104,7 @@ describe("one queued job, start to finish", () => {
       modelSpecDigest: ticket.modelSpecDigest,
       runtimeBuild: ticket.runtimeBuild,
       attestationTier: "none",
-      tokenLimit: fakeModelSpec.maxTokens,
+      tokenLimit: fakeJobFile.maxTokens,
       serviceClass: "interruptible",
       outcome: "accepted",
       reason: null,
@@ -117,8 +117,9 @@ describe("one queued job, start to finish", () => {
       .flatMap((item, i) =>
         Array.from({ length: fakeJobFile.samples }, (_, sample) => {
           const seed = ticket.seeds[i]?.[sample] ?? 0
-          return fakeCompletion(buildRequest(fakeModelSpec, item.input, seed).bytes).tokens.ids
-            .length
+          const { maxTokens } = ticket
+          const request = buildRequest(fakeModelSpec, item.input, { seed, maxTokens })
+          return fakeCompletion(request.bytes).tokens.ids.length
         }),
       )
       .reduce((a, b) => a + b, 0)

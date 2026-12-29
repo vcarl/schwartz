@@ -23,6 +23,7 @@ import {
   missingWeights,
   type NodeAddress,
   offeredModels,
+  oldModelSpecs,
   parsePairing,
   pick,
   pullWeights,
@@ -214,12 +215,8 @@ const joinNode = Effect.fnUntraced(function* (pairing: NodeAddress & { readonly 
 const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`
 
 /** What was chosen, for picking by name. */
-const chosen = () =>
-  [...knownModelSpecs(path("WORKER_HOME"))].map(([digest, spec]) => ({
-    digest,
-    name: spec.name,
-    spec,
-  }))
+const chosen = (specs: ReadonlyMap<string, { readonly name: string }>) =>
+  [...specs].map(([digest, { name }]) => ({ digest, name }))
 
 /** `model list` and `model choose`: what the node offers this machine. */
 const chooseModels = (wanted: ReadonlyArray<string>) =>
@@ -233,13 +230,13 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
     const offers = yield* offeredModels(machine, node.coordinatorUrl, ref.artifactDigest)
     const picked = wanted.map((w) => pick(offers, w))
     for (const offer of picked) {
-      saveModelSpec(home, offer.modelSpec)
+      saveModelSpec(home, offer.modelSpec, offer.weightsSources)
       if (offer.downloadBytes > memory)
         say(
           `${offer.name} is ${gib(offer.downloadBytes)}, more than this machine's ${gib(memory)}: it will probably fail to load.`,
         )
     }
-    const mine = new Set(chosen().map((c) => c.digest))
+    const mine = new Set(knownModelSpecs(home).keys())
     const missing = missingWeights(home)
     const models = offers.map((offer) => ({
       digest: offer.digest,
@@ -254,6 +251,11 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
     for (const m of models)
       say(
         `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.size.padStart(9)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
+      )
+    const old = [...oldModelSpecs(home).values()].map((o) => o.name)
+    if (old.length > 0)
+      say(
+        `\nChosen in an older format, so they get no work until you choose them again: ${old.join(", ")}. Their files stay, so nothing is downloaded again.`,
       )
     for (const offer of picked)
       if (offer.withoutSource > 0)
@@ -278,12 +280,13 @@ const pullHere = (wanted: ReadonlyArray<string>) =>
         .catch(() => undefined),
     )
     const home = path("WORKER_HOME")
-    const only = wanted.length === 0 ? null : new Set(wanted.map((w) => pick(chosen(), w).digest))
+    const known = chosen(knownModelSpecs(home))
+    const only = wanted.length === 0 ? null : new Set(wanted.map((w) => pick(known, w).digest))
     const missing = [...missingWeights(home, only)]
     for (const [digest, source] of missing)
       if (source === null)
         say(
-          `weights ${digest.slice(0, 12)}: the model names no source; use \`schwartz-worker weights add <file>\``,
+          `weights ${digest.slice(0, 12)}: the node names no source for it; use \`schwartz-worker weights add <file>\``,
         )
     const sources = missing.flatMap(([, source]) => (source === null ? [] : [source]))
     yield* pullWeights(sources, { home, say, fetch: network.fetch }).pipe(
@@ -295,8 +298,10 @@ const pullHere = (wanted: ReadonlyArray<string>) =>
 
 const dropModels = (wanted: ReadonlyArray<string>) =>
   Effect.sync(() => {
-    const dropped = wanted.map((w) => pick(chosen(), w).digest)
-    for (const digest of dropped) dropModelSpec(path("WORKER_HOME"), digest)
+    const home = path("WORKER_HOME")
+    const all = chosen(new Map([...knownModelSpecs(home), ...oldModelSpecs(home)]))
+    const dropped = wanted.map((w) => pick(all, w).digest)
+    for (const digest of dropped) dropModelSpec(home, digest)
     return out({ dropped })
   })
 

@@ -54,7 +54,7 @@ const seed = (
     yield* sql`INSERT INTO operators ${sql.insert({ id: operatorId, handle: `op-${workerId}`, admittedAt: at })}`
     yield* sql`INSERT INTO workers ${sql.insert({ id: workerId, operatorId, machineKeyId, supplierAccount: "s", enrollment: sql.json({}) })}`
     yield* sql`INSERT INTO model_specs ${sql.insert({ digest: modelSpecDigest, spec: sql.json(fakeModelSpec), addedAt: at })} ON CONFLICT DO NOTHING`
-    yield* sql`INSERT INTO jobs ${sql.insert({ id: jobId, requester: "owner", requesterReference: jobId, workload: "eval", purpose: "requested", modelSpecDigest, release: sql.json(job.release), requiresAttestation: "none", samples: job.samples, tokenLimit: fakeModelSpec.maxTokens, deadline: null, serviceClass: "interruptible", state: "accepted", queuedAt: at })}`
+    yield* sql`INSERT INTO jobs ${sql.insert({ id: jobId, requester: "owner", requesterReference: jobId, workload: "eval", purpose: "requested", modelSpecDigest, release: sql.json(job.release), requiresAttestation: "none", samples: job.samples, tokenLimit: job.maxTokens, deadline: null, serviceClass: "interruptible", state: "accepted", queuedAt: at })}`
     const inputs = job.items.map((i) => digestOf(i.input))
     for (const [position, item] of job.items.entries())
       yield* sql`INSERT INTO job_items ${sql.insert({ jobId, position, itemKey: item.key, inputDigest: inputs[position], scorer: sql.json(item.scorer) })}`
@@ -68,6 +68,7 @@ const seed = (
       runtimeBuild: FAKE_RUNTIME.artifactDigest,
       inputs,
       samples: job.samples,
+      maxTokens: job.maxTokens,
       seeds: inputs.map(() => Array.from({ length: job.samples }, (_, k) => k + 1)),
       release: job.release,
       workerId,
@@ -89,7 +90,10 @@ const seed = (
       .flatMap((item, i) =>
         Array.from({ length: job.samples }, (_, sample) => sample).map((sample): Execution => {
           const seed = base + sample
-          const request = buildRequest(fakeModelSpec, item.input, seed)
+          const request = buildRequest(fakeModelSpec, item.input, {
+            seed,
+            maxTokens: job.maxTokens,
+          })
           const done = fakeCompletion(request.bytes)
           return {
             inputDigest: inputs[i] as string,

@@ -114,7 +114,7 @@ export const run = (ticket: Ticket, spec: ModelSpec, at: string): ResultBody => 
     (ticket.seeds[i] ?? []).map((seed, sample): Execution => {
       const input = inputs.get(inputDigest)
       if (input === undefined) throw new Error("no such input")
-      const request = buildRequest(spec, input, seed)
+      const request = buildRequest(spec, input, { seed, maxTokens: ticket.maxTokens })
       return {
         inputDigest,
         sample,
@@ -190,7 +190,7 @@ export const client = (
   sent: Array<string> = [],
 ) => {
   const post = async (path: string, body: unknown, signal?: AbortSignal, headers = {}) => {
-    const response = await fetch(`${to().base}/v1/worker/${path}`, {
+    const response = await fetch(`${to().base}/v2/worker/${path}`, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),

@@ -43,9 +43,10 @@ export class Runtime extends Context.Service<
       },
       RuntimeError
     >
-    /** The exact bytes from `buildRequest`. */
+    /** The exact bytes from `buildRequest`, and the token limit they ask for. */
     readonly complete: (
       request: Uint8Array,
+      maxTokens: number,
     ) => Effect.Effect<Completion, RuntimeError | RuntimeGone>
     /** Whether every answer since `load` came from the weights it hashed. */
     readonly weightsUnchanged: () => boolean

@@ -8,7 +8,7 @@ import {
 } from "@schwartz/contracts"
 import { Effect } from "effect"
 import { HttpApiClient } from "effect/http-api"
-import { maxBodySize } from "./coordinator.ts"
+import { isOldNode, maxBodySize, oldNodeAdvice } from "./coordinator.ts"
 import { enrollmentRequest, type Machine, signRequest } from "./machine.ts"
 import type { NodeAddress } from "./settings.ts"
 
@@ -122,6 +122,7 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
     return yield* follow(before.success, true)
   if (before._tag === "Failure") {
     const e = before.failure
+    if (isOldNode(e)) return failed("old-node", oldNodeAdvice(pairing.coordinatorUrl))
     if (e._tag !== "RequestRefused")
       return failed(
         "unreachable",

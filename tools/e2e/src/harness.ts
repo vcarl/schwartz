@@ -402,7 +402,8 @@ export const startScenario = async (
         const model = kit?.modelSpec ?? fakeModelSpec
         if (!prepared) {
           prepared = true
-          await cli("runtime", "add", kit?.runtimeBuild ?? FAKE_RUNTIME.artifactDigest)
+          const build = kit?.runtimeBuild ?? FAKE_RUNTIME.artifactDigest
+          await cli("runtime", "add", model.runtimeFamily, build)
           await cli("model", "add", await scenario.file("model-spec.json", model))
         }
         const { jobId } = (await cli(

@@ -136,7 +136,7 @@ export const encodeResult = (
   return { bytes, digest: digestBytes(bytes) }
 }
 
-/** What a ticket lets its result hold: inputs times samples, and the model spec's `maxTokens`. */
+/** What a ticket lets its result hold: inputs times samples, and its `maxTokens`. */
 export interface ResultBounds {
   readonly executions: number
   readonly maxTokens: number

@@ -1,5 +1,10 @@
 /** Pure helpers behind the pages, kept apart so vitest can run them without a browser. */
-import type { Session, UsageSummary, WorkerSummary } from "@schwartz/contracts/console"
+import {
+  OFFLINE_AFTER_MS,
+  type Session,
+  type UsageSummary,
+  type WorkerSummary,
+} from "@schwartz/contracts/console"
 
 const reason = (e: { readonly reason?: unknown }) => String(e.reason)
 
@@ -89,12 +94,16 @@ export const ago = (at: string | null, now: number): string => {
 
 export type WorkerState = "revoked" | "draining" | "drained" | "online" | "offline" | "waiting"
 
-/** SPEC §8.1: a drained worker finishes its ticket and takes no new one. */
-export const workerState = (w: WorkerSummary): WorkerState => {
+/**
+ * SPEC §8.1: a drained worker finishes its ticket and takes no new one. SPEC §8.2: one that has gone
+ * quiet is offline, whatever it said last.
+ */
+export const workerState = (w: WorkerSummary, now: number): WorkerState => {
   if (w.revokedAt !== null) return "revoked"
   if (w.drainedAt !== null) return w.currentTicket === null ? "drained" : "draining"
-  return w.advertisement === null
-    ? "waiting"
+  if (w.advertisement === null) return "waiting"
+  return now - Date.parse(w.lastSeenAt ?? "") > OFFLINE_AFTER_MS
+    ? "offline"
     : w.advertisement.status === "draining"
       ? "draining"
       : w.advertisement.status

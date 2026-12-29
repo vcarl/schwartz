@@ -12,6 +12,7 @@ import { join } from "node:path"
 import { digestBytes, type ModelSpec } from "@schwartz/contracts"
 import { fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { Effect, Fiber } from "effect"
+import { TestClock } from "effect/testing"
 import { expect, it } from "vitest"
 import { keepWeights } from "../src/download.ts"
 import {
@@ -160,12 +161,12 @@ it("checks the free space first, and does not insist on a refused file", async (
   expect(gated.asked).toHaveLength(1)
 })
 
-const spec: ModelSpec = { ...fakeModelSpec, weightsDigests: [digest], weightsSources: [source] }
+const spec: ModelSpec = { ...fakeModelSpec, weightsDigests: [digest] }
 
 it("finds what chosen models miss, downloads one at a time, and stops when interrupted", async () => {
   const { home, options, path, asked } = setUp()
   expect(missingWeights(home).size).toBe(0)
-  const chosen = saveModelSpec(home, spec)
+  const chosen = saveModelSpec(home, spec, [source])
   expect([...missingWeights(home).values()]).toEqual([source])
   await Effect.runPromise(
     Effect.gen(function* () {
@@ -177,7 +178,7 @@ it("finds what chosen models miss, downloads one at a time, and stops when inter
       yield* Fiber.interrupt(first)
       expect(existsSync(path)).toBe(false)
       const kept = yield* Effect.forkChild(
-        keepWeights({ ...options, runtimeBuild: spec.runtimeBuilds[0] ?? "" }),
+        keepWeights({ ...options, runtimeFamily: spec.runtimeFamily }),
       )
       yield* Effect.sleep(200)
       expect(existsSync(path)).toBe(true)
@@ -194,15 +195,44 @@ it("finds what chosen models miss, downloads one at a time, and stops when inter
   expect(existsSync(path)).toBe(false)
 })
 
+it("tries a corrected source at once, and a failed one only after its pause (SPEC §5.4)", async () => {
+  const { home, options, asked } = setUp({ status: 404 })
+  const bad = { ...source, url: "https://gone.example/m.gguf" }
+  saveModelSpec(home, spec, [bad])
+  const minutes = (n: number) => TestClock.adjust(`${n} minutes`).pipe(Effect.andThen(settle))
+  // The files are real, so their turns pass outside the test clock.
+  const settle = Effect.promise(() => new Promise((r) => setTimeout(r, 50)))
+  const hosts = () => asked.map((a) => new URL(a.url).host)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const kept = yield* Effect.forkChild(
+        keepWeights({ ...options, runtimeFamily: spec.runtimeFamily }),
+      )
+      yield* settle
+      yield* minutes(2)
+      expect(hosts()).toEqual(["gone.example"])
+      // Another address, then the same address with another size.
+      saveModelSpec(home, spec, [source])
+      yield* minutes(1)
+      expect(hosts()).toEqual(["gone.example", "weights.example"])
+      saveModelSpec(home, spec, [{ ...source, size: source.size + 1 }])
+      yield* minutes(1)
+      expect(hosts()).toEqual(["gone.example", "weights.example", "weights.example"])
+      yield* minutes(2)
+      expect(asked).toHaveLength(3)
+      yield* Fiber.interrupt(kept)
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
+})
+
 it("lists the node's models and picks one by name or digest (SPEC §6.8)", async () => {
-  const stub = makeStub({ models: [{ modelSpec: spec, totalBytes: 1 }] })
+  const stub = makeStub({ models: () => [{ modelSpec: spec, weightsSources: [source] }] })
   const offers = await Effect.runPromise(
     offeredModels(stub.config.machine, stub.config.coordinatorUrl, "ab".repeat(32)).pipe(
       Effect.provide(stub.client),
     ),
   )
   const [only] = offers
-  // The sizes in the spec, whatever the node says the total is.
   expect(only).toMatchObject({ downloadBytes: source.size, withoutSource: 0 })
   const half = { ...only, downloadBytes: 3 * 2 ** 30, withoutSource: 1 } as Offer
   expect(sizeOf(half)).toBe("3.0 GiB + 1 file without a download")
@@ -226,7 +256,7 @@ it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
   let polls = 0
   // Nothing at first, so that a download starts; then a ticket.
   const stub = makeStub({ idle: () => ++polls === 1 })
-  saveModelSpec(stub.config.home, spec)
+  saveModelSpec(stub.config.home, spec, [source])
   await Effect.runPromise(
     Effect.gen(function* () {
       const daemon = yield* Effect.forkChild(

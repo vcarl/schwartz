@@ -24,9 +24,9 @@ const setUp = (options: Options = {}) => {
       const base = yield* Runtime
       return {
         ...base,
-        complete: (request: Uint8Array) => {
+        complete: (request: Uint8Array, maxTokens: number) => {
           executed += 1
-          return base.complete(request)
+          return base.complete(request, maxTokens)
         },
       }
     }),

@@ -61,7 +61,7 @@ it("runs a ticket and uploads a signed result that decodes and matches the ticke
     inputDigest: stub.ticket.inputs[1],
     sample: 1,
     seed: 4,
-    requestDigest: buildRequest(fakeModelSpec, item, 4).digest,
+    requestDigest: buildRequest(fakeModelSpec, item, { seed: 4, maxTokens: 64 }).digest,
   })
 })
 
@@ -127,9 +127,11 @@ it("checks each execution for private data as it finishes (SPEC §5.6)", async (
       const base = yield* Runtime
       return {
         ...base,
-        complete: (request: Uint8Array) => {
+        complete: (request: Uint8Array, maxTokens: number) => {
           executed += 1
-          return base.complete(request).pipe(Effect.map((c) => ({ ...c, output: homedir() })))
+          return base
+            .complete(request, maxTokens)
+            .pipe(Effect.map((c) => ({ ...c, output: homedir() })))
         },
       }
     }),

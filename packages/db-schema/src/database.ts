@@ -2,6 +2,7 @@ import { NodeServices } from "@effect/platform-node"
 import { PgClient, PgMigrator } from "@effect/sql-pg"
 import { Config, Effect, String as Str } from "effect"
 import init from "./migrations/0001-init.ts"
+import workerContract from "./migrations/0002-worker-contract.ts"
 
 /**
  * Postgres at `DATABASE_URL`. Columns are snake_case in SQL and camelCase in rows; the contents
@@ -16,5 +17,5 @@ export const layerDatabase = PgClient.layerConfig({
 
 /** Applies every migration that has not run yet. */
 export const migrate = PgMigrator.run({
-  loader: PgMigrator.fromRecord({ "1_init": init }),
+  loader: PgMigrator.fromRecord({ "1_init": init, "2_worker_contract": workerContract }),
 }).pipe(Effect.provide(NodeServices.layer))

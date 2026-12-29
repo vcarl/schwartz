@@ -25,7 +25,7 @@ import {
   type Ticket,
   verifyObject,
 } from "@schwartz/contracts"
-import { ReceiptRow, type WorkerRow } from "@schwartz/db-schema"
+import { ReceiptRow, RuntimeBuildRow, type WorkerRow } from "@schwartz/db-schema"
 import { Context, Effect, Exit, Fiber, FiberMap, Layer, Option, Semaphore } from "effect"
 import { SqlClient } from "effect/sql"
 import { appendLog, lockLog } from "./log.ts"
@@ -50,6 +50,8 @@ export interface Expected {
   readonly ticket: Ticket
   readonly ticketDigest: string
   readonly spec: ModelSpec
+  /** What the ticket's build is registered for now: the owner may have corrected it (SPEC §4.5). */
+  readonly family: string | null
   /** By digest, for every input the ticket names. */
   readonly inputs: ReadonlyMap<string, InputBlob>
   /** As enrolled. */
@@ -78,13 +80,15 @@ const bodyProblem = (
   return undefined
 }
 
-/** Check 5. A ticket only ever names a runtime build that is on the manifest. */
+/** Check 5. A ticket only ever names a build that was on the manifest for its spec's family. */
 const runtimeProblem = (
   { header }: ResultSummary,
-  { ticket, spec }: Expected,
+  { ticket, spec, family }: Expected,
 ): string | undefined => {
   if (header.runtime.artifactDigest !== ticket.runtimeBuild)
     return "the runtime is not the ticket's runtime build"
+  if (family !== spec.runtimeFamily)
+    return "the runtime build is not registered for the model spec's family"
   if (header.runtime.family !== spec.runtimeFamily)
     return "the runtime family is not the model spec's"
   if (digestOf(header.weightsDigests) !== digestOf(spec.weightsDigests))
@@ -108,7 +112,9 @@ const executionsCheck = ({ ticket, spec, inputs }: Expected) => {
       if (seen.has(cell)) return `execution ${i} repeats an input and sample`
       seen.add(cell)
       if (e.seed !== seed) return `execution ${i} does not have the ticket's seed`
-      if (e.requestDigest !== buildRequest(spec, input, seed).digest)
+      if (
+        e.requestDigest !== buildRequest(spec, input, { seed, maxTokens: ticket.maxTokens }).digest
+      )
         return `execution ${i} does not have the expected request digest`
       return undefined
     },
@@ -143,9 +149,9 @@ const telemetryProblem = (
   return undefined
 }
 
-export const boundsOf = (ticket: Ticket, spec: ModelSpec): ResultBounds => ({
+export const boundsOf = (ticket: Ticket): ResultBounds => ({
   executions: ticket.inputs.length * ticket.samples,
-  maxTokens: spec.maxTokens,
+  maxTokens: ticket.maxTokens,
 })
 
 /**
@@ -164,16 +170,13 @@ export const examine = Effect.fnUntraced(function* (
   let executionsProblem: string | undefined
   const privacy: Array<string> = []
   let telemetry: string | undefined
-  const read = yield* readResult(
-    bytes,
-    boundsOf(expected.ticket, expected.spec),
-    ({ execution, digest, index }) =>
-      Effect.sync(() => {
-        executions.push(summarize(execution, digest))
-        executionsProblem ??= check6.problemWith(execution, index)
-        if (privacy.length < 10) privacy.push(...executionPrivacyProblems(execution, index))
-        telemetry ??= telemetryProblem(execution, index)
-      }),
+  const read = yield* readResult(bytes, boundsOf(expected.ticket), ({ execution, digest, index }) =>
+    Effect.sync(() => {
+      executions.push(summarize(execution, digest))
+      executionsProblem ??= check6.problemWith(execution, index)
+      if (privacy.length < 10) privacy.push(...executionPrivacyProblems(execution, index))
+      telemetry ??= telemetryProblem(execution, index)
+    }),
   ).pipe(Effect.catch((e) => Effect.succeed({ reason: e.message })))
   if ("reason" in read) return { failure: { check: "body", reason: read.reason }, result: null }
 
@@ -199,7 +202,7 @@ const examineUpload = Effect.fnUntraced(function* (
 ) {
   const store = yield* ArtifactStore
   const spec = yield* modelSpecOf(ticket.modelSpecDigest)
-  const maxBytes = resultBytesLimit(boundsOf(ticket, spec))
+  const maxBytes = resultBytesLimit(boundsOf(ticket))
   const upload = yield* store.get(keys.incoming(envelope.ticketDigest), maxBytes).pipe(
     Effect.catchTags({
       ObjectNotFound: () => Effect.succeed("nothing was uploaded"),
@@ -218,10 +221,15 @@ const examineUpload = Effect.fnUntraced(function* (
       ),
     { concurrency: 16 },
   )
+  const sql = yield* SqlClient.SqlClient
+  const [build] = yield* rowsOf(RuntimeBuildRow)(
+    sql`SELECT * FROM runtime_builds WHERE digest = ${ticket.runtimeBuild}`,
+  )
   const examined = yield* examine(upload, envelope, {
     ticket,
     ticketDigest: envelope.ticketDigest,
     spec,
+    family: build?.family ?? null,
     inputs: new Map(inputs),
     hardwareId,
     at: yield* now,

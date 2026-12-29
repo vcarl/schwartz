@@ -1,0 +1,232 @@
+/** What a worker says when it gets no work, and why (SPEC §5.6, §6.8). */
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { canonicalBytes, digestBytes, digestOf, type ModelSpec } from "@schwartz/contracts"
+import { fakeModelSpec } from "@schwartz/contracts/fixtures"
+import { Effect, Fiber, Layer, Logger } from "effect"
+import { expect, it } from "vitest"
+import {
+  enroll,
+  fakeRuntimeLayer,
+  maxBodySize,
+  Runtime,
+  runForever,
+  runOnce,
+} from "../src/index.ts"
+import { idleModels } from "../src/models.ts"
+import {
+  dropModelSpec,
+  knownModelSpecs,
+  knownSources,
+  oldModelSpecs,
+  saveModelSpec,
+  weightsPath,
+} from "../src/weights.ts"
+import { makeStub, type Options } from "./stub.ts"
+
+const temp = () => mkdtempSync(join(tmpdir(), "idle-test-"))
+const weights = digestBytes(Buffer.from("weights"))
+const spec: ModelSpec = { ...fakeModelSpec, name: "one", weightsDigests: [weights] }
+const source = (host: string) => ({
+  digest: weights,
+  size: 7,
+  url: `https://${host}/model.gguf`,
+})
+const putWeights = (home: string) => {
+  mkdirSync(join(home, "weights"), { recursive: true })
+  writeFileSync(weightsPath(home, weights), "weights")
+}
+/** As a worker saved it before the limit, the builds and the sources left the spec. */
+const saveOld = (home: string, maxTokens = 64) => {
+  const old = {
+    ...spec,
+    maxTokens,
+    runtimeBuilds: ["ab".repeat(32)],
+    weightsSources: [source("example.org")],
+  }
+  mkdirSync(join(home, "models"), { recursive: true })
+  writeFileSync(join(home, "models", `${digestOf(old)}.json`), canonicalBytes(old))
+  return digestOf(old)
+}
+const runtime = { family: "fake", artifactDigest: "cd".repeat(32) }
+const reasons = (home: string, offered: Array<ModelSpec>, advertised?: ReadonlyArray<string>) =>
+  idleModels(home, runtime, new Set(offered.map((o) => digestOf(o))), advertised)
+
+it("keeps the weights of a model saved in the old format until it is chosen again", () => {
+  const home = temp()
+  putWeights(home)
+  const [a, b] = [saveOld(home), saveOld(home, 128)]
+  expect(knownModelSpecs(home).size).toBe(0)
+  expect([...oldModelSpecs(home).keys()].sort()).toEqual([a, b].sort())
+  expect(reasons(home, [spec])).toEqual([
+    expect.stringMatching(/^one .*chosen again with .*nothing is downloaded again/),
+    expect.stringMatching(/^one /),
+  ])
+  // Another model goes, and with it only what no old one needs.
+  dropModelSpec(home, saveModelSpec(home, { ...spec, weightsDigests: ["ef".repeat(32)] }))
+  const partly = { ...spec, name: "two", weightsDigests: [weights, "ef".repeat(32)] }
+  mkdirSync(join(home, "models"), { recursive: true })
+  const digest = digestOf(partly)
+  writeFileSync(join(home, "models", `${digest}.json`), canonicalBytes(partly))
+  dropModelSpec(home, digest)
+  expect(existsSync(weightsPath(home, weights))).toBe(true)
+
+  saveModelSpec(home, spec)
+  expect(oldModelSpecs(home).size).toBe(0)
+  expect(existsSync(weightsPath(home, weights))).toBe(true)
+  expect(reasons(home, [spec])).toEqual([])
+  // One that is never chosen again can be dropped, weights and all.
+  const other = temp()
+  putWeights(other)
+  dropModelSpec(other, saveOld(other))
+  expect(existsSync(weightsPath(other, weights))).toBe(false)
+})
+
+it("names what keeps each chosen model idle", () => {
+  const home = temp()
+  expect(reasons(home, [])).toEqual([expect.stringContaining("no model is chosen")])
+  expect(reasons(home, [], ["ab".repeat(32)])).toEqual([])
+  const digest = saveModelSpec(home, spec)
+  const [only] = reasons(home, [])
+  // Its build may well be registered, and the models not added yet: the node does not say which.
+  expect(only).toContain(`no fake model yet, or does not list build ${runtime.artifactDigest}`)
+  expect(reasons(home, [fakeModelSpec])).toEqual([expect.stringContaining("does not offer it")])
+  expect(reasons(home, [spec])).toEqual([expect.stringContaining("weights add")])
+  saveModelSpec(home, spec, [source("example.org")])
+  expect(reasons(home, [spec])).toEqual([expect.stringContaining("not here yet")])
+  putWeights(home)
+  expect(reasons(home, [spec], [digest])).toEqual([])
+  expect(reasons(home, [spec], [])).toEqual([
+    expect.stringMatching(/did not load: the worker's log says why, and when it is tried again/),
+  ])
+  saveModelSpec(home, { ...spec, name: "other", runtimeFamily: "mlx" })
+  expect(reasons(home, [spec])).toEqual([
+    expect.stringMatching(/^other .*needs the runtime mlx, and this machine has fake/),
+  ])
+})
+
+/** A runtime that advertises what `modelSpecs` returns. */
+const advertising = (modelSpecs: () => ReadonlyArray<string>) =>
+  Layer.effect(Runtime)(Effect.map(Runtime, (base) => ({ ...base, modelSpecs }))).pipe(
+    Layer.provide(fakeRuntimeLayer({ delayMs: 0 })),
+  )
+const captured = () => {
+  const logs: Array<string> = []
+  return {
+    logs,
+    layer: Logger.layer([Logger.make(({ message }) => void logs.push([message].flat().join(" ")))]),
+  }
+}
+
+it("the daemon says it when it changes, not on every poll, and takes over new sources", async () => {
+  const { logs, layer } = captured()
+  const held: Array<string> = []
+  // The download it starts never gets anywhere.
+  const fetch = ((_: URL, { signal }: { signal: AbortSignal }) =>
+    new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason))
+    })) as unknown as typeof globalThis.fetch
+  const stub = makeStub({
+    idle: () => true,
+    models: () => [{ modelSpec: spec, weightsSources: [source("new.example")] }],
+  })
+  const { home } = stub.config
+  const digest = saveModelSpec(home, spec, [source("old.example")])
+  const polls = () => stub.kinds().filter((k) => k === "poll").length
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const daemon = yield* Effect.forkChild(
+        runForever({ ...stub.config, fetch, pollSeconds: 0.02 }),
+      )
+      while (polls() < 10) yield* Effect.sleep(10)
+      expect(logs.filter((l) => l.includes("no work here"))).toEqual([
+        expect.stringMatching(/one \(.*not here yet/),
+      ])
+      expect(knownSources(home, digest)).toEqual([source("new.example")])
+      // Asked once, not on every poll.
+      expect(stub.kinds().filter((k) => k === "models")).toHaveLength(1)
+
+      putWeights(home)
+      held.push(digest)
+      const then = polls()
+      while (polls() < then + 5) yield* Effect.sleep(10)
+      expect(logs.filter((l) => l.includes("can get work here now"))).toHaveLength(1)
+      expect(logs.filter((l) => l.includes("no work here"))).toHaveLength(1)
+      yield* Fiber.interrupt(daemon)
+    }).pipe(
+      Effect.provide(advertising(() => held)),
+      Effect.provide(stub.client),
+      Effect.provide(layer),
+      maxBodySize,
+    ),
+  )
+})
+
+it("the daemon outlives a disk that takes no new sources, and says so once (SPEC §5.4)", async () => {
+  const { logs, layer } = captured()
+  const stub = makeStub({
+    idle: () => true,
+    models: () => [{ modelSpec: spec, weightsSources: [source("new.example")] }],
+  })
+  const { home } = stub.config
+  putWeights(home)
+  const digest = saveModelSpec(home, spec, [source("old.example")])
+  // Nobody can write a file where a directory is, not even root.
+  mkdirSync(join(home, "models", `${digest}.sources.json.tmp`))
+  const polls = () => stub.kinds().filter((k) => k === "poll").length
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const daemon = yield* Effect.forkChild(runForever({ ...stub.config, pollSeconds: 0.02 }))
+      yield* Effect.raceFirst(
+        Fiber.join(daemon),
+        Effect.gen(function* () {
+          while (polls() < 5) yield* Effect.sleep(10)
+        }),
+      )
+      yield* Fiber.interrupt(daemon)
+    }).pipe(
+      Effect.provide(advertising(() => [digest])),
+      Effect.provide(stub.client),
+      Effect.provide(layer),
+      maxBodySize,
+    ),
+  )
+  expect(logs.filter((l) => l.includes("could not save"))).toEqual([
+    expect.stringMatching(/^could not save where to download one from: .*EISDIR/),
+  ])
+  expect(knownSources(home, digest)).toEqual([source("old.example")])
+})
+
+const onOldNode: Options = { oldNode: true }
+const updateIt = /does not know this version of the worker.*ask its owner to update it/
+
+it("says that a node older than this worker has to be updated (SPEC §6.8)", async () => {
+  const { logs, layer } = captured()
+  const stub = makeStub(onOldNode)
+  const outcome = await Effect.runPromise(
+    runOnce(stub.config).pipe(
+      Effect.provide(fakeRuntimeLayer({ delayMs: 0 })),
+      Effect.provide(stub.client),
+      Effect.provide(layer),
+      maxBodySize,
+    ),
+  )
+  expect(outcome).toBeNull()
+  // At once: asking the same node again changes nothing.
+  expect(logs).toEqual([expect.stringMatching(updateIt)])
+
+  const { machine, coordinatorUrl, coordinatorPublicKey } = stub.config
+  const joining = await Effect.runPromise(
+    enroll({
+      machine,
+      coordinatorUrl,
+      coordinatorPublicKey,
+      workerBuild: "ab".repeat(32),
+      token: "A".repeat(22),
+      pollMs: 1,
+      say: () => {},
+    }).pipe(Effect.provide(stub.client)),
+  )
+  expect(joining).toMatchObject({ outcome: "failed", advice: expect.stringMatching(updateIt) })
+})

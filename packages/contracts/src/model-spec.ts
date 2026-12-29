@@ -10,6 +10,7 @@ import {
   NonNegative,
   PositiveInt,
   Text,
+  type TokenLimit,
 } from "./primitives.ts"
 
 const Probability = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))
@@ -24,16 +25,14 @@ const HttpsUrl = Schema.String.check(
   }),
 )
 
+/** What a model is. Not where it may run, how long it may answer or where to get it (SPEC §2). */
 export const ModelSpec = Schema.Struct({
   kind: Schema.Literal("model-spec"),
   /** Sent as `model` in every request. */
   name: Label(128),
   weightsDigests: DigestList(64),
-  /** Where to download weights files that are not on disk (SPEC §5.4). May be empty. */
-  weightsSources: ListOf(Schema.Struct({ digest: Digest, size: PositiveInt, url: HttpsUrl }), 64),
+  /** It runs on any build the node registered for this family (SPEC §4.5). */
   runtimeFamily: Label(32),
-  /** Runtime artifact digests this spec may run on. */
-  runtimeBuilds: DigestList(64),
   chatTemplateDigest: Digest,
   sampling: Schema.Struct({
     temperature: NonNegative,
@@ -43,20 +42,33 @@ export const ModelSpec = Schema.Struct({
     minP: Probability,
   }),
   systemPrompt: Schema.NullOr(Text(65_536)),
+  /** The smallest window the runtime must provide, prompt and answer together. */
   contextSize: PositiveInt,
-  /** Token limit per execution, reasoning included (the usage record's `tokenLimit`). */
-  maxTokens: PositiveInt.check(Schema.isLessThanOrEqualTo(131_072)),
+})
+export type ModelSpec = typeof ModelSpec.Type
+
+/** Where to download weights files that are not on disk (SPEC §5.4). May be empty. */
+export const WeightsSources = ListOf(
+  Schema.Struct({ digest: Digest, size: PositiveInt, url: HttpsUrl }),
+  64,
+)
+export type WeightsSources = typeof WeightsSources.Type
+
+/** A model spec with its sources, which are beside it because they are no part of its digest. */
+export const SourcedModel = Schema.Struct({
+  modelSpec: ModelSpec,
+  weightsSources: WeightsSources,
 }).check(
-  Schema.makeFilter((m) => {
-    const digests = m.weightsSources.map((s) => s.digest)
+  Schema.makeFilter(({ modelSpec, weightsSources }) => {
+    const digests = weightsSources.map((s) => s.digest)
     return (
       (new Set(digests).size === digests.length &&
-        digests.every((d) => m.weightsDigests.includes(d))) ||
+        digests.every((d) => modelSpec.weightsDigests.includes(d))) ||
       "Expected at most one source for each of the spec's weights"
     )
   }),
 )
-export type ModelSpec = typeof ModelSpec.Type
+export type SourcedModel = typeof SourcedModel.Type
 
 /** Stored at its digest. Holds only what the model sees; scorers live in the job file. */
 export const InputBlob = Schema.Struct({
@@ -72,14 +84,14 @@ export type InputBlob = typeof InputBlob.Type
 
 /**
  * The exact chat-completion bytes a worker sends to its runtime, and their digest. The worker
- * records the digest; intake check 6 rebuilds it. Every field is explicit so that no runtime
+ * records the digest; intake check 6 rebuilds it from the signed ticket's seed and limit. Every field is explicit so that no runtime
  * default can change what runs. Not streamed: a llama.cpp stream leaves out the logprobs of tokens
  * without text, such as the end of turn and reasoning tags, and a recheck needs them all (SPEC §4.9).
  */
 export const buildRequest = (
   spec: ModelSpec,
   input: InputBlob,
-  seed: number,
+  { seed, maxTokens }: { readonly seed: number; readonly maxTokens: TokenLimit },
 ): { readonly bytes: Uint8Array; readonly digest: string } => {
   const system = spec.systemPrompt === null ? [] : [{ role: "system", content: spec.systemPrompt }]
   const bytes = canonicalBytes({
@@ -89,7 +101,7 @@ export const buildRequest = (
     top_p: spec.sampling.topP,
     top_k: spec.sampling.topK,
     min_p: spec.sampling.minP,
-    max_tokens: spec.maxTokens,
+    max_tokens: maxTokens,
     seed,
     logprobs: true,
     top_logprobs: 5,

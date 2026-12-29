@@ -76,7 +76,7 @@ const addJob = Effect.gen(function* () {
     release: sql.json(fakeJobFile.release),
     requiresAttestation: "none",
     samples: 2,
-    tokenLimit: fakeModelSpec.maxTokens,
+    tokenLimit: fakeJobFile.maxTokens,
     deadline: null,
     serviceClass: "interruptible",
     queuedAt: at,
@@ -102,6 +102,7 @@ const addTicket = (
       runtimeBuild: hex(),
       inputs,
       samples: 1,
+      maxTokens: 64,
       seeds: inputs.map(() => [1]),
       release: fakeJobFile.release,
       workerId: worker.id,
@@ -160,8 +161,8 @@ const usage = (ticket: Ticket, corrects: string | null): UsageRecord => ({
   reason: null,
 })
 
-layer(layerTestDatabase)("migration 1", (it) => {
-  it.effect("applies once", () =>
+layer(layerTestDatabase)("the schema", (it) => {
+  it.effect("applies each migration once", () =>
     Effect.gen(function* () {
       expect(yield* migrate).toEqual([])
     }),

@@ -17,6 +17,7 @@ import {
   Signature,
   Text,
   Timestamp,
+  TokenLimit,
   Uuid,
   WorkerId,
   Workload,
@@ -34,6 +35,7 @@ export const Ticket = Schema.Struct({
   runtimeBuild: Digest,
   inputs: DigestList(LIMITS.inputs),
   samples: PositiveInt.check(Schema.isLessThanOrEqualTo(LIMITS.samples)),
+  maxTokens: TokenLimit,
   /** `seeds[i][s]` is for `inputs[i]`, sample `s`. */
   seeds: ListOf(ListOf(Seed, LIMITS.samples), LIMITS.inputs),
   release: ReleaseRef,

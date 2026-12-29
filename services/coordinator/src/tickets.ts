@@ -23,6 +23,7 @@ import {
 import { JobItemRow, JobRow, ModelSpecRow, TicketRow, WorkerRow } from "@schwartz/db-schema"
 import { Effect, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { conditions, usableBuilds } from "./matching.ts"
 import { CoordinatorKey, iso, now, Settings } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -99,14 +100,16 @@ export const lockWorker = Effect.fnUntraced(function* (id: string) {
  */
 export const lockLiveTicket = Effect.fnUntraced(function* (workerId: string, digest: string) {
   const sql = yield* SqlClient.SqlClient
-  const [row] = yield* rowsOf(TicketRow)(
-    sql`SELECT * FROM tickets WHERE digest = ${digest} AND worker_id = ${workerId} FOR UPDATE`,
-  )
+  const [found] = yield* sql<{ state: string }>`
+    SELECT * FROM tickets WHERE digest = ${digest} AND worker_id = ${workerId} FOR UPDATE`
   const at = yield* now
+  if (found?.state === "expired") return yield* new TicketNotLive({ reason: "expired" })
+  // Only a live one is sure to read as a `TicketRow`: older ones have no token limit.
+  if (found !== undefined && found.state !== "live")
+    return yield* new TicketNotLive({ reason: "ended" })
+  const [row] = yield* rowsOf(TicketRow)(Effect.succeed(found === undefined ? [] : [found]))
   if (row === undefined) return yield* new TicketNotLive({ reason: "unknown" })
-  if (row.state === "expired" || (row.state === "live" && (yield* lapsed(row, at))))
-    return yield* new TicketNotLive({ reason: "expired" })
-  if (row.state !== "live") return yield* new TicketNotLive({ reason: "ended" })
+  if (yield* lapsed(row, at)) return yield* new TicketNotLive({ reason: "expired" })
   return { row, at }
 })
 
@@ -275,33 +278,22 @@ export const sweep = Effect.gen(function* () {
 const Candidate = Schema.Struct({ ...JobRow.fields, runtimeBuild: Schema.String })
 
 /**
- * Takes the oldest queued job this worker can run (SPEC §5.4). The row lock makes the claim
- * atomic, and SKIP LOCKED sends concurrent polls to different jobs.
+ * Takes the oldest queued job this worker can run (SPEC §5.4), going by the advertisement just
+ * stored. The row lock makes the claim atomic, and SKIP LOCKED sends concurrent polls to different
+ * jobs.
  */
-const claim = Effect.fnUntraced(function* (worker: WorkerRow, ad: Advertisement) {
+const claim = Effect.fnUntraced(function* (worker: WorkerRow) {
   const sql = yield* SqlClient.SqlClient
   const key = yield* CoordinatorKey
   const settings = yield* Settings
-  // Every worker is tier `none` in M0, so a job that requires `apple` waits.
   const [job] = yield* rowsOf(Candidate)(sql`
-    SELECT j.*, build.digest AS runtime_build
+    SELECT j.*,
+      (SELECT r.digest ${yield* usableBuilds} ORDER BY r.added_at DESC, r.digest LIMIT 1)
+        AS runtime_build
     FROM jobs j
     JOIN model_specs m ON m.digest = j.model_spec_digest
-    CROSS JOIN LATERAL (
-      SELECT r.digest
-      FROM jsonb_array_elements_text(m.spec->'runtimeBuilds') WITH ORDINALITY AS b(digest, place)
-      JOIN runtime_builds r ON r.digest = b.digest
-      WHERE r.digest IN ${sql.in(ad.runtimeBuilds)}
-      ORDER BY b.place LIMIT 1
-    ) build
-    WHERE j.state = 'queued'
-      AND j.requires_attestation = 'none'
-      AND j.model_spec_digest IN ${sql.in(ad.modelSpecs)}
-      AND NOT EXISTS (
-        SELECT 1 FROM tickets t
-        WHERE t.job_id = j.id AND t.worker_id = ${worker.id}
-          AND t.state IN ('released', 'rejected')
-          AND t.ended_at > ${iso((yield* now) - settings.retryMs)})
+    JOIN workers w ON w.id = ${worker.id}
+    WHERE j.state = 'queued' AND ${sql.and(Object.values(yield* conditions))}
     ORDER BY j.queued_at, j.id
     LIMIT 1
     FOR UPDATE OF j SKIP LOCKED`)
@@ -323,6 +315,7 @@ const claim = Effect.fnUntraced(function* (worker: WorkerRow, ad: Advertisement)
     runtimeBuild: job.runtimeBuild,
     inputs: items.map((i) => i.inputDigest),
     samples: job.samples,
+    maxTokens: job.tokenLimit,
     seeds: items.map(() => Array.from({ length: job.samples }, () => randomInt(2 ** 31))),
     release: job.release,
     workerId: worker.id,
@@ -357,7 +350,9 @@ export const ticketFor = Effect.fnUntraced(function* (workerId: string, ad: Adve
   return yield* sql.withTransaction(
     Effect.gen(function* () {
       const worker = yield* lockWorker(workerId)
-      yield* sql`UPDATE workers SET advertisement = ${JSON.stringify(ad)} WHERE id = ${workerId}`
+      yield* sql`UPDATE workers SET advertisement = ${JSON.stringify(ad)},
+          last_seen_at = ${iso(yield* now)}
+        WHERE id = ${workerId}`
       const [held] = yield* rowsOf(TicketRow)(
         sql`SELECT * FROM tickets WHERE worker_id = ${workerId} AND state = 'live' FOR UPDATE`,
       )
@@ -366,10 +361,7 @@ export const ticketFor = Effect.fnUntraced(function* (workerId: string, ad: Adve
         if (!(yield* lapsed(held, at))) return held.ticket
         yield* expire(held, at)
       }
-      // A drained worker finishes what it holds and gets nothing new (SPEC §8.1).
-      return ad.availability.status === "online" && worker.drainedAt === null
-        ? yield* claim(worker, ad)
-        : null
+      return yield* claim(worker)
     }),
   )
 })
@@ -415,21 +407,14 @@ export const modelSpecOf = Effect.fnUntraced(function* (digest: string) {
   return row === undefined ? yield* Effect.die("ticket for an unknown model spec") : row.spec
 })
 
-/** The specs that run on one of these builds, if the build is on the manifest (SPEC §6.8). */
+/** The specs of the families that these builds are registered for (SPEC §4.5, §6.8). */
 export const modelsFor = Effect.fnUntraced(function* (runtimeBuilds: ReadonlyArray<string>) {
   const sql = yield* SqlClient.SqlClient
   const rows = yield* rowsOf(ModelSpecRow)(
     sql`SELECT m.* FROM model_specs m
-      WHERE EXISTS (
-        SELECT 1 FROM runtime_builds r
-        WHERE r.digest IN ${sql.in(runtimeBuilds)} AND m.spec->'runtimeBuilds' ? r.digest)
+      WHERE NOT m.retired AND m.spec->>'runtimeFamily' IN (
+        SELECT r.family FROM runtime_builds r WHERE r.digest IN ${sql.in(runtimeBuilds)})
       ORDER BY m.added_at DESC, m.digest LIMIT 1000`,
   )
-  return rows.map(({ spec }) => ({
-    modelSpec: spec,
-    totalBytes:
-      spec.weightsSources.length === spec.weightsDigests.length
-        ? spec.weightsSources.reduce((bytes, s) => bytes + s.size, 0)
-        : null,
-  }))
+  return rows.map(({ spec, sources }) => ({ modelSpec: spec, weightsSources: sources }))
 })

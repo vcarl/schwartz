@@ -72,6 +72,10 @@ it("an invited stranger joins a machine, sees its jobs live, drains, resumes and
     const second = await s.addJob("job-2")
     await waitForPolls(s, workerId)
     expect(await jobState(s, second)).toMatchObject({ state: "queued", attempts: 0 })
+    // The owner is told why it waits (SPEC §8.2); the operator's page has no queue at all.
+    await boss.page.getByRole("link", { name: "Jobs" }).click()
+    await visible(boss.page.getByText("every worker that could take it is unavailable: 1 drained"))
+    expect(await alice.page.getByText("unavailable").count()).toBe(0)
     await linger(alice.page, 1500)
     await alice.page.getByRole("button", { name: `Resume worker ${workerId}` }).click()
     await caption(alice.page, "Resumed: the waiting job runs")

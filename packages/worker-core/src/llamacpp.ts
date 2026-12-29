@@ -453,6 +453,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
       const attempt = (
         spec: ModelSpec,
         request: Uint8Array,
+        maxTokens: number,
         failures: number,
       ): Effect.Effect<Completion, RuntimeError | RuntimeGone> =>
         Effect.gen(function* () {
@@ -461,7 +462,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
           const { server } = yield* start(spec).pipe(
             Effect.mapError((e) => new RuntimeGone({ message: e.message })),
           )
-          const result = yield* Effect.result(answer(server, request, spec.maxTokens))
+          const result = yield* Effect.result(answer(server, request, maxTokens))
           if (result._tag === "Failure") {
             const failure = result.failure
             if (failure instanceof RuntimeError) return yield* failure
@@ -473,7 +474,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
               return yield* new RuntimeGone({
                 message: `failed ${MAX_FAILURES} times in a row: ${failure}`,
               })
-            return yield* attempt(spec, request, failures + 1)
+            return yield* attempt(spec, request, maxTokens, failures + 1)
           }
           const completion = result.success
           const missing = (completion.usage.completionTokens ?? 0) - completion.tokens.ids.length
@@ -488,9 +489,7 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
         ref,
         workerBuild,
         modelSpecs: () =>
-          heldModelSpecs(options.home, FAMILY, ref.artifactDigest).filter(
-            (digest) => !isWithdrawn(digest),
-          ),
+          heldModelSpecs(options.home, FAMILY).filter((digest) => !isWithdrawn(digest)),
         load: (spec) =>
           Effect.suspend(() => {
             wanted = spec
@@ -502,11 +501,11 @@ export const llamacppRuntimeLayer = (options: LlamacppOptions): Layer.Layer<Runt
             }),
           ),
         weightsUnchanged,
-        complete: (request) =>
+        complete: (request, maxTokens) =>
           Effect.suspend(() =>
             wanted === undefined
               ? Effect.fail(new RuntimeGone({ message: "nothing is loaded" }))
-              : attempt(wanted, request, 0),
+              : attempt(wanted, request, maxTokens, 0),
           ),
       }
     }),

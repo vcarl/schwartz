@@ -13,6 +13,7 @@ import {
   type Ticket,
 } from "@schwartz/contracts"
 import { FAKE_RUNTIME } from "@schwartz/contracts/fixtures"
+import type { JobFile } from "@schwartz/contracts/job-file"
 import { makeTestDatabase } from "@schwartz/db-schema/testing"
 import { Effect, Exit, Scope } from "effect"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
@@ -75,7 +76,7 @@ beforeAll(async () => {
   }
   node = (await cli<{ keyId: string }>("keygen")).keyId
   await cli("migrate")
-  await cli("runtime", "add", FAKE_RUNTIME.artifactDigest)
+  await cli("runtime", "add", "fake", FAKE_RUNTIME.artifactDigest)
   // Leases as in production: building a 100 MB body blocks this process, its heartbeats included,
   // for longer than a short lease.
   ;({ server, base } = await serve({ ...env, NODE_OPTIONS: "--max-old-space-size=1024" }))
@@ -91,11 +92,11 @@ afterAll(async () => {
   proxy.close()
 })
 
-const leased = async (model: ModelSpec = newModel(), samples = 2) => {
+const leased = async (model: ModelSpec = newModel(), over: Partial<JobFile> = {}) => {
   const worker = newWorker(node, model)
   await cli("model", "add", file(model))
   await cli("enroll", file(worker.enrollmentRequest(iso())), "--operator", "alice")
-  const { jobId } = await cli<{ jobId: string }>("job", "add", file(jobFor(model, { samples })))
+  const { jobId } = await cli<{ jobId: string }>("job", "add", file(jobFor(model, over)))
   const ticket: Ticket = (await poll(worker)).body.assignment.ticket
   const beat = () => send(worker, "heartbeat", { ticketDigest: digestOf(ticket), progress: 0 })
   return { model, worker, ticket, jobId, beat }
@@ -112,33 +113,31 @@ const submit = async ({ worker, ticket, model }: Awaited<ReturnType<typeof lease
   return send(worker, "finalize", { envelope: worker.envelope(ticket, body) })
 }
 
-it("lists the models a worker could serve on its builds, and their total size", async () => {
-  const [unknown, sourced] = [newModel(), newModel()]
-  const weightsSources = sourced.weightsDigests.map((digest) => ({
-    digest,
-    size: 1_234,
-    url: "https://example.org/model.gguf",
-  }))
-  const downloadable = { ...sourced, weightsSources }
-  const elsewhere = { ...newModel(), runtimeBuilds: [digestOf("a build that is not listed")] }
-  for (const model of [unknown, downloadable, elsewhere]) await cli("model", "add", file(model))
-  const worker = newWorker(node, unknown)
+it("lists the models of the families a worker's builds are registered for, with sources", async () => {
+  const [model, elsewhere] = [newModel(), { ...newModel(), runtimeFamily: "other-family" }]
+  const unlisted = digestOf("a build that is not listed")
+  for (const m of [model, elsewhere]) await cli("model", "add", file(m))
+  const worker = newWorker(node, model)
   const ask = async (...runtimeBuilds: Array<string>) =>
     (await send(worker, "models", { runtimeBuilds })).body
   expect(await ask(FAKE_RUNTIME.artifactDigest)).toMatchObject({ reason: "unknown-key" })
   await cli("enroll", file(worker.enrollmentRequest(iso())), "--operator", "models")
 
-  const { models } = await ask(FAKE_RUNTIME.artifactDigest)
-  expect(models.slice(0, 2)).toEqual([
-    { modelSpec: downloadable, totalBytes: 1_234 },
-    { modelSpec: unknown, totalBytes: null },
-  ])
+  const offer = (modelSpec: ModelSpec) => ({ modelSpec, weightsSources: [] })
+  expect(await ask(FAKE_RUNTIME.artifactDigest)).toEqual({ models: [offer(model)] })
   // On the worker's word alone, a build that is not on the manifest serves nothing.
-  expect(await ask(...elsewhere.runtimeBuilds)).toEqual({ models: [] })
+  expect(await ask(unlisted)).toEqual({ models: [] })
   expect(await ask()).toEqual({ models: [] })
+  // Registering a build is all it takes: no model changes for it (SPEC §4.5).
+  await cli("runtime", "add", "other-family", unlisted)
+  expect(await ask(unlisted)).toEqual({ models: [offer(elsewhere)] })
+  // A family given by mistake can be put right.
+  await cli("runtime", "add", "fake", unlisted)
+  expect(await ask(unlisted)).toEqual({ models: [offer(model)] })
 })
 
-const big = () => ({ ...newModel(), maxTokens: LIMITS.tokens, contextSize: LIMITS.tokens })
+const big = () => ({ ...newModel(), contextSize: LIMITS.tokens + 1 })
+const long = { maxTokens: LIMITS.tokens }
 type Tokens = Execution["tokens"]
 const n = LIMITS.tokens
 /** The most values per byte: what costs a decoder most. */
@@ -167,9 +166,9 @@ const MiB = 2 ** 20
 it("takes the largest and the most hostile bodies in 1 GiB of heap, and answers others (SPEC §5.2)", async () => {
   const other = await leased()
   const [junk, costly, large] = [
-    await leased(big()),
-    await leased(big(), 14),
-    await leased(big(), 3),
+    await leased(big(), long),
+    await leased(big(), { ...long, samples: 14 }),
+    await leased(big(), { ...long, samples: 3 }),
   ]
   const beating = setInterval(() => {
     for (const l of [other, junk, costly, large]) void l.beat()
@@ -230,7 +229,7 @@ it("takes the largest and the most hostile bodies in 1 GiB of heap, and answers 
 }, 180_000)
 
 it("a worker that hangs up on finalize still ends its ticket, after one body", async () => {
-  const attacker = await leased(big())
+  const attacker = await leased(big(), long)
   const honest = await leased()
   const body = filled(attacker, cheapest)
   const keep = setInterval(() => void honest.beat(), 1_000)

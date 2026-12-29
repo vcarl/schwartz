@@ -92,7 +92,7 @@ export class TestWorker {
       signedAt: now(),
       ...fields,
     })
-    const response = await fetch(`${this.scenario.coordinatorUrl}/v1/worker/${kind}`, {
+    const response = await fetch(`${this.scenario.coordinatorUrl}/v2/worker/${kind}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -159,7 +159,7 @@ export class TestWorker {
         const input = blobs.get(inputDigest)
         const seed = ticket.seeds[i]?.[sample]
         if (input === undefined || seed === undefined) throw new Error("unknown input or seed")
-        const request = buildRequest(modelSpec, input, seed)
+        const request = buildRequest(modelSpec, input, { seed, maxTokens: ticket.maxTokens })
         return {
           inputDigest,
           sample,

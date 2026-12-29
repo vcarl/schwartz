@@ -22,13 +22,16 @@ import { basename, join, sep } from "node:path"
 import { pipeline } from "node:stream/promises"
 import {
   canonicalBytes,
+  Digest,
   decodeCanonical,
   decodeStrict,
+  digestBytes,
   digestOf,
   LIMITS,
   ModelSpec,
+  WeightsSources,
 } from "@schwartz/contracts"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { readGgufHeader } from "./gguf.ts"
 
 /** A container's user is often not the one who owns the host's file. */
@@ -88,6 +91,8 @@ export const fileStamp = (path: string): string => {
 
 export const modelSpecPath = (home: string, digest: string) =>
   join(home, "models", `${digest}.json`)
+/** Beside the spec, since where its weights come from is no part of it (SPEC §5.4). */
+const sourcesPath = (home: string, digest: string) => join(home, "models", `${digest}.sources.json`)
 /** Where the node keeps inputs and results, as last seen: the origin only, for `doctor`. */
 export const storageHostPath = (home: string) => join(home, "storage-host")
 export const weightsPath = (home: string, digest: string) => join(home, "weights", digest)
@@ -182,54 +187,97 @@ export const addModelSpec = async (home: string, file: string): Promise<string> 
   return saveModelSpec(home, spec)
 }
 
-export const saveModelSpec = (home: string, spec: ModelSpec): string => {
-  const digest = digestOf(spec)
-  const dir = join(home, "models")
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const path = modelSpecPath(home, digest)
-  writeFileSync(`${path}.tmp`, canonicalBytes(spec))
+const replaceFile = (path: string, value: unknown) => {
+  writeFileSync(`${path}.tmp`, canonicalBytes(value))
   renameSync(`${path}.tmp`, path)
+}
+
+export const saveSources = (home: string, digest: string, sources: WeightsSources): void =>
+  replaceFile(sourcesPath(home, digest), sources)
+
+/** Without `sources`, those it has stay. Takes the place of old-format files for the same weights. */
+export const saveModelSpec = (home: string, spec: ModelSpec, sources?: WeightsSources): string => {
+  const digest = digestOf(spec)
+  mkdirSync(join(home, "models"), { recursive: true, mode: 0o700 })
+  if (sources !== undefined) saveSources(home, digest, sources)
+  replaceFile(modelSpecPath(home, digest), spec)
+  for (const [old, { weightsDigests }] of oldModelSpecs(home))
+    if (weightsDigests.every((w) => spec.weightsDigests.includes(w)))
+      rmSync(modelSpecPath(home, old))
   return digest
+}
+
+const decodeSources = decodeCanonical(WeightsSources, LIMITS.blobBytes)
+
+/** Where the node said this spec's weights come from. */
+export const knownSources = (home: string, digest: string): WeightsSources => {
+  const path = sourcesPath(home, digest)
+  if (!existsSync(path)) return []
+  return Effect.runSync(
+    decodeSources(readFileSync(path)).pipe(Effect.orElseSucceed((): WeightsSources => [])),
+  )
 }
 
 const decodeSpec = decodeCanonical(ModelSpec, LIMITS.blobBytes)
 
+/** The spec files, whatever is in them, by the digest that names each. */
+const specFiles = (home: string): ReadonlyArray<readonly [string, Uint8Array]> => {
+  const dir = join(home, "models")
+  if (!existsSync(dir)) return []
+  return readdirSync(dir)
+    .filter((name) => /^[0-9a-f]{64}\.json$/.test(name))
+    .map((name) => [name.slice(0, 64), readFileSync(join(dir, name))] as const)
+    .filter(([digest, bytes]) => digestBytes(bytes) === digest)
+}
+
 /** Every model spec this worker was told about, by digest. A damaged file is left out. */
 export const knownModelSpecs = (home: string): ReadonlyMap<string, ModelSpec> => {
-  const dir = join(home, "models")
   const specs = new Map<string, ModelSpec>()
-  if (!existsSync(dir)) return specs
-  for (const name of readdirSync(dir)) {
-    if (!/^[0-9a-f]{64}\.json$/.test(name)) continue
-    const spec = Effect.runSync(Effect.option(decodeSpec(readFileSync(join(dir, name)))))
-    if (spec._tag === "Some" && `${digestOf(spec.value)}.json` === name)
-      specs.set(name.slice(0, 64), spec.value)
+  for (const [digest, bytes] of specFiles(home)) {
+    const spec = Effect.runSync(Effect.option(decodeSpec(bytes)))
+    if (spec._tag === "Some") specs.set(digest, spec.value)
   }
   return specs
 }
 
-/** Digests of the known specs that name this runtime build and whose weights are in the cache. */
-export const heldModelSpecs = (
-  home: string,
-  runtimeFamily: string,
-  runtimeBuild: string,
-): ReadonlyArray<string> =>
+const OldSpec = Schema.fromJsonString(
+  Schema.Struct({ name: Schema.String, weightsDigests: Schema.Array(Digest) }),
+)
+
+/**
+ * Specs saved in a format this worker no longer runs (SPEC §5.6). Their models have to be chosen
+ * again; their weights stay until then.
+ */
+export const oldModelSpecs = (home: string): ReadonlyMap<string, typeof OldSpec.Type> => {
+  const known = knownModelSpecs(home)
+  const old = new Map<string, typeof OldSpec.Type>()
+  for (const [digest, bytes] of specFiles(home)) {
+    if (known.has(digest)) continue
+    const spec = Schema.decodeUnknownOption(OldSpec)(Buffer.from(bytes).toString("utf8"))
+    if (spec._tag === "Some") old.set(digest, spec.value)
+  }
+  return old
+}
+
+/** Digests of the known specs of this runtime family whose weights are in the cache. */
+export const heldModelSpecs = (home: string, runtimeFamily: string): ReadonlyArray<string> =>
   [...knownModelSpecs(home)]
     .filter(
       ([, spec]) =>
         spec.runtimeFamily === runtimeFamily &&
-        spec.runtimeBuilds.includes(runtimeBuild) &&
         spec.weightsDigests.every((digest) => existsSync(weightsPath(home, digest))),
     )
     .map(([digest]) => digest)
 
 /** Forgets a model spec, and deletes the weights no other known spec needs. */
 export const dropModelSpec = (home: string, digest: string): void => {
-  const spec = knownModelSpecs(home).get(digest)
+  const chosen = () => new Map([...knownModelSpecs(home), ...oldModelSpecs(home)])
+  const spec = chosen().get(digest)
   if (spec === undefined) throw new Error("this model was not chosen")
   rmSync(modelSpecPath(home, digest))
+  rmSync(sourcesPath(home, digest), { force: true })
   rmSync(join(home, "loaded", digest), { recursive: true, force: true })
-  const needed = new Set([...knownModelSpecs(home).values()].flatMap((s) => s.weightsDigests))
+  const needed = new Set([...chosen().values()].flatMap((s) => s.weightsDigests))
   for (const file of spec.weightsDigests)
     if (!needed.has(file))
       for (const path of [weightsPath(home, file), `${weightsPath(home, file)}.part`])

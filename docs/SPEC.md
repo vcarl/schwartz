@@ -44,9 +44,10 @@ One definition each. Every other noun in this document is either ordinary Englis
 | **Enrollment** | The ceremony, initiated from the operator's signed-in session, that binds a new machine key to the operator and records the worker. |
 | **Attestation** | Hardware-rooted evidence about a worker's key and software. In v1 the only kind is Apple App Attest; a worker without it is unattested. Linux workers are admitted at the unattested tier with the 10% recheck floor. |
 | **Advertisement** | A worker's signed, current claim of what it offers: hardware class, runtime builds, model specs held on disk, coarse region, availability. |
-| **Model spec** | The content-addressed definition of what runs: weights digests, runtime family and allowed runtime builds, chat template digest, sampling, system prompt text, context size, token limits. |
+| **Model spec** | The content-addressed definition of what runs: weights digests, runtime family, chat template digest, sampling, system prompt text, and context size (the smallest window the runtime must provide). It says what the model is, not where it may run or how long it may answer: runtime builds (§4.5), download sources (§5.4) and the token limit (§7.2) are not in it. |
 | **Workload** | A kind of job with its own input schema, result schema and verifier: `eval` and `recheck` in v1. |
-| **Job** | One unit of work: a workload, a model spec, input blobs by digest, sample count and terms (§6.7). In the eval workload a job is one cell (§7.2). |
+| **Job** | One unit of work: a workload, a model spec, input blobs by digest, sample count, token limit and terms (§6.7). In the eval workload a job is one cell (§7.2). |
+| **Token limit** | The most tokens a model may write for one answer (one input, one sample), reasoning included. One value per job, set by the job and never by an operator (§7.2). It is not a budget shared by a job's answers. |
 | **Lease** | The coordinator's time-bounded assignment of a job to one worker, kept alive by heartbeats. |
 | **Ticket** | The coordinator-signed, single-use authorization that carries a lease to the worker: job, worker, nonce, expiry. |
 | **Result** | The content-addressed record a worker returns for a ticket, signed by its machine key. It holds raw outputs and telemetry, never grades. |
@@ -180,6 +181,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 - The owner's CI builds each runtime per backend (llama.cpp for Metal, CUDA, ROCm, Vulkan, CPU; MLX) from a pinned source commit, with signed build provenance (GitHub artifact attestations).
 - The **runtime manifest** lists each build: runtime family, version, backend, source commit, artifact digest, provenance digest. Each entry is logged when added and when withdrawn.
+- **A model spec runs on any build registered for its runtime family.** Registering a build records its family (`runtime add <family> <digest>`); registering it again under another family corrects the entry, and is logged. A ticket already issued for the build runs on, but its result then fails intake check 5 and the job is re-queued. The build is not part of a model's identity: results from different builds of one model count as the same model. The ticket names the exact build, and the result header, usage record and receipt's ticket keep it, so results can still be told apart by build.
 - A build is a directory. Its artifact digest is the SHA-256 of its canonical manifest: the sorted list of each file's relative path and SHA-256. A worker computes it from the files it is about to launch and refuses a build that is not the ticket's.
 - Until the owner's CI builds exist, the owner may list an unmodified upstream release by digest, with no provenance.
 - macOS: builds ship inside the Mac app. Linux: the worker image bundles its builds, and the image digest is itself on the manifest.
@@ -298,7 +300,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 
 | Component | Owns | Runs |
 |---|---|---|
-| **Coordinator** | Accounts, passkeys, identity outcomes, the worker registry, advertisements, model specs, the runtime manifest, the job queue, leases and tickets, intake checks, receipts, usage records, standing, the enforcement ladder, the transparency log, the owner API. Signs tickets, receipts and log checkpoints. | Owner-run service |
+| **Coordinator** | Accounts, passkeys, identity outcomes, the worker registry, advertisements, model specs and their download sources, the runtime manifest, the job queue, leases and tickets, intake checks, receipts, usage records, standing, the enforcement ladder, the transparency log, the owner API. Signs tickets, receipts and log checkpoints. | Owner-run service |
 | **Verifier** | Grading (scorers in a sandbox with no network), recheck selection and comparison, canary evaluation, plausibility bands, erratum counts, snapshot building. Never talks to workers directly: it enqueues recheck jobs through the coordinator. | Owner-run service on a VM with a container runtime |
 | **Worker daemon** | Pulling tickets, fetching and verifying inputs and weights, supervising the runtime, executing jobs with resume, sealing results, signing envelopes, uploading. Never grades. | On operators' machines |
 | **Mac app** | The macOS shell around the daemon: Secure Enclave key, App Attest, Swift hardware probe, bundled signed runtimes, the operator's local view. | On operators' Macs |
@@ -324,8 +326,8 @@ The coordinator runs these on every submitted result, in order. A submission tha
 2. The key is enrolled and unrevoked; its worker is not quarantined; the ticket was issued to that key, is unexpired, unredeemed, and its lease is live.
 3. Attested workers: the App Attest assertion verifies with a counter above the stored one.
 4. The result body hashes to its digest, has canonical bytes, and its header's ticket digest, model spec digest, worker id and hardware id equal the ticket's and the registry's.
-5. The runtime digest is on the manifest; the weights digests equal the model spec's.
-6. Every requested input and sample is present exactly once; every execution's input digest and seed equal the ticket's; every `requestDigest` equals the digest of the request the coordinator rebuilds from the input blob, model spec and seed (§5.6).
+5. The runtime digest is the ticket's, and on the manifest; the family it is registered for at that moment, the family the header names, and the weights digests equal the model spec's.
+6. Every requested input and sample is present exactly once; every execution's input digest and seed equal the ticket's; every `requestDigest` equals the digest of the request the coordinator rebuilds from the input blob, the model spec, and the seed and token limit in the signed ticket (§5.6). The same limit bounds every size and token count in checks 1 and 4.
 7. No host path, hostname, user name or email in the header or in any error text. Model output is not checked at intake: an honest answer may contain a path or an email.
 8. Timestamps lie within the lease; telemetry is present and well-formed.
 9. Replay: no ticket, result or execution digest already accepted.
@@ -335,10 +337,10 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 ### 5.4 One eval job, from release to snapshot
 
 1. **Release.** The owner cuts release `2027.1` from the authoring tree: the item set, input blobs, scorer configs and item-set digest are uploaded and logged.
-2. **Expansion.** The coordinator expands `release × active model specs × challenges` into jobs, each with the release's sample count and coordinator-chosen seeds, and adds canaries.
-3. **Matching.** A worker polls. The coordinator picks a queued job whose model spec the worker advertises as held, whose runtime build the worker has, whose memory fits, and whose attestation requirement the worker meets, preferring operators and regions under-represented for that cell.
+2. **Expansion.** The coordinator expands `release × active model specs × challenges` into jobs, each with the release's sample count, the challenge's token limit and coordinator-chosen seeds, and adds canaries. A job whose token limit is not below its model spec's context size is refused.
+3. **Matching.** A worker polls. The coordinator picks a queued job whose model spec the worker advertises as held, for whose runtime family the worker has a registered build, and whose attestation requirement the worker meets, from a worker that is online, not drained and not in the retry pause for that job (§4.6), preferring operators and regions under-represented for that cell. The coordinator does not judge whether a model fits in a worker's memory, and an operator sets no cap: a machine that can complete a job may, and a model that does not load withdraws itself (§5.6).
 4. **Ticket.** The coordinator records the lease and returns a signed ticket. A Mac worker asserts over it.
-5. **Inputs.** The worker fetches input blobs by digest from the artifact store and verifies each hash. If the weights are not on disk, it downloads them from a source named in the model spec (an HTTPS URL and size per weights file) and verifies their digest before loading. A download resumes after an interruption, checks free disk space first, and only covers specs the operator chose.
+5. **Inputs.** The worker fetches input blobs by digest from the artifact store and verifies each hash. If the weights are not on disk, it downloads them from a source the node names (an HTTPS URL and size per weights file) and verifies their digest before loading. The node keeps the sources beside the model spec, outside its digest, so a new address does not make a new model: adding a spec again with new sources replaces them. The worker gets them with the `models` answer (§6.8), and the running worker refreshes them for the models its operator chose. A download resumes after an interruption, checks free disk space first, and only covers specs the operator chose.
 6. **Execution.** The worker boots the runtime build, verifies the chat template digest, runs every input × sample, heartbeating, appending executions to an open result it can resume after a crash under the same ticket.
 7. **Seal and submit.** It seals the result (content-addressed), builds and signs the envelope, asks for a presigned URL, uploads, and calls finalize.
 8. **Intake.** The coordinator runs §5.3 and returns a signed receipt; the receipt is logged.
@@ -357,15 +359,15 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 
 ### 5.6 Worker internals
 
-- **One job at a time.** A worker holds at most one lease, and one daemon at a time uses a worker home. A model spec whose files or template are not the ones it names is no longer advertised until its files change or the daemon restarts. After any other failure to load, it is advertised again after 10 minutes, doubling with each further failure up to a day. The daemon logs both. It keeps the runtime for the current model spec warm between jobs and restarts it only when the next ticket names another model spec or runtime build.
+- **One job at a time.** A worker holds at most one lease, and one daemon at a time uses a worker home. A model spec whose files or template are not the ones it names is no longer advertised until its files change or the daemon restarts. After any other failure to load, it is advertised again after 10 minutes, doubling with each further failure up to a day. The daemon logs both. It keeps the runtime for the current model spec warm between jobs and restarts it only when the next ticket names another model spec or runtime build; another token limit is no reason to.
 - **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a watchdog process that stops the runtime when the daemon dies without running finalizers, however it dies. When the runtime crashes, times out or fails to give a usable answer during an execution, the worker restarts it, runs that execution again and records nothing; after three such failures in a row it releases the ticket with a reason naming the input and the failure, so only a request the runtime refuses (HTTP 4xx) becomes an execution error.
 - **Template check.** At boot the worker renders the model spec's chat template through the runtime and compares its digest with `chatTemplateDigest`, the SHA-256 of the template without one trailing newline (Jinja ignores it, and runtimes differ on reporting it); a mismatch fails the ticket with a reason before any input runs.
-- **Request bytes.** The worker builds every request in one function and records `requestDigest` over the exact bytes sent. That function lives in `packages/contracts`, so the coordinator rebuilds the same request at intake and requires the same digest (intake check 6). The check catches a worker that builds requests wrongly; a dishonest worker can still report the right digest.
-- **Weights.** Weights live in a worker-owned cache keyed by digest. The worker hashes files when they enter the cache and again on every load (streamed, before the runtime opens them); the load-time digest is what the result header records.
+- **Request bytes.** The worker builds every request in one function, from the model spec, the input and the ticket's seed and token limit, and records `requestDigest` over the exact bytes sent. That function lives in `packages/contracts`, so the coordinator rebuilds the same request at intake and requires the same digest (intake check 6). The check catches a worker that builds requests wrongly; a dishonest worker can still report the right digest.
+- **Weights.** Weights live in a worker-owned cache keyed by digest. The worker hashes files when they enter the cache and again on every load (streamed, before the runtime opens them); the load-time digest is what the result header records. A model spec saved in an older format can no longer be served: the worker says that the model must be chosen again, and keeps its weights, so choosing it again downloads nothing.
 - **MLX on macOS.** The Mac app bundles a relocatable Python with a pinned MLX and `mlx-lm`, signed inside the app like the llama.cpp builds. Its digest is the bundle directory's manifest digest.
 - **Resume.** Executions append to an open result file under the ticket digest, each one flushed to disk before the next starts. After a crash the daemon polls; the coordinator returns the same ticket while its lease is live, and the daemon keeps every complete execution in the file, drops a torn last line and runs the rest. A file whose ticket is no longer live is discarded. Only sealed results are uploaded.
 - **Privacy.** The worker strips nothing after the fact: it never writes host paths, names or user data into a result in the first place, and refuses to seal one that contains them. In model output it looks only for its own home directory, hostname and user name, and skips any of them that is, or for the home directory ends in, an ordinary word (`root`, `ubuntu`, `admin`), which honest answers contain. It checks each execution as it finishes, not after the last one.
-- **Preflight.** `worker doctor` runs every check a ticket would need (runtime builds present and on the manifest, GPU and driver visible, weights cache readable, clock skew under 30 seconds, coordinator reachable) and prints one report naming every fix. Enrollment runs it first.
+- **Preflight.** `worker doctor` runs every check a ticket would need (runtime builds present and on the manifest, GPU and driver visible, weights cache readable, clock skew under 30 seconds, coordinator reachable) and prints one report naming every fix. It also names each chosen model that cannot get work on this machine and why: not offered by the node, for another runtime family, weights missing, or saved in an older format. The daemon logs the same list when it changes, not on every poll. Enrollment runs the preflight first.
 
 ### 5.7 Workload interface (the agentic hook)
 
@@ -395,6 +397,7 @@ All signed objects are canonical JSON (sorted keys, no whitespace, undefined dro
 | `runtimeBuild` | Required runtime artifact digest |
 | `inputs` | Ordered list of input blob digests (for `recheck`: the original result digest and execution digests) |
 | `samples` | Samples per input |
+| `maxTokens` | The job's token limit: the most tokens per answer, reasoning included (§7.2) |
 | `seeds` | Coordinator-chosen seed per (input, sample) |
 | `release` | Release id and item-set digest (eval only) |
 | `workerId`, `machineKeyId`, `operatorId` | Who may redeem it |
@@ -408,6 +411,8 @@ All signed objects are canonical JSON (sorted keys, no whitespace, undefined dro
 | `signature` | Over all other fields |
 
 `requester` is fixed now so that admitting outside requesters later does not change the signed format.
+
+Tickets signed before `maxTokens` existed stay as they were signed; the limit was then in the model spec their digest names.
 
 The **ticket digest** is the digest of the signed ticket including `signature`. Leases (heartbeat state) are coordinator-side rows, not signed objects; a heartbeat is a machine-key-signed request naming the ticket digest and the progress count.
 
@@ -476,7 +481,7 @@ The App Attest attestation object and the passkey assertion are stored privately
 
 ### 6.6 Transparency log entry
 
-`index`, `prevHash`, `type` (`operator-admitted`, `worker-enrolled`, `worker-reenrolled`, `key-revoked`, `runtime-build-added`, `runtime-build-withdrawn`, `model-spec-added`, `release-published`, `erratum-published`, `receipt`, `warn`, `quarantine`, `quarantine-lifted`, `revoke`, `appeal-filed`, `appeal-resolved`, `result-withdrawn`, `tolerance-version`, `policy-version`, `snapshot-published`, `coordinator-key`), `payload` (type-specific, public fields and digests only), `at`, `hash = SHA-256(prevHash ‖ canonical(entry without hash))`. Every hour, and on every snapshot, the coordinator signs a **checkpoint** `{ index, hash, at }`, writes it to R2 and the site. Any reader can verify the chain from any checkpoint they hold.
+`index`, `prevHash`, `type` (`operator-admitted`, `worker-enrolled`, `worker-reenrolled`, `key-revoked`, `runtime-build-added`, `runtime-build-withdrawn`, `model-spec-added`, `release-published`, `erratum-published`, `receipt`, `warn`, `quarantine`, `quarantine-lifted`, `revoke`, `appeal-filed`, `appeal-resolved`, `result-withdrawn`, `tolerance-version`, `policy-version`, `snapshot-published`, `coordinator-key`), `payload` (type-specific, public fields and digests only), `at`, `hash = SHA-256(prevHash ‖ canonical(entry without hash))`. `runtime-build-added` carries the build's digest and family; entries from before families were recorded carry only the digest; the model specs whose digests were logged then name the family. Every hour, and on every snapshot, the coordinator signs a **checkpoint** `{ index, hash, at }`, writes it to R2 and the site. Any reader can verify the chain from any checkpoint they hold.
 
 ### 6.7 Usage record (private to the node)
 
@@ -487,7 +492,7 @@ The coordinator writes one record per ticket, in the same transaction that ends 
 | Record | `recordId`, `corrects` (the record this one replaces, or null), `recordedAt` |
 | Parties | `node`, `requesterAccount`, `requesterReference`, `operatorId`, `workerId`, `supplierAccount` |
 | Work | `jobId`, `ticketId`, `attempt`, `workload`, `purpose` (`requested`, `recheck`, `canary`, `calibration`), `modelSpecDigest`, `runtimeBuild`, `hardwareClass`, `attestationTier` |
-| Terms | `tokenLimit` (per execution), `deadline`, `serviceClass` (`firm` or `interruptible`) |
+| Terms | `tokenLimit` (per execution; the ticket's `maxTokens`), `deadline`, `serviceClass` (`firm` or `interruptible`) |
 | Quantity | One line per purpose present in the job: `executionsRequested`, `executionsCompleted`, `executionsTruncated` (stopped at the token limit), `workerCounts` and `nodeCounts` |
 | Timing | `queuedAt`, `leasedAt`, `startedAt`, `finishedAt`, `acceptedAt` |
 | Outcome | `outcome` (`accepted`, `rejected`, `expired`, `released`, `cancelled`, `withdrawn`), `reason` |
@@ -503,13 +508,15 @@ The coordinator writes one record per ticket, in the same transaction that ends 
 
 Every request a worker makes to the coordinator is a signed object: `kind`, `node`, `machineKeyId`, `signedAt`, the fields below, and `signature`. The coordinator refuses one from an unenrolled or revoked key, one for another node, and one whose `signedAt` is more than 60 seconds from its own clock.
 
+The request path carries the version of these contracts (`/v2/worker/...`), which changes whenever a worker and a node of different versions could misunderstand each other. A node answers a request for an older version with a refusal that tells the worker's operator to update it, never with "no work". A worker whose node does not know its version says that the node must be updated.
+
 | Request | Fields | Response |
 |---|---|---|
 | `poll` | `advertisement` (§6.5) | A ticket with its model spec and a presigned GET URL per input, or nothing. A worker that already holds a live lease gets the same ticket again. |
 | `heartbeat` | `ticketDigest`, `progress` (executions done) | The new lease deadline |
 | `release` | `ticketDigest`, `reason` | Nothing |
 | `upload` | `ticketDigest`, `resultDigest`, `size` | A presigned PUT URL for one object of that size under `incoming/` |
-| `models` | `runtimeBuilds` (digests it holds) | The model specs this worker could serve on its runtime builds, each with its sources and total size |
+| `models` | `runtimeBuilds` (digests it holds) | The model specs of the runtime families its registered builds belong to, each with its download sources and their sizes |
 | `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
 ## 7. The eval workload
@@ -517,15 +524,16 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 ### 7.1 Content
 
 - **Item:** one prompt (or scripted multi-turn conversation) with its scorer config, addressed by the digest of its input blob.
-- **Challenge:** a named group of items scored and reported together.
-- **Release** `YYYY.N`: a frozen set of challenges, input blobs and scorer configs, committed by an item-set digest over sorted `(item key, input digest, scorer digest)` triples. Releases are public; items are public; outputs are published with snapshots.
+- **Challenge:** a named group of items scored and reported together, with one token limit for every answer in it. No item has a limit of its own.
+- **Release** `YYYY.N`: a frozen set of challenges, input blobs and scorer configs, committed by an item-set digest over sorted `(item key, input digest, scorer digest)` triples and each challenge's token limit. A limit changes only with a new release, not by erratum. Releases are public; items are public; outputs are published with snapshots.
 - **Release candidate** `YYYY.N-rcK`: a frozen release dispatched only to the owner's workers and never published. It is how the owner tests a release on the mesh before cutting it.
 - **Erratum** `YYYY.N.n`: a published change to a released item's scorer (re-grade only) or input (re-run). Each erratum states the counts of grades it changed (results and model specs), which the verifier computes. The eval version of a release is its latest erratum.
 - **Scorer digest** = digest of `{ scorer config, scoring rules version, sandbox image digest }`. A scoring-rules change bumps the rules version; a golden corpus fails the build otherwise.
 
 ### 7.2 Mapping to jobs and verifiers
 
-- **Cell** = (model spec, challenge, release). **One eval job is one cell**: every item of the challenge × the release's sample count, plus canaries.
+- **Cell** = (model spec, challenge, release). **One eval job is one cell**: every item of the challenge × the release's sample count, plus canaries, under the challenge's token limit.
+- **The token limit belongs to the job, not to the model or the machine.** It is a condition of the test: an operator who could lower it would lower scores. The ticket signs it. An answer that reaches it is cut off there and graded as it stands.
 - A **complete result** holds every item and sample of its cell. An incomplete result never counts; failures inside a complete result (errors, malformed output, timeouts) are score 0, never filtered out.
 - The **eval verifier** grades every execution under the release's scorer digest at its current eval version. Format flaws earn 0.75. No LLM judge. Code-executing scorers run in the grading sandbox. A run that exceeds its time limit is run once more before it is graded, because a paused host looks the same as slow code. Grading one result yields to others after 60 seconds and continues later, so no result can hold up the rest.
 - **Errata**: a scorer erratum makes the verifier re-grade all stored results under the new scorer digest and rebuild snapshots; no job is re-dispatched. An input erratum invalidates the affected cells' results for the new eval version and re-queues those jobs.
@@ -535,6 +543,7 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 
 - A snapshot row is (model spec, release, eval version), filterable by hardware class and attestation tier.
 - A row pools every accepted, unwithdrawn, complete result of that model spec for each cell, each result counting equally. Results held by a quarantine are excluded until restored. Each result's own pass rate, worker id, operator handle, hardware class, attestation tier and recheck status is published alongside.
+- Rows are comparable: a cell's token limit is fixed by its release, so every result in it was allowed the same length. Results from different runtime builds of one model spec pool together; each result's build is published alongside, like its hardware class.
 - Weighted pass rate, uncertainty, tiers and efficiency follow the scoring rules shipped with the scorers; snapshots record the builder version.
 - The site's default view shows all tiers; a filter shows attested-only rows.
 
@@ -552,9 +561,11 @@ Every request a worker makes to the coordinator is a signed object: `kind`, `nod
 
 ### 8.2 Dispatch
 
-1. The owner adds a model spec (logged) or publishes a release; the coordinator expands jobs.
+1. The owner adds a model spec (logged) with its download sources, or publishes a release; the coordinator expands jobs.
 2. Workers poll every 30 seconds when idle and receive tickets per §5.4.
-3. The owner console shows the queue by release and model spec: queued, leased, accepted, abandoned, and which cells have no eligible worker (with the reason: no weights, no runtime class, no memory fit).
+3. The owner console shows the queue by release and model spec: queued, leased, accepted, abandoned, and for each queued job why no worker can take it: no worker holds the model; no worker has a registered build for its runtime family; the workers that match are offline, drained or in the retry pause; or it needs an attestation no worker has. If a worker could take it, the console says that it waits for one. The reason comes from the rule that matches jobs (§5.4 step 3). It counts workers and names none. `job show` prints it, and `job add` warns with it. Jobs and these reasons are the owner's; an operator sees only what stops their own machine (§5.6).
+4. A worker counts as offline when the coordinator has had no request from it for 90 seconds, three polls. The console shows that in place of the status it last advertised.
+5. A job whose model spec is in a format the node no longer runs is `abandoned`, and cannot be queued again; the owner adds the model and the job again.
 
 ### 8.3 Verify
 
