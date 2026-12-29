@@ -1,6 +1,6 @@
 /** The worker update this node offers (SPEC §5.8, §6.9), which the owner pushed to its repository. */
 import { createHash } from "node:crypto"
-import { Update, verifyObject } from "@schwartz/contracts"
+import { PublicKey, Update, verifyObject } from "@schwartz/contracts"
 import {
   Config,
   Context,
@@ -14,8 +14,14 @@ import {
   Stream,
 } from "effect"
 import { HttpRouter, HttpServerResponse } from "effect/http"
-import { now } from "./node.ts"
-import { checkOutForClones, lastRelease, mainContains, offeredBundle } from "./repository.ts"
+import { now, OwnerError } from "./node.ts"
+import {
+  checkOutForClones,
+  lastRelease,
+  mainContains,
+  offeredBundle,
+  PUSH_BYTES,
+} from "./repository.ts"
 
 /** How long to wait before the next try, when the release could not be read. */
 const RETRY_MS = 60_000
@@ -31,6 +37,8 @@ class Invalid extends Data.TaggedError("Invalid")<{ readonly why: string }> {}
 export class Updates extends Context.Service<
   Updates,
   {
+    /** The owner's, from the node's settings: no push reaches it. Null if it is not set. */
+    readonly releaseKey: string | null
     readonly current: Effect.Effect<Update | null>
     /** Of the current update. */
     readonly bundleFile: string
@@ -41,9 +49,21 @@ export class Updates extends Context.Service<
     Updates,
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
+      const releaseKey = Option.getOrNull(
+        yield* Config.option(Config.NonEmptyString("RELEASE_KEY")),
+      )
+      if (releaseKey !== null && !Schema.is(PublicKey)(releaseKey))
+        // Not repeated here: it may be the private key.
+        return yield* new OwnerError({
+          message: "RELEASE_KEY must be the public key that `keygen` printed as `releaseKey`",
+        })
       const place = Option.getOrNull(yield* Config.option(offeredBundle))
-      if (place === null)
-        return { current: Effect.succeed(null), bundleFile: "", refresh: Effect.void }
+      if (place !== null && releaseKey === null)
+        yield* Effect.logWarning(
+          "RELEASE_KEY is not set, so this node offers its workers no release, and new workers get no release key to pin (README, Worker updates).",
+        )
+      if (place === null || releaseKey === null)
+        return { releaseKey, current: Effect.succeed(null), bundleFile: "", refresh: Effect.void }
       /** What the file looks like, so that a change to it is noticed without reading all of it. */
       const look = fs.stat(place).pipe(
         Effect.map(({ ino, mtime, size }) => JSON.stringify([ino, mtime, size].map(String))),
@@ -60,8 +80,14 @@ export class Updates extends Context.Service<
           release.updateJson,
           { onExcessProperty: "error" },
         ).pipe(Effect.mapError((e) => new Invalid({ why: String(e) })))
-        if (!verifyObject(update.releaseKey, update))
+        if (update.releaseKey !== releaseKey)
+          return yield* new Invalid({
+            why: "it is signed with another key than RELEASE_KEY. If the owner did not do that, someone has the push token: run `repository token`",
+          })
+        if (!verifyObject(releaseKey, update))
           return yield* new Invalid({ why: "its signature does not match" })
+        if (release.bundleSize !== update.size || release.bundleSize > PUSH_BYTES)
+          return yield* new Invalid({ why: "its bundle has another size than the signed one" })
         if (!(yield* mainContains(update.commit)))
           return yield* new Invalid({ why: `main does not contain its commit ${update.commit}` })
         const hash = createHash("sha256")
@@ -125,7 +151,7 @@ export class Updates extends Context.Service<
           return offered !== null && offered.file === (yield* look) ? offered.update : null
         }),
       )
-      return { current, bundleFile: place, refresh }
+      return { releaseKey, current, bundleFile: place, refresh }
     }),
   )
 }

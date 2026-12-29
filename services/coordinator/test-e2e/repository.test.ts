@@ -1,6 +1,6 @@
 /** The node's git repository (SPEC §5.9), over a real server and with real git clients. */
 import type { ChildProcess } from "node:child_process"
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import {
   chmodSync,
@@ -45,6 +45,7 @@ const git = async (cwd: string, ...args: ReadonlyArray<string>) =>
     )
   ).stdout.trim()
 
+const key = generateKeyPair()
 let env: Env = {}
 let server: ChildProcess | undefined
 let base = ""
@@ -82,6 +83,7 @@ beforeAll(async () => {
     COORDINATOR_KEY_FILE: join(directory, "coordinator.pem"),
     REPOSITORY_DIR: join(directory, "node.git"),
     TMPDIR: join(directory, "tmp"),
+    RELEASE_KEY: key.publicKey,
   }
   mkdirSync(join(directory, "tmp"))
   await cli("keygen")
@@ -347,42 +349,41 @@ describe("a push that does not end well", () => {
   })
 })
 
-describe("the offered release", () => {
-  const key = generateKeyPair()
-  const release = async (text: string) => {
-    const bundle = Buffer.from(text)
-    const update = signObject(key, {
-      kind: "worker-update" as const,
-      commit: await git(source, "rev-parse", "HEAD"),
-      bundle: digestBytes(bundle),
-      size: bundle.length,
-      signedAt: new Date().toISOString(),
-      releaseKey: key.publicKey,
-    })
-    const files = { "update.json": JSON.stringify(update), bundle: text }
-    const index = { GIT_INDEX_FILE: join(directory, `index-${text}`) }
-    const inIndex = async (...args: ReadonlyArray<string>) =>
-      (
-        await promisify(execFile)("git", args, { cwd: source, env: { ...gitEnv, ...index } })
-      ).stdout.trim()
-    for (const [name, content] of Object.entries(files)) {
-      writeFileSync(join(directory, name), content)
-      const blob = await inIndex("hash-object", "-w", join(directory, name))
-      await inIndex("update-index", "--add", "--cacheinfo", `100644,${blob},${name}`)
-    }
-    const tree = await inIndex("write-tree")
-    const to = as(await newToken())
-    await git(source, "push", "--quiet", to, "HEAD:refs/heads/main", `+${tree}:${RELEASE_REF}`)
-    return update
+const release = async (text: string, by = key) => {
+  const bundle = Buffer.from(text)
+  const update = signObject(by, {
+    kind: "worker-update" as const,
+    commit: await git(source, "rev-parse", "HEAD"),
+    bundle: digestBytes(bundle),
+    size: bundle.length,
+    signedAt: new Date().toISOString(),
+    releaseKey: by.publicKey,
+  })
+  const files = { "update.json": JSON.stringify(update), bundle: text }
+  const index = { GIT_INDEX_FILE: join(directory, `index-${text}`) }
+  const inIndex = async (...args: ReadonlyArray<string>) =>
+    (
+      await promisify(execFile)("git", args, { cwd: source, env: { ...gitEnv, ...index } })
+    ).stdout.trim()
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(directory, name), content)
+    const blob = await inIndex("hash-object", "-w", join(directory, name))
+    await inIndex("update-index", "--add", "--cacheinfo", `100644,${blob},${name}`)
   }
-  const offered = async () => {
-    const response = await fetch(`${base}/updates/update.json`)
-    if (response.status !== 200) return null
-    const { bundle } = (await response.json()) as { bundle: string }
-    const file = await fetch(`${base}/updates/${bundle}.bundle`)
-    return file.status === 200 ? file.text() : `${file.status}`
-  }
+  const tree = await inIndex("write-tree")
+  const to = as(await newToken())
+  await git(source, "push", "--quiet", to, "HEAD:refs/heads/main", `+${tree}:${RELEASE_REF}`)
+  return update
+}
+const offered = async () => {
+  const response = await fetch(`${base}/updates/update.json`)
+  if (response.status !== 200) return null
+  const { bundle } = (await response.json()) as { bundle: string }
+  const file = await fetch(`${base}/updates/${bundle}.bundle`)
+  return file.status === 200 ? file.text() : `${file.status}`
+}
 
+describe("the offered release", () => {
   it("outlives a cleaned temporary directory, and a file that is lost or damaged", async () => {
     await release("one")
     expect(await offered()).toBe("one")
@@ -407,5 +408,50 @@ describe("the offered release", () => {
     rmSync(blocked, { recursive: true })
     await release("three")
     expect(await offered()).toBe("three")
+  })
+
+  it("is the owner's, whatever the holder of the push token signs", async () => {
+    await commit("the owner's")
+    await release("four")
+    const head = async () => (await git(directory, "ls-remote", url(), "HEAD")).split("\t")[0]
+    const owners = await head()
+    await commit("the thief's")
+    await release("five", generateKeyPair())
+    expect(await offered()).toBeNull()
+    expect(await head()).toBe(owners)
+  })
+})
+
+describe("the setting RELEASE_KEY", () => {
+  const starts = async (releaseKey: string | undefined) => {
+    const server = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts"), "serve"], {
+      env: { ...env, RELEASE_KEY: releaseKey },
+    })
+    let said = ""
+    server.stderr.on("data", (d: Buffer) => {
+      said += d
+    })
+    const base = await new Promise<string | null>((resolve) => {
+      server.stdout.on("data", (d: Buffer) =>
+        resolve(/"listening":"([^"]+)"/.exec(d.toString())?.[1] ?? null),
+      )
+      server.once("exit", () => resolve(null))
+    })
+    const status = base === null ? null : (await fetch(`${base}/updates/update.json`)).status
+    const stopped = new Promise((resolve) => server.once("exit", resolve))
+    if (server.exitCode === null && server.kill("SIGTERM")) await stopped
+    return { status, said }
+  }
+
+  it("is needed to offer any release, and the node says so", async () => {
+    await release("seven")
+    expect(await starts(key.publicKey)).toMatchObject({ status: 200 })
+    const without = await starts(undefined)
+    expect(without.status).toBe(404)
+    expect(without.said).toContain("RELEASE_KEY is not set")
+    const wrong = await starts("-----BEGIN PRIVATE KEY-----")
+    expect(wrong.status).toBeNull()
+    expect(wrong.said).toContain("RELEASE_KEY must be")
+    expect(wrong.said).not.toContain("BEGIN PRIVATE")
   })
 })

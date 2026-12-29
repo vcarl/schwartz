@@ -21,7 +21,7 @@ import { newToken, shaOf } from "./token.ts"
 
 const MAIN = "refs/heads/main"
 const READ_BYTES = 4 * 1024 * 1024
-const PUSH_BYTES = 512 * 1024 * 1024
+export const PUSH_BYTES = 512 * 1024 * 1024
 const READERS = 8
 const PUSHERS = 2
 const TIME_LIMIT = "10 minutes"
@@ -167,6 +167,8 @@ export interface Release {
   readonly version: string
   /** Empty if there is none that could be an update. */
   readonly updateJson: string
+  /** In bytes, unpacked. 0 if there is no bundle. */
+  readonly bundleSize: number
   readonly bundle: Stream.Stream<Uint8Array, unknown, ChildProcessSpawner.ChildProcessSpawner>
 }
 
@@ -186,6 +188,11 @@ export const lastRelease = Effect.gen(function* () {
     ),
     Effect.catchTag("GitFailed", () => Effect.succeed("")),
   )
+  // Asked first: a few bytes in the repository can unpack to a file that fills the disk.
+  const bundleSize = yield* inside("cat-file", "-s", `${version}:bundle`).pipe(
+    Effect.map(Number),
+    Effect.catchTag("GitFailed", () => Effect.succeed(0)),
+  )
   const bundle = Stream.unwrap(
     ChildProcess.make("git", [`--git-dir=${dir}`, "cat-file", "blob", `${version}:bundle`], {
       env: ENV,
@@ -193,7 +200,7 @@ export const lastRelease = Effect.gen(function* () {
       stderr: "inherit",
     }).pipe(Effect.map((child) => child.stdout)),
   )
-  return { version, updateJson, bundle } satisfies Release
+  return { version, updateJson, bundleSize, bundle } satisfies Release
 })
 
 export const mainContains = Effect.fnUntraced(function* (commit: string) {

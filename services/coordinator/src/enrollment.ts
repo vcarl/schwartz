@@ -98,7 +98,7 @@ export const createEnrollmentToken = Effect.fnUntraced(function* (operatorId: st
     coordinatorUrl: publicUrl.origin,
     coordinatorPublicKey: publicKey,
     token,
-    releaseKey: (yield* (yield* Updates).current)?.releaseKey ?? null,
+    releaseKey: (yield* Updates).releaseKey,
   }
   return { command: `schwartz-worker ${enrollArguments(pairing)}`, expiresAt }
 })

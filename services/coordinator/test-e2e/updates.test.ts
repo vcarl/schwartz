@@ -22,13 +22,13 @@ it.effect("a worker that hangs up does not cancel the next try for the others", 
     git(["init", "--quiet", "--bare"])
     const commit = git(["commit-tree", "-m", "first", git(["mktree"])])
     git(["update-ref", "refs/heads/main", commit])
-    const release = (text: string) => {
+    const release = (text: string, size = text.length) => {
       const bundle = Buffer.from(text)
       const update = signObject(key, {
         kind: "worker-update" as const,
         commit,
         bundle: digestBytes(bundle),
-        size: bundle.length,
+        size,
         signedAt: "2026-01-01T00:00:00.000Z",
         releaseKey: key.publicKey,
       })
@@ -42,9 +42,11 @@ it.effect("a worker that hangs up does not cancel the next try for the others", 
     const writing = yield* Deferred.make<void>()
     const goOn = yield* Deferred.make<void>()
     let disk: "works" | "full" | "slow" = "works"
+    let writes = 0
     const Disk = Layer.succeed(FileSystem.FileSystem, {
       ...fs,
       sink: (path, options) => {
+        writes++
         if (disk === "full") return fs.sink(`${dir}/missing/file`, options)
         if (disk === "works") return fs.sink(path, options)
         return Sink.unwrap(
@@ -75,11 +77,22 @@ it.effect("a worker that hangs up does not cancel the next try for the others", 
       yield* Deferred.succeed(goOn, undefined)
       yield* Fiber.join(hangUp)
       expect(yield* current).toEqual(second)
+
+      // Few bytes can unpack to many: what is larger than signed is not written at all.
+      const before = writes
+      release("x".repeat(1_000), 10)
+      yield* refresh
+      expect(yield* current).toBeNull()
+      expect(writes).toBe(before)
     }).pipe(
       Effect.provide(
         Updates.layer.pipe(
           Layer.provide(Disk),
-          Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ REPOSITORY_DIR: dir }))),
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({ REPOSITORY_DIR: dir, RELEASE_KEY: key.publicKey }),
+            ),
+          ),
         ),
       ),
     )
