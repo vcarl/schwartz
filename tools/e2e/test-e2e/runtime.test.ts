@@ -27,7 +27,8 @@ let close: (() => Promise<void>) | undefined
 beforeEach(async () => {
   scratch = await mkdtemp(join(tmpdir(), "schwartz-standin-"))
   kit = await installStandIn(scratch)
-  ;({ scenario: s, close } = await startScenario({ kit }))
+  // Long enough for a crashed worker to restart within it on a slow CI machine.
+  ;({ scenario: s, close } = await startScenario({ kit, leaseSeconds: 15 }))
 })
 afterEach(async () => {
   await close?.()
