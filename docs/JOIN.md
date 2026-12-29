@@ -14,7 +14,7 @@ The worker calls out over HTTPS and never listens for connections from outside, 
 |---|---|---|---|---|
 | Processor | x64 | x64 or arm64 | x64 | Apple silicon |
 | System | A distribution still in standard support | The same | Windows 11 or a supported Windows 10, with WSL2 | macOS 13.3 or newer |
-| Software | Docker or Podman, NVIDIA driver, [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) | Docker or Podman | An Ubuntu distribution, set up as Linux; the NVIDIA driver goes on Windows, not inside WSL | Node.js, at least the version in `.node-version` |
+| Software | Git, Docker or Podman, NVIDIA driver, [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) | Git, Docker or Podman | An Ubuntu distribution, set up as Linux; the NVIDIA driver goes on Windows, not inside WSL | Git, and Node.js, at least the version in `.node-version` |
 
 - **NVIDIA driver:** 525.60.13 is the minimum. Install 570.124.06 or newer if you can: some GPUs need it.
 - **Memory:** a model has to fit in your GPUs' memory together, or in the machine's memory without a GPU. On a Mac the GPU can use most, not all, of the machine's memory.
@@ -33,15 +33,20 @@ A virtual machine works too, with its GPUs passed through.
 The code comes from the node you join, which may run its own version. Put its address in the first line:
 
 ```sh
-curl -fo schwartz.bundle https://node.example.org/updates/source.bundle
-git clone schwartz.bundle schwartz
+git clone https://node.example.org/schwartz.git
 cd schwartz
-sh apps/worker/install.sh
+git rev-parse --short=20 HEAD
 ```
 
-If the first line answers `404`, the node offers no code of its own: ask its owner which version to use, usually `git clone https://github.com/vcarl/schwartz.git`.
+**Before you go on, compare the 20 characters** that the last line prints with those the owner tells you, by phone or message. This is the one time that nothing checks the code for you: if the node was taken over, it could hand you anything. Git computes those characters from everything it received, so if all 20 are the same, you have the owner's code. If they differ, stop.
 
-This is the one time that nothing checks the code for you. If the node was taken over, it could hand you anything. So ask the owner for the bundle's SHA-256 by phone or message, and compare it before the second line: `sha256sum schwartz.bundle`, on a Mac `shasum -a 256 schwartz.bundle`. If you do not know the owner well, also read the code first, or install a version you trust and let the node's [update](#updates) bring you to theirs.
+Git may say that you are in a "detached HEAD" state. That is fine: you got the version the owner released, and they have pushed newer code since. If the first line answers `not found`, the node hosts no code of its own: ask its owner which version to use, usually `git clone https://github.com/vcarl/schwartz.git`.
+
+If you do not know the owner well, also read the code first, or install a version you trust and let the node's [update](#updates) bring you to theirs. Then:
+
+```sh
+sh apps/worker/install.sh
+```
 
 This adds a `schwartz-worker` command to `~/.local/bin`. On Linux it builds a container image; with an NVIDIA GPU it downloads about 840 MB of llama.cpp and CUDA. On a Mac it downloads a small llama.cpp build and runs from this checkout, so keep the directory where it is.
 
@@ -177,7 +182,7 @@ What to look for in `show`: `apps/worker/install.sh`, `apps/worker/launcher.sh` 
 
 - **Pause:** press **Drain** for the machine in the console. It finishes its job and gets no new one until you resume it.
 - **Stop:** `systemctl --user stop schwartz-worker`, or on a Mac `launchctl bootout gui/$(id -u)/schwartz-worker`. A job in progress goes to another machine, so drain first if you can wait.
-- **Update by hand:** only a worker from before [updates](#updates) needs this. Get the code as under [Install](#install) into a new directory, **compare its SHA-256 with the owner's**, run `sh apps/worker/install.sh` there, then `systemctl --user restart schwartz-worker`, or on a Mac `launchctl kickstart -k gui/$(id -u)/schwartz-worker`. Then run `schwartz-worker update trust <key>` with the key the node's owner sends you.
+- **Update by hand:** only a worker from before [updates](#updates) needs this. Get the code as under [Install](#install) into a new directory, **compare its 20 characters with the owner's**, run `sh apps/worker/install.sh` there, then `systemctl --user restart schwartz-worker`, or on a Mac `launchctl kickstart -k gui/$(id -u)/schwartz-worker`. Then run `schwartz-worker update trust <key>` with the key the node's owner sends you.
   If `doctor` or the worker then says that a model was chosen in an older format, choose it again: `schwartz-worker model list`, then `schwartz-worker model choose <name>`. Its files stay, so nothing is downloaded again. If it says that the node does not know this version of the worker, the node has to be updated first; tell its owner.
 - **Changed hardware:** a machine whose processor, memory or GPUs changed must join again. Press **Add machine** and run the new command. Its models stay.
 - **Leave:** revoke the machine in the console and stop the service. Then delete the service file, `~/.local/bin/schwartz-worker`, this checkout, `~/.local/share/schwartz-worker` and, on Linux, the data and the program: `docker volume rm schwartz-worker` and `docker image rm $(docker images --format '{{.Repository}}:{{.Tag}}' schwartz-worker)` (or `podman`). Models go with the data.
@@ -192,7 +197,7 @@ What to look for in `show`: `apps/worker/install.sh`, `apps/worker/launcher.sh` 
 - **What the node learns:** your IP address, the machine's processor, memory, GPUs and system version, which models it holds, how fast it is, and every answer it gives. Never your host name, user name or files: the worker refuses to send a result that contains them.
 - **What may become public:** nothing is published yet. Later, the node will publish its log of machines: your handle, and for each machine a short id and its hardware. Someone could recognize you from those together.
 - **What you can see:** every prompt and answer that passes through. You are not told which answers are right. Do not change them: every result is signed by your machine and tied to your account, and the node may run samples again elsewhere.
-- **What the node cannot do:** log in to your machine, run commands on it, read its files or change its code, as long as you compare the SHA-256 and the twelve words when you join. It can offer an update that the owner signed, and it can stop giving the machine work.
+- **What the node cannot do:** log in to your machine, run commands on it, read its files or change its code, as long as you compare the 20 characters of the code and the twelve words of the key when you join. It can offer an update that the owner signed, and it can stop giving the machine work.
 - **What the node's owner can do:** write the next version of the worker. It installs with your user's rights, and on Linux as someone who may use Docker, which is as good as root. That is why you read an update before you approve it. A stolen release key is as good as the owner.
 
 ## When something is wrong

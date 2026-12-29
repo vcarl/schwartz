@@ -6,7 +6,7 @@ To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md).
 
 ## Run a node
 
-A node is the coordinator, the verifier, Postgres and an S3-compatible store. The coordinator serves the console and the workers' API over plain HTTP on one local port. An HTTPS proxy goes in front of it.
+A node is the coordinator, the verifier, Postgres, an S3-compatible store and a git repository with the code it runs. The coordinator serves the console, the workers' API and the repository over plain HTTP on one local port. An HTTPS proxy goes in front of it.
 
 ### Settings
 
@@ -23,7 +23,7 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 | `PUBLIC_URL` | coordinator | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
 | `TRUSTED_PROXY` | coordinator | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
 | `CONSOLE_DIR` | coordinator | The console's build, `apps/console/dist`. Without it only the API is served. |
-| `UPDATE_DIR` | coordinator | The signed update for this node's workers: [Worker updates](#worker-updates). Without it, or while it is empty, the node offers none. |
+| `REPOSITORY_DIR` | coordinator | The node's git repository, which `repository create` makes: [The node's code](#the-nodes-code). Needs git on the node. Without it the node hosts no code and offers its workers no updates. |
 | `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
 | `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
 | `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
@@ -34,6 +34,7 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts keygen
 node services/coordinator/src/main.ts migrate
+node services/coordinator/src/main.ts repository create .    # the node's own copy of this code
 node services/coordinator/src/main.ts serve
 node services/coordinator/src/main.ts invite --role owner    # in another terminal; open the link it prints
 ```
@@ -69,30 +70,72 @@ node services/coordinator/src/main.ts job show <jobId>                          
 - **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it.
 - If no worker can take a new job, `job add` warns and says why. The console's Jobs page and `job show` say the same for as long as it waits.
 
+### The node's code
+
+A node keeps its code itself, in one git repository, and hosts it at `<ORIGIN>/schwartz.git`. Anyone who can reach the node can clone it with its whole history, so **push no commit with a secret anywhere in its history**. Only you can push.
+
+1. **Make the repository**, on the node, with `REPOSITORY_DIR` set. This is the same for a new node and for one that has run for a while. It copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`:
+
+   ```sh
+   node services/coordinator/src/main.ts repository create .                                      # what this node runs
+   node services/coordinator/src/main.ts repository create https://github.com/you/schwartz.git    # or your fork
+   ```
+
+   Restart `serve` if it was running. Of a clone with only part of the history, run `git fetch --unshallow` first.
+
+2. **Make a push token**, on the node. It is shown once. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything.
+
+   ```sh
+   node services/coordinator/src/main.ts repository token
+   ```
+
+3. **Push**, from your own clone. Git asks for a password: the token. The user name can be anything.
+
+   ```sh
+   git remote add node https://owner@node.example.org/schwartz.git
+   git push node main
+   ```
+
+No branch can be deleted or rewritten by a push. To begin again with another history, stop `serve`, move the repository away and run `repository create`. Back it up with Postgres: a copy of the directory, or `git clone --mirror`.
+
 ### Worker updates
 
-Workers get their code from their node: whatever commit you sign, from this repository or your fork. Sign on a machine that is **not the node**. Whoever takes over the node can then neither change the code nor sign other code.
+Pushing code changes no worker. Workers run what you **release**: a commit that you signed with a key the node does not have. Whoever takes over the node can then neither change the code nor sign other code. So make the key and the releases on a machine that is **not the node**.
+
+**Once, make the release key:**
 
 ```sh
-node tools/update/src/main.ts keygen ~/schwartz-release.key    # once
-node tools/update/src/main.ts sign --key ~/schwartz-release.key --out signed   # the commit you are on
+node tools/update/src/main.ts keygen schwartz-release.key
 ```
 
-`keygen` prints the public key and its twelve words. Send each operator the words, or the key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
+This prints the public key and its twelve words. Put the file into your password manager, as a document or a note that keeps its lines, then delete it. Never copy it to the node. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
 
-`sign` writes `update.json` and a `.bundle` with the commit and all its history. It sends nothing. It prints the bundle's SHA-256 as `bundle`: send that too, to whoever installs from it by hand. Copy both files into the node's `UPDATE_DIR`, the bundle first. No restart is needed: workers ask every 10 minutes. The bundle is public to anyone who can reach the node, so sign no commit with a secret anywhere in its history.
+**For each release:**
 
-- **Order:** update the node first, then sign the version for its workers. If the new version has other runtime builds, run `runtime add` for each: `schwartz-worker doctor` on an updated machine prints the digest.
+1. Update the node itself first, if the new version changes it: `git push node main`, then [Update a node](#update-a-node).
+2. In your clone, check out what the workers should run, and release it. `--key -` takes the key from your password manager without writing it to a file, for example with 1Password:
+
+   ```sh
+   op read "op://Private/schwartz release key/notesPlain" | node tools/update/src/main.ts release node --key -
+   ```
+
+   `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It fails if the node does not offer the result.
+3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on.
+
+Workers ask every 10 minutes. Nothing has to be copied to the node or restarted there.
+
+- **Other runtime builds** in the new version need a `runtime add` each. `schwartz-worker doctor` on an updated machine prints the digest.
 - **Partners approve** each update on their machine. The console's Machines page shows which ones wait, or undid an update. Before a change that old workers cannot follow, give them time: a machine that has not updated gets no work.
 - **Your own machines:** `schwartz-worker update mode automatic`, on the machine.
-- **To go back,** sign the earlier commit again: `sign --key ... --out ... <commit>`. Workers go by the time you signed, not by the commit. The exception is a machine that was installed by hand and has accepted no update yet: it refuses a commit older than its own, and has to be installed by hand again. To make machines retry one that failed, sign it again too.
-- **Lost or stolen key:** make another, sign with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once, and to stop the worker first: with the key and the node together, a thief can run code on every machine in automatic mode.
+- **To go back,** release the earlier commit again: `release node --key - <commit>`. Workers go by the time you signed, not by the commit. The exception is a machine that was installed by hand and has accepted no update yet: it refuses a commit older than its own, and has to be installed by hand again. To make machines retry one that failed, release it again too. To offer none at all, `git push node :refs/schwartz/release`.
+- **Lost or stolen key:** make another, release with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once, and to stop the worker first: with the key and the node together, a thief can run code on every machine in automatic mode.
 
 ### Update a node
 
-Back up Postgres first. Stop `serve` and the verifier, update the checkout, then:
+Back up Postgres and `REPOSITORY_DIR` first. Stop `serve` and the verifier. Then, in the checkout that the node runs from, with the code you pushed to it:
 
 ```sh
+git pull --ff-only "$REPOSITORY_DIR" main
 pnpm install
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts migrate
@@ -107,7 +150,7 @@ Start both again. After the update that moved the token limit to the job (`/v2/w
 
 ### Behind a proxy
 
-The proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. [Caddy](https://caddyserver.com) does all three as it comes, and gets the certificates:
+The proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. For pushes to the node's repository it must also allow a request of up to 512 MiB, or as large as your history is (nginx stops at 1 MB unless `client_max_body_size` says more). [Caddy](https://caddyserver.com) does all of it as it comes, and gets the certificates:
 
 ```
 node.example.org {
