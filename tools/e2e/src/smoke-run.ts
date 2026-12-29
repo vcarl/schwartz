@@ -63,6 +63,7 @@ export const smokeJob = (modelSpecDigest: string): JobFile => ({
   requesterReference: "smoke-1",
   modelSpecDigest,
   samples: 2,
+  maxTokens: 128,
   items: [
     {
       key: "smoke/multiply",
@@ -127,14 +128,11 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
       .replace(/\.gguf$/, "")
       .slice(0, 128),
     weightsDigests: [header.weightsDigest],
-    weightsSources: [],
     runtimeFamily: "llamacpp",
-    runtimeBuilds: [runtimeBuild],
     chatTemplateDigest: header.chatTemplateDigest,
     sampling: { temperature: 0, topP: 1, topK: 0, minP: 0 },
     systemPrompt: null,
     contextSize: 4096,
-    maxTokens: 128,
   }
   const kit: RuntimeKit = {
     env: { RUNTIME: "llamacpp", RUNTIME_DIR: runtimeDir, ...o.workerEnv },

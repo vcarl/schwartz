@@ -167,19 +167,20 @@ describe("Linux on CPU", () => {
     scenario = started.scenario
     closeScenario = started.close
     const s = scenario
-    const spec = {
-      ...standIn.modelSpec,
-      runtimeBuilds: [runtimeBuild],
-      weightsSources: [
-        {
-          digest: digestBytes(standInGguf()),
-          size: standInGguf().length,
-          url: `https://${await containerHostIp()}:${https.port}/stand-in.gguf`,
-        },
-      ],
-    }
-    await s.cli("runtime", "add", runtimeBuild)
-    await s.cli("model", "add", await s.file("spec.json", spec))
+    const spec = standIn.modelSpec
+    const sources = [
+      {
+        digest: digestBytes(standInGguf()),
+        size: standInGguf().length,
+        url: `https://${await containerHostIp()}:${https.port}/stand-in.gguf`,
+      },
+    ]
+    await s.cli("runtime", "add", spec.runtimeFamily, runtimeBuild)
+    const [specFile, sourcesFile] = [
+      await s.file("spec.json", spec),
+      await s.file("sources.json", sources),
+    ]
+    await s.cli("model", "add", specFile, "--sources", sourcesFile)
 
     // The console: the owner invites alice, who adds a machine.
     const boss = await owner(s, browser)

@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { digestOf } from "@schwartz/contracts"
-import { fakeCodeJobFile } from "@schwartz/contracts/fixtures"
+import { fakeCodeJobFile, fakeJobFile } from "@schwartz/contracts/fixtures"
 import { installStandIn } from "@schwartz/worker-core/testing"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { type RuntimeKit, type Scenario, startScenario, waitFor } from "../src/harness.ts"
@@ -56,6 +56,35 @@ describe("the llama.cpp runtime, with the stand-in server", () => {
     proc.child.kill("SIGTERM")
     expect(await proc.exited).toBe(0)
     expect(await runtimes(worker)).toEqual([])
+  })
+
+  it("a worker on one build gets a job for the model once it has another address and a second build (SPEC §4.5, §5.4)", async () => {
+    const worker = await s.addWorker("one")
+    const before = await s.addJob("job-1")
+    worker.start()
+    await accepted(before)
+
+    // The owner lists a build for another platform, and moves the download.
+    await s.cli("runtime", "add", kit.modelSpec.runtimeFamily, "ab".repeat(32))
+    const [digest] = kit.modelSpec.weightsDigests
+    const sources = [{ digest, size: 1_234, url: "https://elsewhere.example/model.gguf" }]
+    const added = await s.cli(
+      ...["model", "add", await s.file("again.json", kit.modelSpec)],
+      ...["--sources", await s.file("sources.json", sources)],
+    )
+    expect(added).toEqual({ modelSpecDigest: digestOf(kit.modelSpec) })
+    const after = await s.addJob("job-2", { ...fakeJobFile, maxTokens: 32 })
+    await accepted(after)
+
+    const issued = (await tickets(s)).map((t) => t.ticket)
+    expect(issued.map((t) => [t.jobId, t.runtimeBuild, t.maxTokens])).toEqual([
+      [before, kit.runtimeBuild, 64],
+      [after, kit.runtimeBuild, 32],
+    ])
+    expect((await usage(s, after)).map((r) => [r.runtimeBuild, r.tokenLimit])).toEqual([
+      [kit.runtimeBuild, 32],
+    ])
+    expect(await s.cli("job", "show", after)).toMatchObject({ state: "accepted", reason: null })
   })
 
   it("a worker that crashes partway and restarts within its lease finishes under the same ticket", async () => {
