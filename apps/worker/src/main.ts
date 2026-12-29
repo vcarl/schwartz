@@ -346,7 +346,16 @@ const forLauncher = Effect.gen(function* () {
   if (name === "home") {
     const home = path("WORKER_HOME")
     yield* lockHome(home)
-    if (first === "save") return saveHome(home)
+    if (first === "save") {
+      try {
+        return saveHome(home)
+      } catch (e) {
+        // The command tells this from a home that another worker uses.
+        say(`The worker's data could not be copied: ${e instanceof Error ? e.message : e}`)
+        process.exitCode = 2
+        return
+      }
+    }
     if (first === "restore") return restoreHome(home)
     return forgetHome(home)
   }

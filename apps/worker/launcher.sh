@@ -22,7 +22,7 @@ short() { printf %.12s "$1"; }
 # another one leaves all of it behind in one step.
 where() {
   case $1 in
-    newest | failed | approved | shown) echo "$settings/$(get key)/$1" ;;
+    newest | failed | held | approved | shown) echo "$settings/$key/$1" ;;
     *) echo "$settings/$1" ;;
   esac
 }
@@ -37,18 +37,27 @@ drop() {
   rm -f "${place:?}"
 }
 
+# The mark first: whatever is changed after it was read ends the worker that starts now.
+RESTART_SEEN=$(get restart)
+# Read once, so that what begins under one key or mode does not end under another (SPEC §4.16).
+key=$(get key)
+mode=$(get mode)
+
 # call <exec or nothing> <rw or ro: the worker's data> <arguments of the program>...
 # shellcheck disable=SC2086 # some are lists, or nothing
 call() {
   how=$1
   access=$2
   shift 2
-  RELEASE_KEY=$(get key)
-  UPDATE_MODE=$(get mode)
+  RELEASE_KEY=$key
+  UPDATE_MODE=$mode
   UPDATE_NEWEST=$(get newest)
   UPDATE_FAILED=$(get failed)
+  UPDATE_HELD=$(get held)
+  # Another version may have what this one lacked.
+  case $UPDATE_HELD in *" $commit") UPDATE_HELD=${UPDATE_HELD%% *} ;; *) UPDATE_HELD='' ;; esac
   WORKER_COMMIT=$commit
-  export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED WORKER_COMMIT
+  export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED UPDATE_HELD WORKER_COMMIT
   if [ -z "$engine" ]; then
     $how "$node" "$root/apps/worker/src/main.ts" "$@"
     return
@@ -60,7 +69,8 @@ call() {
   [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name"
   $how "$engine" run --rm --init --interactive $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
-    --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env WORKER_COMMIT \
+    --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env UPDATE_HELD \
+    --env WORKER_COMMIT \
     --volume "schwartz-worker:/data:$access" --read-only --tmpfs /tmp \
     --cap-drop ALL --security-opt no-new-privileges --log-driver none \
     "$image" "$@"
@@ -178,14 +188,29 @@ fetch() {
       return 1
     fi
   fi
-  # Without an accepted update there is no signing time to compare with, but there may be history.
-  if [ -z "$(get newest)" ] && [ -n "$commit" ] && [ -n "$repo" ] &&
-    git_ --git-dir="$repo" merge-base --is-ancestor "$next_commit" "$commit" 2> /dev/null; then
-    put failed "$id"
-    say "The node offers an update that is older than what this machine runs. It is not installed. If the node's owner does want you on it, install it by hand."
-    return 1
-  fi
   accept
+}
+
+# Whether the update's own history has the commit that this machine runs.
+forward() {
+  [ -n "$commit" ] &&
+    git_ --git-dir="$next/repo.git" merge-base --is-ancestor "$commit" update 2> /dev/null
+}
+not_forward="The update does not contain what this machine runs: it goes back, or comes from a fork."
+
+# Whether what allowed this installation still stands.
+allowed() {
+  [ "$(get key)" = "$key" ] || return 1
+  if [ "$state" = approved ]; then
+    case $(get approved) in "$id "*) ;; *) return 1 ;; esac
+  else
+    [ "$(get mode)" = automatic ]
+  fi
+}
+
+give_up() {
+  say "The release key or the mode of this machine was changed meanwhile, so update $(short "$id") is not installed."
+  exec "$self" run
 }
 
 # Puts the worker's data back as it was before the trial of an update.
@@ -193,9 +218,13 @@ undo() { # <id>
   [ -z "$engine" ] || "$engine" rm -f "$trial_name" > /dev/null 2>&1 || true
   call '' rw home restore ||
     fail "The worker's data could not be put back as it was before the update. Start the worker again to retry."
+  drop trial
+}
+
+# Not tried again until the operator approves it anew, or the owner signs another.
+mark_failed() { # <id>
   put failed "$1" || true
   handled "$1"
-  drop trial
 }
 
 # Ends the approval of this update. There may be one of another by now.
@@ -242,29 +271,49 @@ install_update() {
   if [ ! -x "$new" ]; then
     say "Installing update $(short "$id"), commit $next_commit..."
     build >&2 || {
-      put failed "$id" || true
-      handled "$id"
+      mark_failed "$id"
       say "Update $(short "$id") could not be built. This machine keeps the version it has."
       return 0
     }
   fi
-  # This also fails while another worker uses the data.
-  call '' rw home save || return 0
+  allowed || give_up
+  saved=0
+  call '' rw home save || saved=$?
+  if [ "$saved" = 2 ]; then
+    mark_failed "$id"
+    if [ -n "$engine" ]; then
+      again="\`$engine volume rm schwartz-worker\`"
+    else
+      again="\`rm -r '$data/home'\`"
+    fi
+    say "Update $(short "$id") was not tried, because the worker's data could not be copied first; the line above says why. If the disk is full, make room. If not, something spoiled the data. Begin again without it: stop the worker, run $again, then join again with a new command from the console. Models are downloaded again. Then approve the update again."
+    return 0
+  fi
+  # Another worker uses the data.
+  [ "$saved" = 0 ] || return 0
   # Flushed: a power cut must not keep what the trial did and lose the mark that undoes it.
   put trial "$id" && sync || return 0
   say "Trying update $(short "$id")..."
   if limited "${TRIAL_SECONDS:-300}" "$new" run --trial; then
     cp "$new" "$self.tmp"
     sync
+    if ! allowed; then
+      rm -f "${self:?}.tmp"
+      undo "$id"
+      give_up
+    fi
     mv "$self.tmp" "$self"
     say "Updated to commit $next_commit."
     clean
     exec "$self" run
   fi
   undo "$id"
+  allowed || give_up
+  mark_failed "$id"
   say "Update $(short "$id") did not work on this machine and was undone. It goes on with the version it had."
-  # One approved meanwhile. What asked for a restart may have gone with the data that was put back.
-  [ -z "$(get approved)" ] || exec "$self" run
+  # One approved meanwhile, or another mode. What asked for a restart may have gone with the data that
+  # was put back.
+  if [ -n "$(get approved)" ] || [ "$(get mode)" != "$mode" ]; then exec "$self" run; fi
 }
 
 # Deletes every version but the new one, the one before it, and the one the operator read last.
@@ -288,6 +337,7 @@ settle() {
     call '' rw home forget && handled "$tried" && drop trial
   else
     undo "$tried"
+    mark_failed "$tried"
     say "Update $(short "$tried") was interrupted while it was tried, and was undone."
   fi
 }
@@ -300,12 +350,16 @@ due() {
     describe approved $approved
     return
   fi
-  [ "$(get mode)" = automatic ] && ask && [ "$state" = waiting ]
+  [ "$mode" = automatic ] && ask && [ "$state" = waiting ] &&
+    [ "$(get held)" != "$id $commit" ] && fetch || return 1
+  forward && return
+  put held "$id $commit" || true
+  say "$not_forward So it waits for your approval, in automatic mode too: schwartz-worker update show"
+  return 1
 }
 
 run() {
   # Approvals from now on are for the next start.
-  RESTART_SEEN=$(get restart)
   export RESTART_SEEN
   settle
   if due; then install_update; fi
@@ -325,6 +379,7 @@ in_update() {
 changes() {
   echo "Update $id"
   echo "signed at $at, commit $next_commit"
+  forward || echo "$not_forward It is installed only if you approve it, in automatic mode too."
   old=$commit
   if [ -z "$old" ] || ! in_update cat-file -e "$old^{commit}" 2> /dev/null; then
     echo "What this machine runs now is not in a repository here, so this is all of the source."
@@ -341,9 +396,9 @@ changes() {
   echo
   in_update log --no-color --no-show-signature --date=short --format='%h %ad %an: %s' "$range" &&
     echo &&
-    in_update diff --no-color --no-ext-diff --no-textconv --stat "$old" update &&
+    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --stat=400 "$old" update &&
     echo &&
-    in_update diff --no-color --no-ext-diff --no-textconv --text "$old" update
+    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --text "$old" update
 }
 
 show() {
@@ -402,13 +457,14 @@ set_mode() { # <mode>
     *) fail "The mode is approve or automatic." ;;
   esac
   put mode "$1"
+  mode=$1
   restart
   say "$text"
 }
 
 trust() { # <key>
   call '' ro release-key "$1" || exit 1
-  if [ "$(get key)" = "$1" ]; then
+  if [ "$key" = "$1" ]; then
     # Repeated, perhaps because it was stopped before it told the running worker.
     restart
     say "This machine already trusts this key."
@@ -417,18 +473,18 @@ trust() { # <key>
   # From an earlier time, if this key was trusted before.
   rm -f "${settings:?}/$1/approved" "${settings:?}/$1/shown"
   put key "$1" || fail "The key could not be saved."
+  key=$1
   restart
   say "From now on this machine takes only updates signed with this key. Its words are above, for the owner to confirm."
 }
 
 status() {
   say "This machine runs ${commit:-a version of an unknown commit}."
-  if [ "$(get mode)" = automatic ]; then
-    say "Updates are installed without asking."
+  if [ "$mode" = automatic ]; then
+    say "Updates are installed without asking, if they contain the version this machine runs."
   else
     say "Updates wait for your approval."
   fi
-  key=$(get key)
   if [ -n "$key" ]; then
     say "It takes updates signed with the release key that has these words:"
     call '' ro release-key "$key"
@@ -445,7 +501,7 @@ join() {
   for each in "$@"; do
     case $each in --release-key=*) offered=${each#*=} ;; esac
   done
-  pinned=$(get key)
+  pinned=$key
   if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
     fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message, whether they changed it. If they did, run \`schwartz-worker update trust <key>\` with the key they give you, then this command again."
   fi

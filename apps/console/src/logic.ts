@@ -123,7 +123,10 @@ export const updateNotice = (
       return null
     case "waiting":
       return w.update.mode === "automatic"
-        ? { text: "Updating after its current job", command: null }
+        ? {
+            text: "Updates after its current job, unless it says that it needs approval:",
+            command: status,
+          }
         : {
             text: "An update waits for approval. Read it on the machine:",
             command: `${status} show`,

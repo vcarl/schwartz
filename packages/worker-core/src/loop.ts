@@ -36,6 +36,7 @@ import {
 import {
   askForUpdate,
   describeOffer,
+  installsItself,
   reportedState,
   restartAsked,
   type UpdateSettings,
@@ -395,7 +396,7 @@ const watchUpdates = (config: WorkerConfig, coordinator: Coordinator) => {
     const text = describeOffer(offer, updates)
     if (text !== null && text !== said) yield* Effect.logWarning(text)
     said = text
-    return automatic && offer.state === "waiting"
+    return installsItself(offer, updates)
   })
 }
 

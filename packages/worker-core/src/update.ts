@@ -44,6 +44,11 @@ export interface UpdateSettings {
   readonly newest: { readonly signedAt: string; readonly id: string } | null
   /** The id of the update that was tried and undone. */
   readonly failed: string | null
+  /**
+   * The id of the update that does not contain what this machine runs, which the command found out.
+   * It is installed only if the operator approves it, in automatic mode too (SPEC §4.16).
+   */
+  readonly held: string | null
   /** What this installation was made from. */
   readonly commit: string | null
 }
@@ -76,6 +81,7 @@ export const updateSettings = (
             id: newest.split(" ")[1],
           }),
     failed: read("UPDATE_FAILED", Schema.NullOr(Digest), text("UPDATE_FAILED")),
+    held: read("UPDATE_HELD", Schema.NullOr(Digest), text("UPDATE_HELD")),
     commit: read("WORKER_COMMIT", Schema.NullOr(CommitId), text("WORKER_COMMIT")),
   }
 }
@@ -191,6 +197,12 @@ const SAVED = "before-update"
 const stays = (name: string) =>
   name === "weights" || name.startsWith(SAVED) || /^(download-)?lock(-|$)/.test(name)
 
+/** Nor is anything else than files, directories and links, which could make copying fail or hang. */
+const isData = (path: string) => {
+  const stat = lstatSync(path)
+  return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink()
+}
+
 const copyHome = (from: string, to: string) => {
   mkdirSync(to, { recursive: true, mode: 0o700 })
   for (const name of readdirSync(from))
@@ -198,6 +210,7 @@ const copyHome = (from: string, to: string) => {
       cpSync(join(from, name), join(to, name), {
         recursive: true,
         verbatimSymlinks: true,
+        filter: isData,
         preserveTimestamps: true,
       })
 }
@@ -255,6 +268,10 @@ export const restartAsked = (home: string, seen: string): boolean => {
   return true
 }
 
+/** Whether the command would install it now, without asking. */
+export const installsItself = (offer: Offer, settings: UpdateSettings): boolean =>
+  settings.mode === "automatic" && offer.state === "waiting" && offer.id !== settings.held
+
 /** For the operator's log and the console. Null when there is nothing to say. */
 export const describeOffer = (offer: Offer, settings: UpdateSettings): string | null => {
   if (offer.state === "nothing" || offer.state === "current") return null
@@ -263,8 +280,9 @@ export const describeOffer = (offer: Offer, settings: UpdateSettings): string | 
   const what = `update ${offer.id.slice(0, 12)} (commit ${commit.slice(0, 12)}, signed ${signedAt})`
   if (offer.state === "failed")
     return `${what} was not installed on this machine. It is not tried again until the owner signs a new one, or you read it with \`schwartz-worker update show\` and approve it.`
+  if (installsItself(offer, settings)) return `${what} is installed after the current job`
   return settings.mode === "automatic"
-    ? `${what} is installed after the current job`
+    ? `${what} waits for your approval, although this machine is in automatic mode: it does not contain what this machine runs, so it goes back or comes from a fork. To read what it changes: schwartz-worker update show.`
     : `${what} waits for your approval. To read what it changes: schwartz-worker update show. None of it runs before you approve it. Until then this machine keeps the version it has; if the node stops accepting that version, the machine gets no work until you approve.`
 }
 

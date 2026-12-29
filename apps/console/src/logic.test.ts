@@ -62,7 +62,7 @@ describe("logic", () => {
     expect(w("current")).toBeNull()
     expect(updateNotice({ update: null, revokedAt: null })).toBeNull()
     expect(w("waiting")?.command).toBe("schwartz-worker update show")
-    expect(w("waiting", "automatic")?.command).toBeNull()
+    expect(w("waiting", "automatic")?.command).toBe("schwartz-worker update")
     expect(w("no-key")?.text).toContain("release key")
     expect(w("failed", "approve", "t")).toBeNull()
   })

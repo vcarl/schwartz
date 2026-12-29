@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import {
   chmodSync,
   existsSync,
@@ -10,6 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Writable } from "node:stream"
@@ -18,6 +20,7 @@ import { describe, expect, it } from "vitest"
 import {
   askForUpdate,
   askRestart,
+  describeOffer,
   fetchBundle,
   judge,
   restartAsked,
@@ -44,6 +47,7 @@ const settings = (fields: Partial<UpdateSettings> = {}): UpdateSettings => ({
   releaseKey: owner.publicKey,
   newest: null,
   failed: null,
+  held: null,
   commit: "a".repeat(40),
   ...fields,
 })
@@ -78,6 +82,18 @@ describe("whether an update may be taken (SPEC §4.16)", () => {
     const newest = { signedAt: "2026-06-04T00:00:00.000Z", id: "e".repeat(64) }
     expect(state(back, { commit: "f".repeat(40), newest })).toBe("waiting")
     expect(state(back, { newest })).toBe("current")
+  })
+
+  it("asks the operator, in automatic mode too, about one that the command held back", () => {
+    const update = signed()
+    const text = (held: string | null, mode: "approve" | "automatic" = "automatic") => {
+      const all = settings({ held, mode })
+      return describeOffer(judge(update, all, NOW), all)
+    }
+    expect(text(null)).toContain("installed after the current job")
+    expect(text(null, "approve")).toContain("waits for your approval")
+    expect(text(updateIdOf(update))).toContain("waits for your approval")
+    expect(text(updateIdOf(update))).toContain("automatic mode")
   })
 
   it("does not take what failed again", () => {
@@ -170,6 +186,18 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     // Nothing is saved now, so nothing changes.
     restoreHome(dir)
     expect(existsSync(join(dir, "machine-key.pem"))).toBe(true)
+  })
+
+  it("is saved without what is no file, so that nothing put there can stop an update", async () => {
+    const dir = home()
+    execFileSync("mkfifo", [join(dir, "pipe"), join(dir, "models/pipe")])
+    const socket = createServer()
+    await new Promise<void>((r) => socket.listen(join(dir, "s"), r))
+    saveHome(dir)
+    restoreHome(dir)
+    await new Promise((r) => socket.close(r))
+    expect(readdirSync(dir).sort()).toEqual(["lock", "machine-key.pem", "models", "weights"])
+    expect(readdirSync(join(dir, "models"))).toEqual(["a.json"])
   })
 
   it("is never put back from a copy that is half deleted", () => {
