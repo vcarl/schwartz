@@ -3,7 +3,8 @@
 You need an invite from the node's owner. Then one machine takes about 15 minutes, plus the time to download a model.
 
 1. [Check the requirements](#requirements) and [install the worker](#install).
-2. [Join](#join): paste one command, compare six words.
+2. [Join](#join): paste one command, compare six words with the console.
+   **Twice you compare something with the owner, by phone or message:** 20 characters of the code before you install it, and twelve words of the release key when you join. Only these two show that the node is not lying to you.
 3. [Choose models](#choose-models) and [keep it running](#run-unattended).
 
 The worker calls out over HTTPS and never listens for connections from outside, so there is nothing to open in your firewall or router.
@@ -40,9 +41,9 @@ git rev-parse --short=20 HEAD
 
 **Before you go on, compare the 20 characters** that the last line prints with those the owner tells you, by phone or message. This is the one time that nothing checks the code for you: if the node was taken over, it could hand you anything. Git computes those characters from everything it received, so if all 20 are the same, you have the owner's code. If they differ, stop.
 
-Git may say that you are in a "detached HEAD" state. That is fine: you got the version the owner released, and they have pushed newer code since. If the first line answers `not found`, the node hosts no code of its own: ask its owner which version to use, usually `git clone https://github.com/vcarl/schwartz.git`.
+Git may say that you are in a "detached HEAD" state. That is fine: you got the version the owner released, and they have pushed newer code since. If the first line answers `not found`, the node hosts no code of its own: ask its owner where to clone from, and compare the 20 characters all the same. No site is proof of what it sends you, however well known.
 
-If you do not know the owner well, also read the code first, or install a version you trust and let the node's [update](#updates) bring you to theirs. Then:
+If you do not know the owner well, also read the code first, or install a version you have read and let the node's [update](#updates) bring you to theirs. Then:
 
 ```sh
 sh apps/worker/install.sh
@@ -65,11 +66,11 @@ On Linux with NVIDIA, the `gpu` line must name your GPUs. If it does not, `docke
 ## Join
 
 1. Open your invite, choose a handle and create a passkey.
-2. In the console, press **Add machine**. It shows a command that is good for 10 minutes and works once. Treat it like a password. It is one line that starts with `schwartz-worker enroll` and then has only `--coordinator=`, `--coordinator-key=`, `--token=` and perhaps `--release-key=`, whose values hold nothing but letters, digits and `. : / - _`. If you see anything else in it, such as `$`, `;`, `|`, `&`, a quote or a bracket, do not run it: the node may have been taken over. Tell the owner.
+2. In the console, press **Add machine**. It shows a command that is good for 10 minutes and works once. Treat it like a password. **Paste it into a text editor first**, not into the terminal: what is copied can differ from what the page shows, and a hidden line break would run it at once. It is one line that starts with `schwartz-worker enroll` and then has only `--coordinator=`, `--coordinator-key=`, `--token=` and perhaps `--release-key=`, whose values hold nothing but letters, digits and `. : / - _`. If you see anything else in it, such as `$`, `;`, `|`, `&`, a quote or a bracket, do not run it: the node may have been taken over. Tell the owner.
 3. Run it on the machine. It runs `doctor` first, then shows six words.
 4. Compare them with the six words in the console. **Confirm only if they are the same, in the same order.** If they differ, someone else used your command: discard that machine and start again.
 
-The command then says that the machine is enrolled, and to which account it belongs. If the node offers updates, it also shows twelve words: those of the owner's **release key**, which signs them. The key came from the node, so compare the words once with the owner, by phone or message. If they differ, stop: the node may have been taken over.
+The command then says that the machine is enrolled, and to which account it belongs. If the node offers updates, it also shows twelve words: those of the owner's **release key**, which signs them. The key came from the node, so compare the words once with the owner, by phone or message. If they differ, the node may have been taken over: revoke the machine in the console, do not start the worker, and tell the owner. Before you go on, run `schwartz-worker update trust <key>` with the key that the owner gives you.
 
 If the command stops earlier, it says why and what to do; running it again never does harm.
 
@@ -173,8 +174,8 @@ schwartz-worker update approve <id>     # install it after the current job
 - **You are told** in the worker's log and in the console, beside the machine. None of the update's code runs before you approve it: `show` only fetches it, checks it and prints it.
 - **If you wait,** the machine keeps the version it has and keeps getting jobs. If the node one day stops accepting that version, the machine gets no work until you approve. Nothing is ever installed for that reason alone.
 - **Installing** builds the new version beside the old one, then tries it. If it does not come up within 5 minutes, or its build fails, everything goes back to how it was, the worker's settings and key included, and `schwartz-worker update` says so. Stopping the worker or the machine while it tries an update also undoes it and marks it as failed: approve it again. Your service starts the worker again, as set up above; without a service, start `schwartz-worker run` again yourself.
-- **Your own machines:** if you run the node too, `schwartz-worker update mode automatic` installs every signed update without asking, between two jobs. Then whoever holds the release key can run anything on the machine with your rights. `update mode approve` goes back. The node cannot change this setting.
-- **Another key:** if the owner changes the release key, they send you the new one. Run `schwartz-worker update trust <key>`, and compare the words it shows. If the old key was stolen, **stop the worker first**: an update that is already being installed still finishes under the old key. Take a key only from the owner, by phone or message, **never from the console**: whoever takes over the node can write anything there. A machine that joined before the node offered updates needs this once too.
+- **Your own machines:** if you run the node too, `schwartz-worker update mode automatic` installs signed updates without asking, between two jobs. It still asks about one that does not contain what the machine runs, because it goes back or comes from a fork. Then whoever holds the release key can run anything on the machine with your rights. `update mode approve` goes back, and gives up an update that is just being installed. The node cannot change this setting.
+- **Another key:** if the owner changes the release key, they send you the new one. Run `schwartz-worker update trust <key>`, and compare the words it shows. An update that is just being installed under the old key is given up. Take a key only from the owner, by phone or message, **never from the console**: whoever takes over the node can write anything there. A machine that joined before the node offered updates needs this once too.
 
 What to look for in `show`: `apps/worker/install.sh`, `apps/worker/launcher.sh` and `apps/worker/Dockerfile` run on your machine while it installs. `pnpm-lock.yaml`, `apps/worker/image/` and the `FROM` line name, by hash, what they download. A change that removes a hash deserves a question.
 
@@ -211,6 +212,6 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | `model spec ... withdrawn` | The model did not load, and the line says why. It is tried again later by itself. Out of memory is the usual reason: drop the model or close other programs. |
 | `these models get no work here` | The lines below it name each model and what to do. `doctor` lists the same. |
 | `The node refuses our requests (bad-signature). Update the worker` | The node was updated and this worker was not. `schwartz-worker update` shows what waits. |
-| `update ... was not installed on this machine` | The log above it says why. If it was stopped, or did not build or start, `update show` and `update approve <id>` try it again. If it holds links or submodules, or is older than what you run, only the owner can help: tell them. |
+| `update ... was not installed on this machine` | The log above it says why. If it was stopped, or did not build or start, `update show` and `update approve <id>` try it again. If the worker's data could not be copied, the log says how to begin again. If the update holds links or submodules, only the owner can help: tell them. |
 | `signed with another release key`, `signature is wrong` or `older than` | The node offers something this machine will not take, and it keeps the version it has. Ask the owner, by phone or message, what happened. |
 | No jobs for a long time | Run `doctor`: it names every chosen model that cannot get work here, and why. In the console the machine should be `online`; it turns `offline` when the node has not heard from it for 90 seconds. If both are fine, there is no work for your models right now. |
