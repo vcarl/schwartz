@@ -164,6 +164,15 @@ describe("reading", () => {
       await git(dir, "symbolic-ref", "HEAD", "refs/heads/main")
       const thiefs = await git(dir, "commit-tree", "-p", created, "-m", "x", `${created}^{tree}`)
       await git(dir, "update-ref", "refs/heads/main", thiefs)
+      // While that cannot be put right, the node runs, but nobody clones from it.
+      writeFileSync(join(dir, "HEAD.lock"), "")
+      const stuck = await serve(old)
+      const refs = await fetch(`${stuck.base}/schwartz.git/info/refs?service=git-upload-pack`)
+      const gone = new Promise((resolve) => stuck.server.once("exit", resolve))
+      stuck.server.kill("SIGTERM")
+      await gone
+      expect(refs.status).toBe(404)
+      rmSync(join(dir, "HEAD.lock"))
       const node = await serve(old)
       try {
         const at = `${node.base}/schwartz.git`
