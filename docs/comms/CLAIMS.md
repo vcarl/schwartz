@@ -19,6 +19,7 @@ Public copy about Schwartz states only the facts listed here: site, posts, newsl
 |---|---|---|---|
 | `what` | Schwartz is an early prototype of a network where people's own machines run AI models. The first use is testing how well models perform. | [`README.md`](../../README.md) | Don't state or suggest the size of the network. |
 | `open` | The code is public under the AGPL-3.0. | [`LICENSE`](../../LICENSE) | |
+| `author` | Schwartz is built by Carl Vitullo. | [`NOTICE`](../../NOTICE) | |
 | `join` | An invited person can add a machine with one command, then check that the same six words appear on both screens. | [`join-linux.test.ts`](../../tools/e2e/test-e2e/join-linux.test.ts), [`JOIN.md`](../JOIN.md) | Installing the worker comes first. Invite-only, and not taking new operators now. |
 | `platforms` | The worker is written for Linux, for Windows through WSL2, and for Macs with Apple silicon. | [`JOIN.md`](../JOIN.md) | The automated join test covers Linux on a CPU. The Mac test covers only installing and the self-check, and isn't part of CI. No automated test covers NVIDIA GPUs or WSL2, so don't say "tested on" for those. |
 | `runtime` | Models run on llama.cpp. | [`llamacpp.ts`](../../packages/worker-core/src/llamacpp.ts), [`runtime.test.ts`](../../tools/e2e/test-e2e/runtime.test.ts) | The automated tests use a stand-in for llama.cpp. |
