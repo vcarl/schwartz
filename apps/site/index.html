@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Schwartz: how good is that model on your hardware?</title>
+    <meta name="description" content="An early prototype of a network where people's own machines run AI models, starting with testing how well models perform." />
+    <link rel="canonical" href="%VITE_ORIGIN%/" />
+    <meta property="og:title" content="How good is that model on your hardware?" />
+    <meta property="og:description" content="Schwartz is an early prototype of a network where people's own machines run AI models." />
+    <meta property="og:url" content="%VITE_ORIGIN%/" />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <a class="name" href="/" aria-current="page">Schwartz</a>
+      <nav aria-label="Main">
+        <a href="/vision/">Where it's going</a>
+        <a href="/contribute/">Help build it</a>
+        <a href="https://github.com/vcarl/schwartz">Code</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="hero">
+        <div>
+          <h1>How good is that model on <em>your</em> hardware?</h1>
+          <p class="lead">
+            A benchmark score describes one setup: the weights, quantization, runtime and settings.
+            Speed and memory use also depend on the machine. Yours is probably a different setup.
+          </p>
+          <p>
+            Schwartz is an early prototype of a network where people's own machines run AI models.
+            The first use is testing how well models perform. A node, the server that runs one
+            network, hands out the work.
+          </p>
+          <p class="actions">
+            <a class="button" href="%VITE_SIGNUP_URL%">Tell me when nodes open</a>
+            <a href="#how">How it works</a>
+          </p>
+        </div>
+
+        <div class="plate">
+          <table>
+            <caption>Same model name, two setups</caption>
+            <thead>
+              <tr><td></td><th scope="col">Scored</th><th scope="col">Yours</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Quantization</th><td>8-bit</td><td class="differs">4-bit</td></tr>
+              <tr><th scope="row">Runtime</th><td>MLX</td><td class="differs">llama.cpp</td></tr>
+              <tr><th scope="row">Settings</th><td>theirs</td><td class="differs">your defaults</td></tr>
+              <tr class="score"><th scope="row">Score</th><td>published</td><td class="differs">?</td></tr>
+              <tr class="score"><th scope="row">Speed, memory</th><td>on their machine</td><td class="differs">?</td></tr>
+            </tbody>
+          </table>
+          <p class="note">An invented example. Quantization shrinks a model so that it fits in less memory.</p>
+        </div>
+      </section>
+
+      <section>
+        <h2>What we want to find out</h2>
+        <p>
+          We plan to publish results that show how the same model files perform across different
+          people's machines, and how a model's quantizations and fine-tunings, the versions people have
+          trained further, differ.
+        </p>
+        <p class="status">
+          <strong>Where that stands:</strong> Schwartz has published no results yet.
+          <a href="https://vcarl.com/evals/">Our earlier work</a> tests dozens of open-weight models
+          on one workstation.
+        </p>
+      </section>
+
+      <section id="how">
+        <h2>What your machine would do</h2>
+        <ol class="steps">
+          <li>
+            <h3>Take a job</h3>
+            <p>
+              You choose which models your machine holds. The node assigns the work, so you don't pick
+              the jobs.
+            </p>
+          </li>
+          <li>
+            <h3>Run the model</h3>
+            <p>
+              Your machine sends back what the model wrote and measurements of the run, signed with
+              its own key.
+            </p>
+          </li>
+          <li>
+            <h3>Get a receipt</h3>
+            <p>
+              The node gives a signed receipt for each result it checks, whether it accepts or
+              rejects it, and it grades the answers. Your machine never sends a score.
+            </p>
+          </li>
+        </ol>
+        <p>
+          The signature shows which key sent a result, not which model wrote it.
+        </p>
+        <p>
+          If a machine crashes partway through and isn't back in time, the job goes back in the
+          queue, where another machine that has the model can take it.
+        </p>
+      </section>
+
+      <section>
+        <h2>What it asks of you</h2>
+        <dl class="facts">
+          <dt>Your network</dt>
+          <dd>
+            The worker, the program you install, only makes outgoing connections, so there is no
+            port to open in your router.
+          </dd>
+          <dt>Your machine</dt>
+          <dd>
+            It runs the model, but never runs code that the model writes. The worker is written for
+            Linux, for Windows through WSL2, and for Macs with Apple silicon. The automated join
+            test covers Linux on a CPU. No automated test covers NVIDIA GPUs or WSL2 yet.
+          </dd>
+          <dt>Your trust</dt>
+          <dd>
+            Model files are the main risk: a malicious one could exploit a bug in llama.cpp, the
+            program that runs them.
+            <a href="https://github.com/vcarl/schwartz/blob/main/docs/JOIN.md#what-the-worker-can-and-cannot-do">Read what the worker can and can't do</a>
+            before you join any node.
+          </dd>
+          <dt>Your reasons</dt>
+          <dd>
+            There's no pay and there are no perks. The reason to do it would be to help people
+            learn more about the models they run, once there are results to publish.
+          </dd>
+        </dl>
+      </section>
+
+      <section class="ask">
+        <h2>We're not adding new people yet</h2>
+        <p>It's an early prototype, and joining is by invitation. Leave an address and we'll write when that changes.</p>
+        <p class="actions">
+          <a class="button" href="%VITE_SIGNUP_URL%">Tell me when nodes open</a>
+          <a href="/vision/">See where it's going</a>
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Built by Carl Vitullo. The code is public under the
+        <a href="https://github.com/vcarl/schwartz/blob/main/LICENSE">AGPL-3.0</a>.
+      </p>
+    </footer>
+  </body>
+</html>
