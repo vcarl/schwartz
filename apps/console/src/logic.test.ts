@@ -8,6 +8,7 @@ import {
   msUntilNextExpiry,
   remaining,
   ticketsByOutcome,
+  updateNotice,
   workerState,
 } from "./logic.ts"
 
@@ -54,6 +55,16 @@ describe("logic", () => {
       )
     expect(seen("2026-12-27T11:58:30.000Z")).toBe("online")
     expect(seen("2026-12-27T11:58:29.000Z")).toBe("offline")
+  })
+  it("says what a machine's update needs, and nothing about a revoked one (SPEC §4.16)", () => {
+    const w = (state: string, mode = "approve", revokedAt: string | null = null) =>
+      updateNotice({ update: { commit: null, mode, state, signedAt: "t" }, revokedAt } as never)
+    expect(w("current")).toBeNull()
+    expect(updateNotice({ update: null, revokedAt: null })).toBeNull()
+    expect(w("waiting")?.command).toBe("schwartz-worker update show")
+    expect(w("waiting", "automatic")?.command).toBe("schwartz-worker update")
+    expect(w("no-key")?.text).toContain("release key")
+    expect(w("failed", "approve", "t")).toBeNull()
   })
   it("an operator cannot resume what the owner drained", () => {
     const op = { handle: "ada", role: "operator" } as const

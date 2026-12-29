@@ -115,6 +115,7 @@ describe("enrollment (SPEC §6.4)", () => {
         coordinatorUrl: "https://example.org",
         coordinatorPublicKey: "MFkw",
         token: "-A",
+        releaseKey: null,
       }),
     ).toBe("enroll --coordinator=https://example.org --coordinator-key=MFkw --token=-A")
   })

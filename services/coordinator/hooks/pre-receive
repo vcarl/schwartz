@@ -1,0 +1,24 @@
+#!/bin/sh
+# What a push may write (SPEC §5.9). Git runs this before it moves any ref; a failure refuses them all.
+set -eu
+export LC_ALL=C
+pushed=$(while read -r _ _ ref; do echo "$ref"; done)
+existing=$(git for-each-ref --format='%(refname)')
+printf '%s\n' "$pushed" | awk '
+  $0 != "refs/schwartz/release" && !/^refs\/heads\// {
+    print "The node takes only branches and releases, not " $0 "."; exit 1
+  }
+  /[^!-~]/ { print "Names of branches must be plain ASCII."; exit 1 }' >&2
+# On some disks two such names are one file, or one directory, and one branch would change the other.
+printf '%s\n' "$existing" "$pushed" | awk -F / '
+  {
+    path = ""
+    for (i = 1; i <= NF; i++) {
+      path = path "/" $i
+      folded = tolower(path)
+      if (folded in seen && seen[folded] != path) {
+        print $0 " differs only in upper and lower case from a name that is there."; exit 1
+      }
+      seen[folded] = path
+    }
+  }' >&2

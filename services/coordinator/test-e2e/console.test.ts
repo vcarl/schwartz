@@ -7,6 +7,7 @@ import {
   digestOf,
   encodeResult,
   fingerprintWordsOf,
+  generateKeyPair,
   type ModelSpec,
   verifyObject,
 } from "@schwartz/contracts"
@@ -71,6 +72,7 @@ beforeAll(async () => {
     DATABASE_URL: await Effect.runPromise(Scope.provide(makeTestDatabase, scope)),
     COORDINATOR_KEY_FILE: join(directory, "coordinator.pem"),
     CONSOLE_DIR: consoleDir,
+    RELEASE_KEY: releaseKey,
     PUBLIC_URL: "https://coordinator.example:8080",
     TRUSTED_PROXY: "127.0.0.1",
   }
@@ -118,9 +120,10 @@ const user = async (handle: string, role: "owner" | "operator" = "operator"): Pr
   return { ...b, passkey }
 }
 
+const releaseKey = generateKeyPair().publicKey
 const tokenOf = async (u: User): Promise<string> => {
   const { command } = (await u.post("enrollment-tokens")).body
-  return /--token=(\S+)$/.exec(command)?.[1] ?? "no token"
+  return /--token=(\S+)/.exec(command)?.[1] ?? "no token"
 }
 /** Each from an address of its own, unless given: the whole suite shares one minute's limit. */
 const enroll = async (
@@ -459,15 +462,16 @@ describe("pairing (SPEC §4.3)", () => {
   it("a token, six words and a passkey make a worker", async () => {
     const u = await user("pairer")
     const { command } = (await u.post("enrollment-tokens")).body
+    // The release key is the owner's, from the node's settings: there is no release here to name one.
     expect(command).toMatch(
       new RegExp(
-        `^schwartz-worker enroll --coordinator=https://coordinator.example:8080 --coordinator-key=${publicKey} --token=[\\w-]{22}$`,
+        `^schwartz-worker enroll --coordinator=https://coordinator.example:8080 --coordinator-key=${publicKey} --token=[\\w-]{22} --release-key=${releaseKey}$`,
       ),
     )
     const worker = newWorker(node, newModel())
     const words = fingerprintWordsOf(worker.pair.keyId)
     expect((await send(worker, "enrollment", {})).body).toMatchObject({ reason: "unknown-key" })
-    const token = command.split("--token=")[1]
+    const token = /--token=(\S+)/.exec(command)?.[1] ?? ""
     const from = { "x-forwarded-for": "10.1.1.1, 198.51.100.20" }
     expect(await enroll(worker, token, from)).toMatchObject({
       status: "pending",

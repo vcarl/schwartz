@@ -52,7 +52,7 @@ it.effect("keeps every record as it was, and ends what can no longer run", () =>
       return yield* Effect.forEach(kept, (query) => sql.unsafe(query))
     })
     const before = yield* history
-    expect(yield* migrate).toHaveLength(1)
+    expect((yield* migrate).map(([id]) => id)).toEqual([2, 3, 4])
     expect(yield* history).toEqual(before)
 
     const read = <S extends Schema.ConstraintDecoder<unknown>>(row: S, query: string) =>

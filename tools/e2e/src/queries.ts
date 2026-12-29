@@ -1,5 +1,5 @@
 /** Read-only views of the coordinator's database, for assertions and the demo. */
-import { LogEntry, Receipt, Ticket, UsageRecord } from "@schwartz/contracts"
+import { LogEntry, Receipt, Ticket, UpdateStatusRequest, UsageRecord } from "@schwartz/contracts"
 import { Effect, Schema } from "effect"
 import { SqlClient } from "effect/sql"
 import { type Scenario, waitFor } from "./harness.ts"
@@ -23,6 +23,16 @@ export const tickets = (s: Scenario) =>
         attempt: r["attempt"] as number,
         workerId: r["workerId"] as string,
       })),
+    )
+
+/** What a machine last said about its updates (SPEC §6.9). */
+export const updateStatus = (s: Scenario, workerId: string) =>
+  s
+    .query(
+      sql.pipe(Effect.flatMap((q) => q`SELECT update_status FROM workers WHERE id = ${workerId}`)),
+    )
+    .then((rows) =>
+      Schema.decodeUnknownSync(Schema.NullOr(UpdateStatusRequest))(rows[0]?.["updateStatus"]),
     )
 
 export const receipts = (s: Scenario) =>

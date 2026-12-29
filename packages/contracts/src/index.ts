@@ -8,6 +8,7 @@ export * from "./primitives.ts"
 export * from "./privacy.ts"
 export * from "./result.ts"
 export * from "./ticket.ts"
+export * from "./update.ts"
 export * from "./usage.ts"
 export * from "./words.ts"
 // ./console.ts is its own entry point: a browser loads it, so it reaches no node: module.

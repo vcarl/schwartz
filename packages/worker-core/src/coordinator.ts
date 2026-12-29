@@ -1,5 +1,11 @@
 /** The coordinator client, and the two kinds of plain HTTP a worker does with presigned URLs. */
-import { type Envelope, LIMITS, SchwartzApi } from "@schwartz/contracts"
+import {
+  type Envelope,
+  LIMITS,
+  SchwartzApi,
+  type UpdateStatusRequest,
+  UpdatesApi,
+} from "@schwartz/contracts"
 import { ByteSize, type Cause, Data, Effect } from "effect"
 import {
   HttpClient,
@@ -102,6 +108,7 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
   modelSpecs: () => ReadonlyArray<string>,
 ) {
   const { worker } = yield* HttpApiClient.make(SchwartzApi, { baseUrl })
+  const { updates } = yield* HttpApiClient.make(UpdatesApi, { baseUrl })
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk)
   const sign = <const K extends string, F extends object>(kind: K, fields: F) =>
     signRequest(machine, kind, fields)
@@ -118,6 +125,13 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
       Effect.timeout(REQUEST_MS),
       Effect.map((r) => r.assignment),
     ),
+    /** SPEC §6.9. Only for people to see, so a failure does not matter. */
+    updateStatus: (status: Pick<UpdateStatusRequest, "commit" | "mode" | "state">) =>
+      Effect.suspend(() => updates.status({ payload: sign("update-status", status) })).pipe(
+        maxBodySize,
+        Effect.timeout(REQUEST_MS),
+        Effect.ignore,
+      ),
     heartbeat: (ticketDigest: string, progress: number) =>
       Effect.suspend(() =>
         worker.heartbeat({ payload: sign("heartbeat", { ticketDigest, progress }) }),

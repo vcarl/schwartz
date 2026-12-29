@@ -11,7 +11,13 @@ import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { digestOf, type ModelSpec, workerIdOf } from "@schwartz/contracts"
+import {
+  digestOf,
+  exportPrivateKey,
+  generateKeyPair,
+  type ModelSpec,
+  workerIdOf,
+} from "@schwartz/contracts"
 import { FAKE_RUNTIME, fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerDatabase } from "@schwartz/db-schema"
@@ -24,6 +30,12 @@ import { reviewDir, writeLogs } from "./review.ts"
 const run = promisify(execFile)
 export const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
 const NODE = process.execPath
+
+// For git, here and in all that the tests start: a credential helper of the person who runs them must
+// not learn, or offer, a push token.
+process.env["GIT_CONFIG_NOSYSTEM"] = "1"
+process.env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+process.env["GIT_TERMINAL_PROMPT"] = "0"
 
 const PG_PORT = process.env["SCHWARTZ_PG_PORT"] ?? "55433"
 const S3_PORT = process.env["SCHWARTZ_S3_PORT"] ?? "58083"
@@ -219,6 +231,13 @@ export interface Scenario {
   resultBytes(resultDigest: string): Promise<Uint8Array>
   /** A path under the scenario's temp directory. */
   readonly dir: string
+  /**
+   * Makes the node's repository from the one at `from`, in place of any it had, and returns the
+   * address at which the owner pushes to it, push token included (README, The node's code).
+   */
+  hostCode(from: string): Promise<string>
+  /** The owner's release key, which the node knows the public half of. */
+  readonly releaseKey: { readonly file: string; readonly releaseKey: string }
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
   startVerifier(): Proc
@@ -258,8 +277,12 @@ export const startScenario = async (
       ? await forward(Number(process.env["SCHWARTZ_S3_PORT"] ?? "58083"))
       : undefined
     if (s3Forward !== undefined) stops.push(() => s3Forward.close())
+    const release = generateKeyPair()
+    const releaseKey = { file: join(dir, "release.key"), releaseKey: release.publicKey }
+    await writeFile(releaseKey.file, exportPrivateKey(release), { mode: 0o600 })
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      RELEASE_KEY: releaseKey.releaseKey,
       DATABASE_URL: pgUrl(database),
       S3_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
       S3_BUCKET: `e2e-${randomUUID()}`,
@@ -269,6 +292,7 @@ export const startScenario = async (
       HOST: options.reachableFromContainers ? "0.0.0.0" : "127.0.0.1",
       PORT: String(port),
       ORIGIN: `http://localhost:${port}`,
+      REPOSITORY_DIR: join(dir, "node.git"),
       ...(options.reachableFromContainers
         ? {
             ALLOW_HTTP: "1",
@@ -364,6 +388,8 @@ export const startScenario = async (
         await mkdir(home)
         const workerEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
           ...env,
+          // The node's setting, and by the same name the worker's pin, which it does not have yet.
+          RELEASE_KEY: "",
           COORDINATOR_URL: proxyUrl,
           COORDINATOR_PUBLIC_KEY: publicKey,
           // Relative, as an operator may well give it.
@@ -418,6 +444,13 @@ export const startScenario = async (
         return jobId
       },
       dir,
+      releaseKey,
+      hostCode: async (from) => {
+        await rm(join(dir, "node.git"), { recursive: true, force: true })
+        await cli("repository", "create", from)
+        const { token } = (await cli("repository", "token")) as { token: string }
+        return `${listening.replace("://", `://owner:${token}@`)}/schwartz.git`
+      },
       origin: `http://localhost:${new URL(listening).port}`,
       joinHome: async (name) => {
         const home = join(dir, `home-${name}`)

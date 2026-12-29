@@ -12,6 +12,7 @@ import {
   Requester,
   ServiceClass,
   Ticket,
+  UpdateStatusRequest,
   UsageRecord,
   WeightsSources,
   Workload,
@@ -41,6 +42,7 @@ export const WorkerRow = Schema.Struct({
   drainedAt: Schema.NullOr(Time),
   drainedBy: Schema.NullOr(Schema.String),
   revokedAt: Schema.NullOr(Time),
+  updateStatus: Schema.NullOr(UpdateStatusRequest),
 })
 export type WorkerRow = typeof WorkerRow.Type
 

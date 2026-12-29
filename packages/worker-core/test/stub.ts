@@ -77,7 +77,15 @@ export const makeStub = (options: Options = {}) => {
     machine,
     home,
     crashAfter: 0,
-    fetch: (() => new Promise(() => {})) as unknown as typeof globalThis.fetch,
+    updates: { mode: "approve", releaseKey: null, newest: null, failed: null, commit: null },
+    updateSeconds: 600,
+    restartSeen: "",
+    trial: false,
+    // No download ever ends, and the node offers no update.
+    fetch: ((url: URL | string) =>
+      String(url).includes("/updates/")
+        ? Promise.resolve(new Response(null, { status: 404 }))
+        : new Promise(() => {})) as unknown as typeof globalThis.fetch,
     coordinatorUrl: "http://stub.test",
     coordinatorPublicKey: coordinator.publicKey,
     pollSeconds: 1,
