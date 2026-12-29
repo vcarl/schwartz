@@ -18,7 +18,7 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 - **Tickets and receipts:** `Ticket`, `Receipt`, `ReleaseRef`, `RuntimeRef`, `IntakeCheck`, `INTAKE_CHECKS` (in order)
 - **Results:** `ResultHeader`, `Execution`, `Envelope`, `encodeResult`, `readResult`, `decodeResult`, `resultBytesLimit`, `ANY_TICKET`, types `ResultBody`, `DecodedResult` and `ResultBounds`
 - **Enrollment:** `HardwareProfile`, `sortedGpus`, `EnrollmentRequest`, `EnrollmentStatus`, `EnrollmentRecord`, `Advertisement`, `hardwareIdOf`, `fingerprintWordsOf`, `enrollArguments`
-- **Models and inputs:** `ModelSpec`, `InputBlob`, `buildRequest`
+- **Models and inputs:** `ModelSpec`, `WeightsSources`, `SourcedModel` (a spec with its download sources beside it), `InputBlob`, `buildRequest`
 - **Log:** `LogEntry`, `nextLogEntry`, `logEntryHash`, `verifyLogChain`, `GENESIS_HASH`, type `LogEvent`
 - **Usage:** `UsageRecord`, `UsageQuantity`, `UsageCounts`, `Purpose`, `ServiceClass`
 - **API:** `SchwartzApi` (group `worker`), `EnrollmentStatusRequest`, `ModelsRequest`, `AvailableModels`, `PollRequest`, `HeartbeatRequest`, `ReleaseRequest`, `UploadRequest`, `FinalizeRequest`, `Assignment`, `MAX_CLOCK_SKEW_MS`; errors `RequestRefused` (403), `TicketNotLive` (409) and `RateLimited` (429)
@@ -52,7 +52,7 @@ digestBytes(bytes) // SHA-256 of raw bytes
 ```ts
 const { bytes, digest } = encodeResult({ header, executions })
 
-const bounds = { executions: ticket.inputs.length * ticket.samples, maxTokens: modelSpec.maxTokens }
+const bounds = { executions: ticket.inputs.length * ticket.samples, maxTokens: ticket.maxTokens }
 const result = yield* decodeResult(bytes, bounds) // fails with DecodeError
 result.digest // the resultDigest
 result.executionDigests[i] // replay index and grade key for result.executions[i]

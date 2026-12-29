@@ -35,6 +35,7 @@ const ticket = signObject(coordinator, {
   runtimeBuild: digest,
   inputs,
   samples: 2,
+  maxTokens: 64,
   seeds: [
     [1, 2],
     [3, 4],
@@ -242,16 +243,38 @@ describe("result body (SPEC §6.2)", () => {
   )
 })
 
+it.effect(
+  "a model's identity is not where it runs, where it comes from or how long it answers",
+  () =>
+    Effect.gen(function* () {
+      const decode = decodeStrict(ModelSpec)
+      yield* decode(fakeModelSpec)
+      const old = { runtimeBuilds: [digest], weightsSources: [], maxTokens: 64 }
+      for (const [field, value] of Object.entries(old))
+        expect(
+          Exit.isFailure(yield* Effect.exit(decode({ ...fakeModelSpec, [field]: value }))),
+          field,
+        ).toBe(true)
+      const { maxTokens: _, ...job } = fakeJobFile
+      for (const bad of [job, { ...job, maxTokens: 0 }, { ...job, maxTokens: LIMITS.tokens + 1 }])
+        expect(Exit.isFailure(yield* Effect.exit(decodeStrict(JobFile)(bad)))).toBe(true)
+    }),
+)
+
 describe("request building (SPEC §5.6)", () => {
   const input: InputBlob = { kind: "input", messages: [{ role: "user", content: "hi" }] }
 
   it("is pinned byte for byte", () => {
-    const { bytes, digest: d } = buildRequest(fakeModelSpec, input, 42)
+    const { bytes, digest: d } = buildRequest(fakeModelSpec, input, { seed: 42, maxTokens: 64 })
     expect(new TextDecoder().decode(bytes)).toBe(
       '{"logprobs":true,"max_tokens":64,"messages":[{"content":"Answer with the answer only.","role":"system"},{"content":"hi","role":"user"}],"min_p":0,"model":"fake-model","seed":42,"stream":false,"temperature":0,"top_k":0,"top_logprobs":5,"top_p":1}',
     )
     expect(d).toBe(digestBytes(bytes))
-    expect(buildRequest(fakeModelSpec, input, 43).digest).not.toBe(d)
+    for (const other of [
+      { seed: 43, maxTokens: 64 },
+      { seed: 42, maxTokens: 65 },
+    ])
+      expect(buildRequest(fakeModelSpec, input, other).digest).not.toBe(d)
   })
 
   it.effect("fixtures decode, and the fake runtime gets one item right and one wrong", () =>
@@ -259,8 +282,8 @@ describe("request building (SPEC §5.6)", () => {
       yield* decodeStrict(JobFile)(fakeJobFile)
       const right = fakeJobFile.items.map(
         (i) =>
-          fakeCompletion(buildRequest(fakeModelSpec, i.input, 1).bytes).output ===
-          (i.scorer.kind === "exact-match" ? i.scorer.expected : undefined),
+          fakeCompletion(buildRequest(fakeModelSpec, i.input, { seed: 1, maxTokens: 64 }).bytes)
+            .output === (i.scorer.kind === "exact-match" ? i.scorer.expected : undefined),
       )
       expect(right).toEqual([true, false])
     }),

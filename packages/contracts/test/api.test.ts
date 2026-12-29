@@ -38,7 +38,7 @@ it("the served API refuses unknown fields and oversized bodies (SPEC §5.2)", as
   }
   const post = async (body: object, padding = 0) => {
     const response = await handler(
-      new Request("http://localhost/v1/worker/heartbeat", {
+      new Request("http://localhost/v2/worker/heartbeat", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body) + " ".repeat(padding),

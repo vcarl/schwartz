@@ -516,7 +516,7 @@ The request path carries the version of these contracts (`/v2/worker/...`), whic
 | `heartbeat` | `ticketDigest`, `progress` (executions done) | The new lease deadline |
 | `release` | `ticketDigest`, `reason` | Nothing |
 | `upload` | `ticketDigest`, `resultDigest`, `size` | A presigned PUT URL for one object of that size under `incoming/` |
-| `models` | `runtimeBuilds` (digests it holds) | The model specs of the runtime families its registered builds belong to, each with its download sources and total size |
+| `models` | `runtimeBuilds` (digests it holds) | The model specs of the runtime families its registered builds belong to, each with its download sources and their sizes |
 | `finalize` | `envelope` (§6.2) | A receipt. Repeating a finalize for the same ticket and result returns the receipt already issued and records nothing new, so a lost response loses nothing. |
 
 ## 7. The eval workload

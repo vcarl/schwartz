@@ -14,6 +14,7 @@ import {
   Requester,
   Text,
   Timestamp,
+  TokenLimit,
   Workload,
 } from "./primitives.ts"
 import { ReleaseRef } from "./ticket.ts"
@@ -64,7 +65,8 @@ export const JobFile = Schema.Struct({
   release: ReleaseRef,
   requiresAttestation: AttestationTier,
   samples: PositiveInt.check(Schema.isLessThanOrEqualTo(LIMITS.samples)),
-  /** The token limit is the model spec's `maxTokens`. */
+  /** Per answer, reasoning included. The release fixes it for the challenge (SPEC §7.2). */
+  maxTokens: TokenLimit,
   terms: Schema.Struct({ deadline: Schema.NullOr(Timestamp), serviceClass: ServiceClass }),
   items: Schema.Array(JobItem).check(
     Schema.isBetweenLength(1, LIMITS.inputs),

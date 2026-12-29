@@ -85,6 +85,9 @@ export const Text = (max: number) =>
 
 export const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 export const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
+/** The most tokens one answer may take, reasoning included: a job's one limit (SPEC §7.2). */
+export const TokenLimit = PositiveInt.check(Schema.isLessThanOrEqualTo(LIMITS.tokens))
+export type TokenLimit = typeof TokenLimit.Type
 export const NonNegative = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
 
 /** Below 2^31: some runtimes read 2^32 - 1 as "pick a seed yourself". */

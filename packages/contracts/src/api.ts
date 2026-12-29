@@ -2,7 +2,7 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api"
 import { Advertisement, EnrollmentRequest, EnrollmentStatus } from "./enrollment.ts"
-import { ModelSpec } from "./model-spec.ts"
+import { ModelSpec, SourcedModel } from "./model-spec.ts"
 import {
   Count,
   Digest,
@@ -65,17 +65,9 @@ export const Assignment = Schema.Struct({
 })
 export type Assignment = typeof Assignment.Type
 
-/** The model specs a worker could serve, newest first. */
+/** The model specs a worker could serve, newest first. A model's digest is `digestOf(modelSpec)`. */
 export const AvailableModels = Schema.Struct({
-  models: ListOf(
-    Schema.Struct({
-      /** Its digest is `digestOf(modelSpec)`. `weightsSources` says where to download from. */
-      modelSpec: ModelSpec,
-      /** Of all its weights files. Null unless every one of them has a source. */
-      totalBytes: Schema.NullOr(PositiveInt),
-    }),
-    1_000,
-  ),
+  models: ListOf(SourcedModel, 1_000),
 })
 export type AvailableModels = typeof AvailableModels.Type
 
@@ -154,7 +146,9 @@ export const WorkerGroup = HttpApiGroup.make("worker")
       error: errors,
     }),
   )
-  .prefix("/v1/worker")
+  // The version of these contracts (SPEC §6.8). Raise it with any change that a worker or a node of
+  // the version before would misunderstand; the coordinator answers older paths with a refusal.
+  .prefix("/v2/worker")
 
 /**
  * Unknown fields are refused on both sides. The body limit belongs to the server and client:

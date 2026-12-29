@@ -126,6 +126,12 @@ export const WorkerSummary = Schema.Struct({
 })
 export type WorkerSummary = typeof WorkerSummary.Type
 
+/**
+ * A worker the coordinator has not heard from for this long is offline: three polls (SPEC §8.2). A
+ * worker with a ticket is heard more often, since it sends heartbeats.
+ */
+export const OFFLINE_AFTER_MS = 90_000
+
 /** One ticket and its receipt. Has no `purpose`: it would reveal canaries (SPEC §6.7). */
 export const TicketSummary = Schema.Struct({
   ticketId: Uuid,
@@ -166,6 +172,11 @@ export const JobSummary = Schema.Struct({
   attempts: Count,
   attemptLimit: PositiveInt,
   queuedAt: Timestamp,
+  /**
+   * What a queued job waits for, or why an abandoned one cannot be queued again (SPEC §8.2). Null
+   * otherwise. It counts workers and names none.
+   */
+  reason: Schema.NullOr(Text(500)),
 })
 export type JobSummary = typeof JobSummary.Type
 

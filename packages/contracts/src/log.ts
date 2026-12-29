@@ -2,7 +2,16 @@
 import { Schema } from "effect"
 import { canonicalJson, digestBytes } from "./canonical.ts"
 import { EnrollmentRecord } from "./enrollment.ts"
-import { Count, Digest, Handle, KeyId, PublicKey, Timestamp, WorkerId } from "./primitives.ts"
+import {
+  Count,
+  Digest,
+  Handle,
+  KeyId,
+  Label,
+  PublicKey,
+  Timestamp,
+  WorkerId,
+} from "./primitives.ts"
 
 const entry = <const T extends string, P extends Schema.Constraint>(type: T, payload: P) =>
   Schema.Struct({
@@ -20,7 +29,11 @@ export const LogEntry = Schema.Union([
   entry("operator-admitted", Schema.Struct({ handle: Handle })),
   entry("worker-enrolled", EnrollmentRecord),
   entry("key-revoked", Schema.Struct({ workerId: WorkerId, machineKeyId: KeyId })),
-  entry("runtime-build-added", Schema.Struct({ digest: Digest })),
+  /** Entries from before families were recorded have none (SPEC §6.6). */
+  entry(
+    "runtime-build-added",
+    Schema.Struct({ digest: Digest, family: Schema.optionalKey(Label(32)) }),
+  ),
   entry("model-spec-added", Schema.Struct({ digest: Digest })),
   entry(
     "receipt",
