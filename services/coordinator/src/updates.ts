@@ -119,7 +119,8 @@ export class Updates extends Context.Service<
           const lost = offered !== null && offered.file !== (yield* look)
           if (retryAt === 0 ? lost : (yield* now) >= retryAt) {
             retryAt = 0
-            yield* readAgain
+            // For all workers, so it goes on when the one who asked hangs up.
+            yield* Effect.uninterruptible(readAgain)
           }
           return offered !== null && offered.file === (yield* look) ? offered.update : null
         }),

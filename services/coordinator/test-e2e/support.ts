@@ -174,8 +174,11 @@ export const runCli = async <A>(env: Env, ...args: ReadonlyArray<string>): Promi
 }
 
 /** Starts `serve`, and returns once it listens. */
-export const serve = async (env: Env): Promise<{ server: ChildProcess; base: string }> => {
-  const server = spawn(process.execPath, [main, "serve"], {
+export const serve = async (
+  env: Env,
+  program = main,
+): Promise<{ server: ChildProcess; base: string }> => {
+  const server = spawn(process.execPath, [program, "serve"], {
     env,
     stdio: ["ignore", "pipe", "inherit"],
   })

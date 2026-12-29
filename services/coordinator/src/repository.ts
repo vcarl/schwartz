@@ -2,6 +2,8 @@
  * The node's git repository (SPEC §5.9): what makes it, who may push, git's server program behind
  * HTTP, and the signed update that the owner pushed. Nothing else on the node knows about git.
  */
+
+import { accessSync, constants } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { gunzip } from "node:zlib"
 import { RELEASE_REF } from "@schwartz/contracts"
@@ -23,6 +25,19 @@ const PUSH_BYTES = 512 * 1024 * 1024
 const READERS = 8
 const PUSHERS = 2
 const TIME_LIMIT = "10 minutes"
+/** For git to tidy up after a push that broke off. */
+const ENDING = "10 seconds"
+
+const HOOKS = join(import.meta.dirname, "../hooks")
+/** Git passes over a hook that it cannot run, and would then let any ref in. */
+const hookRuns = Effect.sync(() => {
+  try {
+    accessSync(join(HOOKS, "pre-receive"), constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+})
 
 const repositoryDir = Config.NonEmptyString("REPOSITORY_DIR")
 
@@ -40,7 +55,7 @@ const ENV = {
 /** These win over the repository's own configuration, and reach the programs that git starts. */
 const SETTINGS = Object.entries({
   // Only `pre-receive` is there, which decides what a push may write.
-  "core.hooksPath": join(import.meta.dirname, "../hooks"),
+  "core.hooksPath": HOOKS,
   "transfer.fsckObjects": "true",
   "receive.denyDeletes": "true",
   "receive.denyNonFastForwards": "true",
@@ -79,7 +94,7 @@ export const createRepository = Effect.fnUntraced(
   function* (from: string) {
     const fs = yield* FileSystem.FileSystem
     const dir = resolve(yield* repositoryDir)
-    // An empty directory will do, such as a new volume.
+    // An empty directory will do, but not a mount point, which nothing can be renamed to.
     if ((yield* fs.exists(dir)) && (yield* fs.readDirectory(dir)).length > 0)
       return yield* new OwnerError({ message: `${dir} already exists` })
     // Made next to it and then renamed, so that a try that fails leaves nothing.
@@ -259,6 +274,11 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
     Effect.gen(function* () {
       const dir = Option.getOrNull(yield* Config.option(repositoryDir))
       const running = { read: 0, push: 0 }
+      // What a node that was killed in mid-push left behind. No push takes an hour.
+      if (dir !== null)
+        yield* git([`--git-dir=${dir}`, "prune", "--expire=1.hour.ago"]).pipe(
+          Effect.catch((e) => Effect.logWarning(`the repository was not tidied: ${String(e)}`)),
+        )
 
       const serve = (request: HttpServerRequest.HttpServerRequest, path: string, service: string) =>
         Effect.gen(function* () {
@@ -271,6 +291,10 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
             return answer(401, "Pushing takes the node's push token, as the password.", {
               "www-authenticate": 'Basic realm="the push token, as the password"',
             })
+          if (pushing && !(yield* hookRuns)) {
+            yield* Effect.logError(`no push is taken: ${HOOKS}/pre-receive must be executable`)
+            return answer(500, "The node cannot check what is pushed. Its log says why.")
+          }
           const post = method === "POST"
           // The owner reads from the places for pushes too: strangers must not hold up a release.
           const kind = owner ? "push" : "read"
@@ -291,7 +315,11 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
           )
           const body = post && !pushing ? yield* readBody(request) : new Uint8Array()
           const allRead = yield* Deferred.make<void>()
-          const push = Stream.orDie(request.stream).pipe(
+          const breakOff = yield* Deferred.make<void>()
+          // Whatever goes wrong with it, git sees the end of its input.
+          const push = request.stream.pipe(
+            Stream.interruptWhen(Deferred.await(breakOff)),
+            Stream.catchCause(() => Stream.empty),
             Stream.ensuring(Deferred.succeed(allRead, undefined)),
           )
           const command = ChildProcess.make(
@@ -315,12 +343,21 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
           )
           // The process belongs to the request, and ends with it.
           const child = yield* command
+          // Git removes what it took in of a push only if it ends by itself, not on a signal. So its
+          // input ends first, and the signal comes only if that does not help.
+          const breakOffPush = Deferred.succeed(breakOff, undefined).pipe(
+            Effect.andThen(Effect.timeout(child.exitCode, ENDING)),
+            Effect.ignore,
+          )
           const over = yield* child.exitCode.pipe(
             Effect.timeout(TIME_LIMIT),
-            Effect.catch(() => Effect.ignore(child.kill())),
+            Effect.catch(() =>
+              Effect.andThen(pushing ? breakOffPush : Effect.void, Effect.ignore(child.kill())),
+            ),
             Effect.andThen(free),
             Effect.forkScoped,
           )
+          if (pushing) yield* Effect.addFinalizer(() => breakOffPush)
           // Some proxies stop passing on a request once its answer begins (SPEC §5.9).
           if (post && pushing) yield* Effect.race(Deferred.await(allRead), Fiber.await(over))
           const { status, headers: answered, body: output } = yield* cgiResponse(child.stdout)

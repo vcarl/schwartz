@@ -1,13 +1,18 @@
 /** The node's git repository (SPEC §5.9), over a real server and with real git clients. */
 import type { ChildProcess } from "node:child_process"
 import { execFile } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import {
+  chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { connect, type Socket } from "node:net"
@@ -259,6 +264,86 @@ describe("pushing", () => {
     socket.write("2\r\n00\r\n0\r\n\r\n")
     await expect.poll(() => answered, { timeout: 20_000 }).toContain("HTTP/1.1 200")
     socket.destroy()
+  })
+})
+
+describe("a push that does not end well", () => {
+  const objects = join(directory, "node.git/objects")
+  const incoming = () => readdirSync(objects).filter((name) => name.startsWith("tmp_objdir"))
+  /** Sends the first half of a push, and returns once git is writing it down. */
+  const halfAPush = async (token: string) => {
+    const { port } = new URL(base)
+    const line = `${await tip()} ${await git(source, "rev-parse", "HEAD")} refs/heads/main\0 report-status side-band-64k object-format=sha256`
+    const { stdout: pack } = await promisify(execFile)(
+      "sh",
+      ["-c", "git rev-parse HEAD^{tree}:big | git pack-objects --stdout -q"],
+      { cwd: source, env: gitEnv, encoding: "buffer", maxBuffer: 2 ** 26 },
+    )
+    const before = incoming().length
+    const socket = connect(Number(port), "127.0.0.1").on("error", () => {})
+    socket.write(
+      `POST /schwartz.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: Basic ${Buffer.from(`owner:${token}`).toString("base64")}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: ${line.length + 8 + pack.length}\r\n\r\n`,
+    )
+    socket.write(`${(line.length + 4).toString(16).padStart(4, "0")}${line}0000`)
+    socket.write(pack.subarray(0, pack.length / 2))
+    await expect.poll(() => incoming().length, { timeout: 20_000 }).toBeGreaterThan(before)
+    return socket
+  }
+
+  it("leaves nothing on the node when the client goes away, and frees its place", async () => {
+    writeFileSync(join(source, "big"), randomBytes(3_000_000))
+    await git(source, "add", "big")
+    await commit("big")
+    const token = await newToken()
+    for (let round = 0; round < 3; round++) {
+      const pushes = [await halfAPush(token), await halfAPush(token)]
+      for (const socket of pushes) socket.destroy()
+      await expect.poll(incoming, { timeout: 20_000 }).toEqual([])
+    }
+    await git(source, "push", "--quiet", as(token), "HEAD:refs/heads/main")
+    expect(incoming()).toEqual([])
+  })
+
+  it("is cleaned up at the next start if the node was killed, unless it may still run", async () => {
+    for (const [name, hours] of [
+      ["tmp_objdir-incoming-old", 2],
+      ["tmp_objdir-incoming-new", 0],
+    ] as const) {
+      mkdirSync(join(objects, name, "pack"), { recursive: true })
+      writeFileSync(join(objects, name, "pack/tmp_pack_x"), "x")
+      const at = new Date(Date.now() - hours * 3600_000)
+      utimesSync(join(objects, name), at, at)
+    }
+    const again = await serve(env)
+    const stopped = new Promise((resolve) => again.server.once("exit", resolve))
+    again.server.kill("SIGTERM")
+    await stopped
+    expect(incoming()).toEqual(["tmp_objdir-incoming-new"])
+    rmSync(join(objects, "tmp_objdir-incoming-new"), { recursive: true })
+  })
+
+  it("is refused when the coordinator's own hook could not run, which git would pass over", async () => {
+    // A copy, so that the checkout stays as it is.
+    const copy = join(directory, "coordinator")
+    const here = join(import.meta.dirname, "..")
+    for (const name of ["src", "hooks", "package.json"])
+      cpSync(join(here, name), join(copy, name), { recursive: true })
+    symlinkSync(join(here, "node_modules"), join(copy, "node_modules"))
+    chmodSync(join(copy, "hooks/pre-receive"), 0o644)
+    const token = await newToken()
+    const other = await serve(env, join(copy, "src/main.ts"))
+    try {
+      const to = `${other.base.replace("://", `://owner:${token}@`)}/schwartz.git`
+      const before = await git(directory, "ls-remote", url())
+      await expect(git(source, "push", to, "HEAD:refs/tags/v")).rejects.toThrow("500")
+      rmSync(join(copy, "hooks/pre-receive"))
+      await expect(git(source, "push", to, "HEAD:refs/tags/v")).rejects.toThrow("500")
+      expect(await git(directory, "ls-remote", url())).toBe(before)
+    } finally {
+      const stopped = new Promise((resolve) => other.server.once("exit", resolve))
+      other.server.kill("SIGTERM")
+      await stopped
+    }
   })
 })
 
