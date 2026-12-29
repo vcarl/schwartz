@@ -127,7 +127,9 @@ op document create ~/schwartz-release.key --title "schwartz release key"
 rm ~/schwartz-release.key
 ```
 
-Never copy it to the node. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
+With a password manager that only works in the browser or as an app, copy the whole file into a **secure note**, not into a password field: it has several lines, and all of them count. Then delete the file.
+
+Never copy it to the node, and never paste it into a web page other than your password manager, the node's console included. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
 
 **For each release:**
 
@@ -136,6 +138,20 @@ Never copy it to the node. Send each operator the words, or the public key itsel
 
    ```sh
    op document get "schwartz release key" | node tools/update/src/main.ts release node --key -
+   ```
+
+   From a secure note, copy its whole text and hand over the clipboard, then clear that. On a Mac:
+
+   ```sh
+   pbpaste | node tools/update/src/main.ts release node --key -
+   pbcopy < /dev/null
+   ```
+
+   Under WSL2, where Windows has the clipboard:
+
+   ```sh
+   powershell.exe -NoProfile -Command Get-Clipboard | node tools/update/src/main.ts release node --key -
+   powershell.exe -NoProfile -Command 'Set-Clipboard $null'
    ```
 
    `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does; if you mistype it, run the command again. It fails if the node does not offer the result.

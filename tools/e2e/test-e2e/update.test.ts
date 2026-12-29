@@ -631,6 +631,27 @@ describe("the owner's tool", () => {
     expect(await readdir(temporary)).toEqual([])
   })
 
+  it.each([
+    ["without its last newline", (pem: string) => pem.trimEnd()],
+    ["with the line endings of Windows", (pem: string) => pem.replaceAll("\n", "\r\n")],
+    ["with both", (pem: string) => pem.trimEnd().replaceAll("\n", "\r\n")],
+  ])("takes a key from stdin as a clipboard may hand it over: %s", async (how, change) => {
+    const repo = await repository(`pasted-${how.split(" ").at(-1)}`)
+    const key = await newKey(`pasted-${how.split(" ").at(-1)}`)
+    const args = [join(ROOT, "tools/update/src/main.ts"), "release", repo.node, "--key", "-"]
+    const release = spawn(process.execPath, args, {
+      cwd: repo.dir,
+      stdio: ["pipe", "ignore", "pipe"],
+    })
+    let said = ""
+    release.stderr.on("data", (d: Buffer) => {
+      said += d
+    })
+    release.stdin.end(change(await readFile(key.file, "utf8")))
+    expect(await new Promise((resolve) => release.once("close", resolve)), said).toBe(0)
+    expect((await offered())?.releaseKey).toBe(key.releaseKey)
+  })
+
   it("writes no key into a clone, and says when what it is given is none", async () => {
     const repo = await repository("careless")
     const inside = join(repo.dir, "release.key")
