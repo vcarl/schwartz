@@ -86,7 +86,7 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
   expect(verifyObject(publicKey, record)).toBe(true)
   await expect(cli("enroll", file(request), "--operator", "alice")).rejects.toThrow()
   expect(await cli("model", "add", file(model))).toEqual({ modelSpecDigest: digestOf(model) })
-  await cli("runtime", "add", FAKE_RUNTIME.artifactDigest)
+  await cli("runtime", "add", "fake", FAKE_RUNTIME.artifactDigest)
 
   // What only the owner may know, in words that appear nowhere else.
   const reference = "canary-of-the-owner"
@@ -137,6 +137,7 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
     jobId,
     state: "accepted",
     attempts: 1,
+    reason: null,
     receipts: [finalized.body],
     grades: [],
   })
@@ -161,15 +162,53 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
 
 it("`job add` warns when full-length answers would not fit in a result, and queues the job", async () => {
   const add = async (samples: number, maxTokens: number) => {
-    const model = { ...newModel(), maxTokens }
+    const model = { ...newModel(), contextSize: 2 * maxTokens }
     await cli("model", "add", file(model))
-    const { stdout, stderr } = await execCli(env, "job", "add", file(jobFor(model, { samples })))
+    const job = file(jobFor(model, { samples, maxTokens }))
+    const { stdout, stderr } = await execCli(env, "job", "add", job)
     expect(JSON.parse(stdout)).toEqual({ jobId: expect.any(String) })
     return stderr
   }
   // Two items: 2 x 6 x 65,536 x 160 bytes is 120 MiB; with 7 samples it is 140.
-  expect(await add(6, 65_536)).toBe("")
+  const fits = await add(6, 65_536)
+  expect(fits).not.toContain("MiB")
+  // The other warning: why it cannot start (SPEC §8.2).
+  expect(fits).toContain("cannot start yet: no worker holds this model")
   expect(await add(7, 65_536)).toContain("about 140 MiB, and the limit is 128 MiB")
+})
+
+it("takes a new address for a model without making a new model (SPEC §5.4)", async () => {
+  const model = newModel()
+  const worker = newWorker(node, model)
+  await cli("enroll", file(worker.enrollmentRequest(iso())), "--operator", "carol")
+  const from = (host: string) => [
+    { digest: model.weightsDigests[0], size: 1_234, url: `https://${host}/model.gguf` },
+  ]
+  const offered = async () => {
+    const asked = await send(worker, "models", { runtimeBuilds: [FAKE_RUNTIME.artifactDigest] })
+    return asked.body.models.filter((m: { modelSpec: object }) => digestOf(m.modelSpec) === digest)
+  }
+  const digest = digestOf(model)
+  for (const host of ["a.example", "b.example"]) {
+    const sources = file(from(host))
+    expect(await cli("model", "add", file(model), "--sources", sources)).toEqual({
+      modelSpecDigest: digest,
+    })
+    expect(await offered()).toEqual([{ modelSpec: model, weightsSources: from(host) }])
+  }
+  await cli("model", "add", file(model))
+  expect(await offered()).toEqual([{ modelSpec: model, weightsSources: from("b.example") }])
+  const others = file([{ ...from("a.example")[0], digest: "ab".repeat(32) }])
+  await expect(cli("model", "add", file(model), "--sources", others)).rejects.toThrow()
+})
+
+it("tells a worker from before the contracts changed to update, whatever it asks (SPEC §6.8)", async () => {
+  for (const kind of ["poll", "heartbeat", "enroll", "models"]) {
+    const response = await fetch(`${base}/v1/worker/${kind}`, { method: "POST", body: "{}" })
+    expect(response.status).toBe(403)
+    // Its `RequestRefused`, with a reason that it knows and answers with "Update the worker".
+    expect(await response.json()).toEqual({ _tag: "RequestRefused", reason: "bad-signature" })
+  }
 })
 
 it("refuses every request that is not signed by a key in good standing (SPEC §6.8)", async () => {
@@ -215,6 +254,8 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
     "runtime-build-added",
     "receipt",
     "model-spec-added",
+    "model-spec-added",
+    "worker-enrolled",
     "model-spec-added",
     "worker-enrolled",
     "key-revoked",

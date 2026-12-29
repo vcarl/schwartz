@@ -9,7 +9,6 @@ import {
   Purpose,
   Receipt,
   ReleaseRef,
-  Ticket,
   UsageCounts,
 } from "@schwartz/contracts"
 import {
@@ -21,10 +20,11 @@ import {
   UsageSummary,
   type WorkerSummary,
 } from "@schwartz/contracts/console"
-import { JobState, TicketState } from "@schwartz/db-schema"
+import { JobState, StoredTicket, TicketState } from "@schwartz/db-schema"
 import { type Cause, Context, Effect, Layer, Queue, Schedule, Schema, Stream } from "effect"
 import { SqlClient } from "effect/sql"
 import { liveSessions, sessionSha } from "./access.ts"
+import { reasonsFor } from "./matching.ts"
 import { iso, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -48,7 +48,7 @@ const WorkerView = Schema.Struct({
   drainedAt: Schema.NullOr(Time),
   drainedBy: Schema.NullOr(Schema.String),
   revokedAt: Schema.NullOr(Time),
-  ticket: Schema.NullOr(Ticket),
+  ticket: Schema.NullOr(StoredTicket),
   progress: Schema.NullOr(Schema.Int),
   leaseExpiresAt: Schema.NullOr(Time),
   accepted: Schema.Int,
@@ -127,7 +127,7 @@ const TicketView = Schema.Struct({
   operatorHandle: Schema.String,
   hardwareClass: Schema.String,
   attempt: Schema.Int,
-  ticket: Ticket,
+  ticket: StoredTicket,
   modelName: Schema.NullOr(Schema.String),
   state: TicketState,
   endedAt: Schema.NullOr(Time),
@@ -204,9 +204,11 @@ export const jobs = Effect.gen(function* () {
       (SELECT count(*) FROM job_items i WHERE i.job_id = j.id)::integer * j.samples AS executions
     FROM jobs j JOIN model_specs m ON m.digest = j.model_spec_digest
     ORDER BY j.queued_at DESC, j.id LIMIT ${NEWEST}`)
+  const reasons = yield* reasonsFor(rows.map((r) => r.jobId))
   return rows.map(
     ({ modelSpecDigest: digest, modelName: name, queuedAt, ...job }): JobSummary => ({
       ...job,
+      reason: reasons.get(job.jobId)?.text ?? null,
       model: { digest, name },
       queuedAt: queuedAt.toISOString(),
     }),

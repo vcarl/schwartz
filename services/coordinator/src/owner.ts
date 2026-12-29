@@ -10,7 +10,10 @@ import {
   Handle,
   LIMITS,
   ModelSpec,
+  RuntimeRef,
+  SourcedModel,
   verifyObject,
+  WeightsSources,
   workerIdOf,
 } from "@schwartz/contracts"
 import type { Role } from "@schwartz/contracts/console"
@@ -18,6 +21,7 @@ import { JobFile } from "@schwartz/contracts/job-file"
 import {
   GradeRow,
   JobRow,
+  ModelSpecRow,
   OperatorRow,
   ReceiptRow,
   UsageRecordRow,
@@ -27,6 +31,7 @@ import { Effect, FileSystem, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
 import { admitWorker, machineOf } from "./enrollment.ts"
 import { appendLog, requireLoggedKey } from "./log.ts"
+import { reasonsFor } from "./matching.ts"
 import { CoordinatorKey, configuredOrigin, iso, now, OwnerError } from "./node.ts"
 import { nonEmpty, rowsOf } from "./sql.ts"
 import { newToken, shaOf } from "./token.ts"
@@ -198,35 +203,56 @@ export const resetAccount = Effect.fnUntraced(function* (handle: string) {
   )
 })
 
-/** Adds a runtime build to the manifest. Adding it again changes nothing. */
-export const addRuntime = Effect.fnUntraced(function* (input: string) {
+/**
+ * Adds a runtime build to the manifest, for every model spec of its family (SPEC §4.5). Adding it
+ * again changes nothing, unless it corrects the family.
+ */
+export const addRuntime = Effect.fnUntraced(function* (familyInput: string, digestInput: string) {
   const sql = yield* SqlClient.SqlClient
-  const digest = yield* decodeStrict(Digest)(input)
+  const family = yield* decodeStrict(RuntimeRef.fields.family)(familyInput)
+  const digest = yield* decodeStrict(Digest)(digestInput)
   yield* sql.withTransaction(
     Effect.gen(function* () {
-      const added = yield* sql`INSERT INTO runtime_builds ${sql.insert({
+      const changed = yield* sql`INSERT INTO runtime_builds AS b ${sql.insert({
         digest,
+        family,
         addedAt: iso(yield* now),
-      })} ON CONFLICT DO NOTHING RETURNING digest`
-      if (added.length > 0) yield* appendLog({ type: "runtime-build-added", payload: { digest } })
+      })} ON CONFLICT (digest) DO UPDATE SET family = excluded.family
+        WHERE b.family IS DISTINCT FROM excluded.family RETURNING digest`
+      if (changed.length > 0)
+        yield* appendLog({ type: "runtime-build-added", payload: { digest, family } })
     }),
   )
-  return { digest }
+  return { digest, family }
 })
 
-/** Adding the same spec again changes nothing. */
-export const addModel = Effect.fnUntraced(function* (path: string) {
+/**
+ * `sourcesPath` holds the spec's download sources, a list of `{digest, size, url}` (SPEC §5.4).
+ * Adding a spec again changes nothing but its sources, and those only if they are given.
+ */
+export const addModel = Effect.fnUntraced(function* (
+  path: string,
+  sourcesPath: Option.Option<string> = Option.none(),
+) {
   const sql = yield* SqlClient.SqlClient
-  const spec = yield* readJson(ModelSpec, path)
-  const digest = digestOf(spec)
+  const modelSpec = yield* readJson(ModelSpec, path)
+  const weightsSources = Option.isNone(sourcesPath)
+    ? []
+    : yield* readJson(WeightsSources, sourcesPath.value)
+  yield* decodeStrict(SourcedModel)({ modelSpec, weightsSources })
+  const digest = digestOf(modelSpec)
+  const sources = JSON.stringify(weightsSources)
   yield* sql.withTransaction(
     Effect.gen(function* () {
       const added = yield* sql`INSERT INTO model_specs ${sql.insert({
         digest,
-        spec: JSON.stringify(spec),
+        spec: JSON.stringify(modelSpec),
+        sources,
         addedAt: iso(yield* now),
       })} ON CONFLICT DO NOTHING RETURNING digest`
       if (added.length > 0) yield* appendLog({ type: "model-spec-added", payload: { digest } })
+      else if (Option.isSome(sourcesPath))
+        yield* sql`UPDATE model_specs SET sources = ${sources} WHERE digest = ${digest}`
     }),
   )
   return { modelSpecDigest: digest }
@@ -246,13 +272,21 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
   }))
   if (inputs.some((i) => i.bytes.length > LIMITS.blobBytes))
     return yield* new OwnerError({ message: `an input is larger than ${LIMITS.blobBytes} bytes` })
-  const [model] = yield* sql<{ tokenLimit: number }>`
-    SELECT (spec->>'maxTokens')::integer AS token_limit
-    FROM model_specs WHERE digest = ${job.modelSpecDigest}`
+  const [model] = yield* rowsOf(ModelSpecRow)(
+    sql`SELECT * FROM model_specs WHERE digest = ${job.modelSpecDigest}`,
+  )
   if (model === undefined)
     return yield* new OwnerError({ message: `no model spec ${job.modelSpecDigest}` })
+  if (model.retired)
+    return yield* new OwnerError({
+      message: `model spec ${job.modelSpecDigest} is in an old format, which this node no longer runs: add the model again, and use the digest that prints`,
+    })
+  if (job.maxTokens >= model.spec.contextSize)
+    return yield* new OwnerError({
+      message: `maxTokens is ${job.maxTokens}, which leaves no room for a prompt in the model's context of ${model.spec.contextSize} tokens: it must be smaller`,
+    })
 
-  const tokens = job.items.length * job.samples * model.tokenLimit
+  const tokens = job.items.length * job.samples * job.maxTokens
   if (tokens * TYPICAL_BYTES_PER_TOKEN > LIMITS.resultBytes)
     yield* Effect.logWarning(
       `if every answer runs to the token limit, the result will not fit: ${tokens} tokens take ` +
@@ -264,7 +298,7 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
     concurrency: 16,
     discard: true,
   })
-  return yield* sql.withTransaction(
+  const { jobId } = yield* sql.withTransaction(
     Effect.gen(function* () {
       const id = randomUUID()
       const added = yield* sql`INSERT INTO jobs ${sql.insert({
@@ -277,7 +311,7 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
         release: JSON.stringify(job.release),
         requiresAttestation: job.requiresAttestation,
         samples: job.samples,
-        tokenLimit: model.tokenLimit,
+        tokenLimit: job.maxTokens,
         deadline: job.terms.deadline,
         serviceClass: job.terms.serviceClass,
         queuedAt: iso(yield* now),
@@ -303,6 +337,10 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
       return { jobId: id }
     }),
   )
+  const reason = (yield* reasonsFor([jobId])).get(jobId)
+  if (reason !== undefined && !reason.ready)
+    yield* Effect.logWarning(`job ${jobId} cannot start yet: ${reason.text}`)
+  return { jobId }
 })
 
 /** Puts a job that ran out of attempts back in the queue, with 5 more (SPEC §4.6). */
@@ -311,9 +349,13 @@ export const requeueJob = Effect.fnUntraced(function* (id: string) {
   const [job] = yield* rowsOf(JobRow)(
     sql`UPDATE jobs SET state = 'queued', queued_at = ${iso(yield* now)},
         attempt_limit = attempts + 5
-      WHERE id::text = ${id} AND state = 'abandoned' RETURNING *`,
+      WHERE id::text = ${id} AND state = 'abandoned'
+        AND NOT (SELECT retired FROM model_specs WHERE digest = model_spec_digest) RETURNING *`,
   )
-  if (job === undefined) return yield* new OwnerError({ message: `no stopped job ${id}` })
+  if (job === undefined)
+    return yield* new OwnerError({
+      message: `no stopped job ${id} that can run again: \`job show\` says how it stands`,
+    })
   return { jobId: job.id, state: job.state, attempts: job.attempts }
 })
 
@@ -333,6 +375,7 @@ const GradeOfItem = Schema.Struct({
 export const showJob = Effect.fnUntraced(function* (id: string) {
   const sql = yield* SqlClient.SqlClient
   const { state, attempts } = yield* jobOf(id)
+  const reason = (yield* reasonsFor([id])).get(id)?.text ?? null
   const receipts = yield* rowsOf(ReceiptRow)(
     sql`SELECT r.* FROM receipts r JOIN tickets t ON t.id = r.ticket_id
       WHERE t.job_id = ${id} ORDER BY t.attempt`,
@@ -345,7 +388,7 @@ export const showJob = Effect.fnUntraced(function* (id: string) {
       JOIN job_items i ON i.job_id = t.job_id AND i.input_digest = e.input_digest
       WHERE t.job_id = ${id} ORDER BY t.attempt, i.position, e.sample, g.scorer_digest`,
   )
-  return { jobId: id, state, attempts, receipts: receipts.map((r) => r.receipt), grades }
+  return { jobId: id, state, attempts, reason, receipts: receipts.map((r) => r.receipt), grades }
 })
 
 export const usageOf = Effect.fnUntraced(function* (id: string) {

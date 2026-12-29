@@ -108,7 +108,9 @@ const executionsCheck = ({ ticket, spec, inputs }: Expected) => {
       if (seen.has(cell)) return `execution ${i} repeats an input and sample`
       seen.add(cell)
       if (e.seed !== seed) return `execution ${i} does not have the ticket's seed`
-      if (e.requestDigest !== buildRequest(spec, input, seed).digest)
+      if (
+        e.requestDigest !== buildRequest(spec, input, { seed, maxTokens: ticket.maxTokens }).digest
+      )
         return `execution ${i} does not have the expected request digest`
       return undefined
     },
@@ -143,9 +145,9 @@ const telemetryProblem = (
   return undefined
 }
 
-export const boundsOf = (ticket: Ticket, spec: ModelSpec): ResultBounds => ({
+export const boundsOf = (ticket: Ticket): ResultBounds => ({
   executions: ticket.inputs.length * ticket.samples,
-  maxTokens: spec.maxTokens,
+  maxTokens: ticket.maxTokens,
 })
 
 /**
@@ -164,16 +166,13 @@ export const examine = Effect.fnUntraced(function* (
   let executionsProblem: string | undefined
   const privacy: Array<string> = []
   let telemetry: string | undefined
-  const read = yield* readResult(
-    bytes,
-    boundsOf(expected.ticket, expected.spec),
-    ({ execution, digest, index }) =>
-      Effect.sync(() => {
-        executions.push(summarize(execution, digest))
-        executionsProblem ??= check6.problemWith(execution, index)
-        if (privacy.length < 10) privacy.push(...executionPrivacyProblems(execution, index))
-        telemetry ??= telemetryProblem(execution, index)
-      }),
+  const read = yield* readResult(bytes, boundsOf(expected.ticket), ({ execution, digest, index }) =>
+    Effect.sync(() => {
+      executions.push(summarize(execution, digest))
+      executionsProblem ??= check6.problemWith(execution, index)
+      if (privacy.length < 10) privacy.push(...executionPrivacyProblems(execution, index))
+      telemetry ??= telemetryProblem(execution, index)
+    }),
   ).pipe(Effect.catch((e) => Effect.succeed({ reason: e.message })))
   if ("reason" in read) return { failure: { check: "body", reason: read.reason }, result: null }
 
@@ -199,7 +198,7 @@ const examineUpload = Effect.fnUntraced(function* (
 ) {
   const store = yield* ArtifactStore
   const spec = yield* modelSpecOf(ticket.modelSpecDigest)
-  const maxBytes = resultBytesLimit(boundsOf(ticket, spec))
+  const maxBytes = resultBytesLimit(boundsOf(ticket))
   const upload = yield* store.get(keys.incoming(envelope.ticketDigest), maxBytes).pipe(
     Effect.catchTags({
       ObjectNotFound: () => Effect.succeed("nothing was uploaded"),

@@ -78,7 +78,7 @@ beforeAll(async () => {
   node = key.keyId
   publicKey = key.publicKey
   await cli("migrate")
-  await cli("runtime", "add", FAKE_RUNTIME.artifactDigest)
+  await cli("runtime", "add", "fake", FAKE_RUNTIME.artifactDigest)
   ;({ server, base } = await serve(env))
 })
 afterAll(async () => {
@@ -825,7 +825,8 @@ describe("workers and work", () => {
     await query(`UPDATE jobs SET state = 'abandoned', attempts = 5 WHERE id = '${jobId}'`)
     expect((await owner.post(`jobs/${jobId}/requeue`)).status).toBe(204)
     const jobs = (await owner.get("jobs")).body
-    expect(jobs).toContainEqual(expect.objectContaining({ jobId, state: "queued" }))
+    const reason = "no worker holds this model"
+    expect(jobs).toContainEqual(expect.objectContaining({ jobId, state: "queued", reason }))
   })
 
   it("streams which view changed, to whom it concerns, until the session ends", async () => {

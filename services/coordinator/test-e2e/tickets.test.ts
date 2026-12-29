@@ -1,4 +1,5 @@
 /** Queue, leases and intake against Postgres and S3, on a test clock and with no sweep running. */
+import { randomUUID } from "node:crypto"
 import { mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -48,7 +49,7 @@ const Live = Layer.effectDiscard(
   Effect.gen(function* () {
     yield* (yield* ArtifactStore).createBucket
     yield* logCoordinatorKey
-    yield* addRuntime(FAKE_RUNTIME.artifactDigest)
+    yield* addRuntime(FAKE_RUNTIME.family, FAKE_RUNTIME.artifactDigest)
     yield* keepAlive
   }),
 ).pipe(
@@ -157,23 +158,137 @@ layer(Live)("tickets and intake", (it) => {
       yield* queued(model, { requiresAttestation: "apple" })
       expect(yield* poll(worker)).toBeNull()
 
-      const unlisted = { ...newModel(), runtimeBuilds: ["ab".repeat(32)] }
-      yield* addModel(file(unlisted))
-      yield* queued(unlisted)
-      const ad = worker.advertisement(iso(yield* now))
-      const claimAll = {
-        ...ad,
-        runtimeBuilds: ["ab".repeat(32)],
-        modelSpecs: [digestOf(unlisted)],
-      }
-      expect(yield* ticketFor(worker.workerId, claimAll)).toBeNull()
-
       yield* queued(model)
+      const ad = worker.advertisement(iso(yield* now))
+      // A build that is not registered, and one that is, for another family (SPEC §4.5).
+      const build = digestOf(`a build for ${worker.workerId}`)
+      const claims = { ...ad, runtimeBuilds: [build] }
+      expect(yield* ticketFor(worker.workerId, claims)).toBeNull()
+      yield* addRuntime("other", build)
+      expect(yield* ticketFor(worker.workerId, claims)).toBeNull()
       expect(
         yield* ticketFor(worker.workerId, { ...ad, availability: { status: "draining" } }),
       ).toBeNull()
       expect(yield* ticketFor(worker.workerId, { ...ad, modelSpecs: [] })).toBeNull()
       expect(yield* poll(worker)).not.toBeNull()
+    }),
+  )
+
+  it.effect("any registered build of the family will do, and the ticket names it (SPEC §4.5)", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(1, 1)
+      const [worker] = workers
+      if (worker === undefined) return
+      const build = digestOf(`a newer build for ${worker.workerId}`)
+      const ad = { ...worker.advertisement(iso(yield* now)), runtimeBuilds: [build] }
+      expect(yield* ticketFor(worker.workerId, ad)).toBeNull()
+      yield* addRuntime(model.runtimeFamily, build)
+      expect(yield* ticketFor(worker.workerId, ad)).toMatchObject({
+        runtimeBuild: build,
+        modelSpecDigest: digestOf(model),
+      })
+    }),
+  )
+
+  it.effect("the job sets the token limit, the ticket signs it and intake holds to it", () =>
+    Effect.gen(function* () {
+      const { model, workers } = yield* setup(2, 0)
+      yield* queued(model, { maxTokens: 6 })
+      yield* elapse(1)
+      const roomy = yield* queued(model, { maxTokens: 100 })
+      const { worker, ticket } = yield* leased(workers[0])
+      const second = yield* leased(workers[1])
+      expect([ticket.maxTokens, second.ticket.maxTokens]).toEqual([6, 100])
+      expect(ticket.modelSpecDigest).toBe(second.ticket.modelSpecDigest)
+
+      const at = iso(yield* now)
+      const cut = run(ticket, model, at)
+      expect(cut.executions.map((e) => e.finishReason)).toEqual(Array(4).fill("length"))
+      // Longer answers than the job allows, then answers to a request with another limit.
+      const long = { ...run({ ...ticket, maxTokens: 100 }, model, at), header: cut.header }
+      expect(yield* submit(worker, ticket, long)).toMatchObject({
+        failedCheck: "body",
+        reason: "execution 0: more than 6 tokens",
+      })
+      const short = run({ ...second.ticket, maxTokens: 6 }, model, at)
+      const header = { ...short.header, ticketDigest: second.digest }
+      expect(yield* submit(second.worker, second.ticket, { ...short, header })).toMatchObject({
+        failedCheck: "executions",
+        reason: "execution 0 does not have the expected request digest",
+      })
+      const [record] = yield* usageOf(roomy)
+      expect(record?.tokenLimit).toBe(100)
+    }),
+  )
+
+  it.effect("refuses a job whose token limit is not below the model's context (SPEC §5.4)", () =>
+    Effect.gen(function* () {
+      const { model } = yield* setup(0, 0)
+      const add = (maxTokens: number) => queued(model, { maxTokens })
+      expect(yield* Effect.flip(add(model.contextSize))).toMatchObject({
+        message: expect.stringContaining("must be smaller"),
+      })
+      yield* add(model.contextSize - 1)
+    }),
+  )
+
+  it.effect("says why a job waits, and never otherwise than matching decides (SPEC §8.2)", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient
+      yield* elapse(0)
+      const family = `family-${randomUUID().slice(0, 8)}`
+      const model = { ...newModel(), runtimeFamily: family }
+      const build = digestOf(family)
+      yield* addModel(file(model))
+      const jobId = yield* queued(model)
+      const says = Effect.map(showJob(jobId), (j) => j.reason)
+      const noBuild = `no worker has a registered build for its runtime family, ${family}`
+      expect(yield* says).toBe(noBuild)
+
+      const [a, b] = [yield* enrolled(model), yield* enrolled(model)]
+      /** Polls, so that the job would go to `w` if it could, and returns what the owner is told. */
+      const after = Effect.fnUntraced(function* (w: TestWorker, over: object = {}) {
+        const ad = { ...w.advertisement(iso(yield* now)), runtimeBuilds: [build], ...over }
+        const before = yield* ticketFor(w.workerId, ad)
+        expect(before).toBeNull()
+        return yield* says
+      })
+      expect(yield* after(a)).toBe(noBuild)
+      yield* addRuntime(family, build)
+      // Now it could: the reason says so before anyone polls.
+      expect(yield* says).toBe("waiting for a worker: 1 can take it")
+      expect(yield* after(a, { modelSpecs: [] })).toBe("no worker holds this model")
+      expect(yield* after(b, { runtimeBuilds: [FAKE_RUNTIME.artifactDigest] })).toBe(
+        `no worker that holds this model has a registered build for its runtime family, ${family}`,
+      )
+      const unavailable = "every worker that could take it is unavailable: "
+      const draining = { availability: { status: "draining" } }
+      expect(yield* after(a, draining)).toBe(`${unavailable}1 offline`)
+
+      yield* sql`UPDATE workers SET drained_at = now(), drained_by = operator_id
+        WHERE id = ${a.workerId}`
+      expect(yield* after(a)).toBe(`${unavailable}1 drained`)
+      yield* sql`UPDATE workers SET drained_at = NULL, drained_by = NULL WHERE id = ${a.workerId}`
+
+      const held = yield* ticketFor(b.workerId, {
+        ...b.advertisement(iso(yield* now)),
+        runtimeBuilds: [build],
+      })
+      expect(yield* says).toBeNull()
+      yield* release(b.workerId, digestOf(held), "no memory")
+      expect(yield* says).toBe("waiting for a worker: 1 can take it")
+      // Three polls without a word: it is switched off, whatever it said last (SPEC §8.2).
+      yield* elapse(90)
+      expect(yield* after(b)).toBe(
+        `${unavailable}1 offline, 1 in the pause after giving this job up or having it rejected`,
+      )
+      yield* revoke(b.workerId)
+      expect(yield* says).toBe(`${unavailable}1 offline`)
+
+      const apple = yield* queued(model, { requiresAttestation: "apple" })
+      expect((yield* showJob(apple)).reason).toBe(
+        "it needs a worker with apple attestation, and there is none",
+      )
     }),
   )
 
@@ -699,7 +814,7 @@ layer(Live)("tickets and intake", (it) => {
     Effect.gen(function* () {
       yield* Effect.forEach(
         Array.from({ length: 20 }, (_, i) => digestOf(`build ${i}`)),
-        addRuntime,
+        (digest) => addRuntime("other", digest),
         { concurrency: "unbounded" },
       )
       const sql = yield* SqlClient.SqlClient
