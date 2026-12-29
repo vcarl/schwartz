@@ -1,6 +1,5 @@
 /** docs/JOIN.md as data: the tests run what it says, so a wrong step fails them. */
 import { execFile } from "node:child_process"
-import { existsSync } from "node:fs"
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises"
 import { createServer as createHttps, type Server } from "node:https"
 import { join } from "node:path"
@@ -80,7 +79,6 @@ export const publishUpdate = async (
 ): Promise<{ readonly id: string; readonly commit: string; readonly releaseKey: string }> => {
   const tool = (...args: Array<string>) =>
     run(process.execPath, [join(ROOT, "tools/update/src/main.ts"), ...args], { cwd: repository })
-  if (!existsSync(keyFile)) await tool("keygen", keyFile)
   return JSON.parse((await tool("release", node, "--key", keyFile)).stdout)
 }
 

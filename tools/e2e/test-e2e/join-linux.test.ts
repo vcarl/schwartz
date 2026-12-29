@@ -132,7 +132,7 @@ describe("Linux on CPU", () => {
     scenario = started.scenario
     closeScenario = started.close
     const s = scenario
-    const releaseKey = join(scratch, "release.key")
+    const releaseKey = s.releaseKey.file
     const pushTo = await s.hostCode(ROOT)
     const { commit } = await publishUpdate(ROOT, releaseKey, pushTo)
 

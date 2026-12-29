@@ -11,7 +11,13 @@ import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { digestOf, type ModelSpec, workerIdOf } from "@schwartz/contracts"
+import {
+  digestOf,
+  exportPrivateKey,
+  generateKeyPair,
+  type ModelSpec,
+  workerIdOf,
+} from "@schwartz/contracts"
 import { FAKE_RUNTIME, fakeJobFile, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerDatabase } from "@schwartz/db-schema"
@@ -230,6 +236,8 @@ export interface Scenario {
    * address at which the owner pushes to it, push token included (README, The node's code).
    */
   hostCode(from: string): Promise<string>
+  /** The owner's release key, which the node knows the public half of. */
+  readonly releaseKey: { readonly file: string; readonly releaseKey: string }
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
   startVerifier(): Proc
@@ -269,8 +277,12 @@ export const startScenario = async (
       ? await forward(Number(process.env["SCHWARTZ_S3_PORT"] ?? "58083"))
       : undefined
     if (s3Forward !== undefined) stops.push(() => s3Forward.close())
+    const release = generateKeyPair()
+    const releaseKey = { file: join(dir, "release.key"), releaseKey: release.publicKey }
+    await writeFile(releaseKey.file, exportPrivateKey(release), { mode: 0o600 })
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      RELEASE_KEY: releaseKey.releaseKey,
       DATABASE_URL: pgUrl(database),
       S3_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
       S3_BUCKET: `e2e-${randomUUID()}`,
@@ -376,6 +388,8 @@ export const startScenario = async (
         await mkdir(home)
         const workerEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
           ...env,
+          // The node's setting, and by the same name the worker's pin, which it does not have yet.
+          RELEASE_KEY: "",
           COORDINATOR_URL: proxyUrl,
           COORDINATOR_PUBLIC_KEY: publicKey,
           // Relative, as an operator may well give it.
@@ -430,6 +444,7 @@ export const startScenario = async (
         return jobId
       },
       dir,
+      releaseKey,
       hostCode: async (from) => {
         await rm(join(dir, "node.git"), { recursive: true, force: true })
         await cli("repository", "create", from)

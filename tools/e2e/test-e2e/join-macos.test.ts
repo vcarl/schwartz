@@ -31,7 +31,7 @@ it.skipIf(!isMac)(
   async () => {
     const home = join(scratch, "home")
     await mkdir(home)
-    const key = join(scratch, "release.key")
+    const key = s.releaseKey.file
     const node = await s.hostCode(ROOT)
     const { commit, releaseKey } = await publishUpdate(ROOT, key, node)
     const env = {

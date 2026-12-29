@@ -145,6 +145,12 @@ const release = async (remote: string, keyFile: string, name: string) => {
     const missing = await git(["rev-list", "--max-count=1", commit, "^refs/node/main"], {
       cwd: bare,
     })
+    // Whoever has the push token can add commits there. The owner is the one to know theirs.
+    const others = await git(["rev-list", "--count", "refs/node/main", `^${commit}`], { cwd: bare })
+    if (others !== "0")
+      process.stderr.write(
+        `The node's main holds ${others} commit${others === "1" ? "" : "s"} that this release does not. That is right if you go back to an earlier version. If you did not push them, someone else has the push token: run \`repository token\` on the node.\n`,
+      )
     const code = missing === "" ? [] : [`${commit}:refs/heads/main`]
     await git(["push", "--quiet", "--atomic", url, ...code, `+${tree}:${RELEASE_REF}`], {
       cwd: bare,
@@ -159,7 +165,9 @@ const release = async (remote: string, keyFile: string, name: string) => {
       })
     ).text()
     if (!offered.includes(update.signature))
-      throw new Error("The release was pushed, but the node does not offer it. Its log says why.")
+      throw new Error(
+        "The release was pushed, but the node does not offer it. Its log says why. Is this key the node's RELEASE_KEY?",
+      )
     return { id, commitToCompare: commit.slice(0, 20), ...update }
   } finally {
     rmSync(work, { recursive: true, force: true })

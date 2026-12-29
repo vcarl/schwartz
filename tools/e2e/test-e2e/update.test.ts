@@ -94,6 +94,7 @@ const tool = async (cwd: string, ...args: Array<string>) =>
     (await run(process.execPath, [join(ROOT, "tools/update/src/main.ts"), ...args], { cwd }))
       .stdout,
   )
+/** A key that the node does not know. */
 const newKey = async (name: string): Promise<{ file: string; releaseKey: string }> => {
   const file = join(s.dir, `${name}.key`)
   return { file, ...(await tool(s.dir, "keygen", file)) }
@@ -247,7 +248,7 @@ const accepted = (jobId: string) =>
 describe("approve mode, the default", () => {
   it("shows what waits, runs none of it before it is approved, then updates", async () => {
     const repo = await repository("ours")
-    const key = await newKey("ours")
+    const key = s.releaseKey
     const alice = await machine("alice", repo)
     const service = alice.service()
 
@@ -302,7 +303,7 @@ describe("approve mode, the default", () => {
 
   it("offers nothing for approval that it could not show, or that is not plain files", async () => {
     const repo = await repository("shown")
-    const key = await newKey("shown")
+    const key = s.releaseKey
     const judy = await machine("judy", repo)
     await judy.ok("update", "trust", key.releaseKey)
     await repo.commit("fix a typo", { "flavor.sh": "# typo\n" })
@@ -332,9 +333,85 @@ describe("approve mode, the default", () => {
     expect(refused.stderr).toContain("plain files")
   })
 
+  it("shows every line of files that are renamed, copied, binary or made to run", async () => {
+    const repo = await repository("moved")
+    const lines = (what: string) => Array.from({ length: 30 }, (_, i) => `${what} line ${i}`)
+    const text = (what: string) => `${lines(what).join("\n")}\n`
+    await repo.commit("harmless", {
+      "sample.txt": text("moved"),
+      "model.txt": text("copied"),
+      "tool.sh": text("mode"),
+      "data.bin": "\0old\n",
+    })
+    const first = await publish(repo, s.releaseKey)
+    const uma = await machine("uma", repo)
+    await uma.ok("update", "trust", s.releaseKey.releaseKey)
+    await uma.ok("update", "show")
+    await uma.ok("update", "approve", first.id)
+    uma.service()
+    await uma.reaches("current", first.commit)
+
+    await repo.git("mv", "sample.txt", "apps/worker/extra.sh")
+    await repo.git("update-index", "--chmod=+x", "tool.sh")
+    await repo.commit("tidy up", {
+      "apps/worker/copy.sh": text("copied"),
+      "data.bin": `\0new\n${text("binary")}`,
+      // Copies are looked for among changed files.
+      "model.txt": `${text("copied")}more\n`,
+    })
+    await publish(repo, s.releaseKey)
+    const { stdout } = await uma.ok("update", "show")
+    for (const what of ["moved", "copied", "binary"])
+      for (const line of lines(what)) expect(stdout).toContain(`+${line}\n`)
+    expect(stdout).toMatch(/old mode 100644\nnew mode 100755/)
+    expect(stdout).toContain("apps/worker/extra.sh")
+    expect(stdout).not.toMatch(/similarity|Binary files/)
+  })
+
+  it("holds an approval to the key under which the update was read", async () => {
+    const repo = await repository("read-under")
+    const vera = await machine("vera", repo)
+    const next = await newKey("read-under")
+    await vera.ok("update", "trust", s.releaseKey.releaseKey)
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    const update = await publish(repo, s.releaseKey)
+    const slow = join(s.dir, "slow-git")
+    await mkdir(slow)
+    const real = (await run("sh", ["-c", "command -v git"])).stdout.trim()
+    await writeFile(
+      join(slow, "git"),
+      `#!/bin/sh\ncase "$*" in *--stat*) touch "$TEST_DATA/there"; while [ ! -e "$TEST_DATA/go" ]; do sleep 1; done ;; esac\nexec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    )
+    const showing = vera.commandWith({ PATH: `${slow}:${process.env["PATH"]}` }, "update", "show")
+    await waitFor("it to be shown", async () => existsSync(join(vera.data, "there")))
+    await vera.ok("update", "trust", next.releaseKey)
+    await writeFile(join(vera.data, "go"), "")
+    await showing
+    expect((await vera.command("update", "approve", update.id)).code).toBe(1)
+    expect(existsSync(join(vera.data, "update", next.releaseKey))).toBe(false)
+  })
+
+  it("says what to do when the worker's data cannot be copied before the trial", async () => {
+    const repo = await repository("spoiled")
+    const xena = await machine("xena", repo)
+    await xena.ok("update", "trust", s.releaseKey.releaseKey)
+    await repo.commit("second", { "flavor.sh": "# second\n" })
+    const update = await publish(repo, s.releaseKey)
+    await xena.ok("update", "show")
+    await xena.ok("update", "approve", update.id)
+    const spoiled = join(xena.home, "spoiled")
+    await mkdir(spoiled, { mode: 0o000 })
+    const service = xena.service()
+    await xena.reaches("failed", repo.first)
+    expect(service.log()).toContain("could not be copied")
+    expect(service.log()).toContain("join again")
+    await rmdir(spoiled)
+  })
+
   it("does not show, or take an approval for, more than a disk should have to hold", async () => {
     const repo = await repository("huge")
-    const key = await newKey("huge")
+    const key = s.releaseKey
     const mia = await machine("mia", repo)
     await mia.ok("update", "trust", key.releaseKey)
     // Small to send, but 320 MB as a diff.
@@ -353,7 +430,7 @@ describe("approve mode, the default", () => {
 
   it("keeps the old key and its limits if the new one cannot be saved", async () => {
     const repo = await repository("unsaved")
-    const [key, next] = [await newKey("unsaved"), await newKey("unsaved-next")]
+    const [key, next] = [s.releaseKey, await newKey("unsaved-next")]
     const nora = await machine("nora", repo)
     await nora.ok("update", "trust", key.releaseKey)
     await repo.commit("second", { "flavor.sh": "# second\n" })
@@ -370,7 +447,7 @@ describe("approve mode, the default", () => {
 
   it("installs nothing approved under an old key, wherever `trust` was stopped", async () => {
     const repo = await repository("stopped")
-    const [old, next] = [await newKey("stopped"), await newKey("stopped-next")]
+    const [old, next] = [s.releaseKey, await newKey("stopped-next")]
     const olga = await machine("olga", repo)
     await olga.ok("update", "trust", old.releaseKey)
     await repo.commit("second", { "flavor.sh": "# second\n" })
@@ -394,7 +471,7 @@ describe("approve mode, the default", () => {
     "keeps an approval that is given while another update is tried, which then %s",
     async (how) => {
       const repo = await repository(`during-${how}`)
-      const key = await newKey(`during-${how}`)
+      const key = s.releaseKey
       const pat = await machine(`pat-${how}`, repo)
       await pat.ok("update", "trust", key.releaseKey)
       await repo.commit("tried", {
@@ -420,7 +497,7 @@ fi
 
   it("keeps the newest time it has seen, and its worker, when its disk fails it", async () => {
     const repo = await repository("disk")
-    const key = await newKey("disk")
+    const key = s.releaseKey
     const kim = await machine("kim", repo)
     await kim.ok("update", "trust", key.releaseKey)
     await repo.commit("second", { "flavor.sh": "# second\n" })
@@ -454,7 +531,7 @@ fi
     "does not install an update in which one file takes another's place on this disk",
     async () => {
       const repo = await repository("collides")
-      const key = await newKey("collides")
+      const key = s.releaseKey
       const liam = await machine("liam", repo)
       await liam.ok("update", "trust", key.releaseKey)
       await writeFile(join(repo.dir, "other"), INSTALL.replace("installed", "smuggled"))
@@ -478,7 +555,7 @@ fi
 
   it("pins the key of the enrollment command once, and takes no mode from it", async () => {
     const repo = await repository("pins")
-    const [first, second] = [await newKey("pin-1"), await newKey("pin-2")]
+    const [first, second] = [s.releaseKey, await newKey("pin-2")]
     const bob = await machine("bob", repo)
     const enroll = (...more: Array<string>) =>
       bob.command(
@@ -511,7 +588,7 @@ describe("the node's repository (SPEC §5.9)", () => {
 
   it("gives code that is pushed but not released to nobody who did not ask for it", async () => {
     const repo = await repository("unreleased")
-    const key = await newKey("unreleased")
+    const key = s.releaseKey
     await publish(repo, key)
     const rita = await machine("rita", repo)
     await rita.ok("update", "trust", key.releaseKey)
@@ -540,7 +617,7 @@ describe("the node's repository (SPEC §5.9)", () => {
 
   it("offers no release that is damaged, or whose code cannot be cloned", async () => {
     const repo = await repository("damaged")
-    const key = await newKey("damaged")
+    const key = s.releaseKey
     await publish(repo, key)
     const good = (await offered()) as Update
     const bundle = await offeredBundle(good)
@@ -568,9 +645,26 @@ describe("the node's repository (SPEC §5.9)", () => {
 })
 
 describe("the owner's tool", () => {
+  it("offers nothing that another key signed, and warns of commits nobody expected", async () => {
+    const repo = await repository("stolen-token")
+    await publish(repo, s.releaseKey)
+    const thief = await newKey("stolen-token")
+    await repo.commit("the thief's", { "flavor.sh": "# thief\n" })
+    await expect(publish(repo, thief)).rejects.toThrow("RELEASE_KEY")
+    expect(await offered()).toBeNull()
+    const clone = join(s.dir, "stolen-token-clone")
+    await repo.git("clone", "--quiet", `${s.coordinatorUrl}/schwartz.git`, clone)
+    expect((await run("git", ["rev-parse", "HEAD"], { cwd: clone })).stdout.trim()).toBe(repo.first)
+
+    const main = join(ROOT, "tools/update/src/main.ts")
+    const args = [main, "release", repo.node, "--key", s.releaseKey.file, repo.first]
+    const { stderr } = await run(process.execPath, args, { cwd: repo.dir })
+    expect(stderr).toContain("holds 1 commit that this release does not")
+  })
+
   it("releases while anonymous readers hold all their places", async () => {
     const repo = await repository("crowded")
-    const key = await newKey("crowded")
+    const key = s.releaseKey
     const { port } = new URL(s.coordinatorUrl)
     // Each asks again when it is turned away, so that the places stay taken whoever came first.
     const sockets = new Set<Socket>()
@@ -603,7 +697,7 @@ describe("the owner's tool", () => {
 
   it("leaves nothing behind when it is interrupted", async () => {
     const repo = await repository("interrupted")
-    const key = await newKey("interrupted")
+    const key = s.releaseKey
     const temporary = join(s.dir, "owner-tmp")
     await mkdir(temporary)
     let asked = false
@@ -637,7 +731,7 @@ describe("the owner's tool", () => {
     ["with both", (pem: string) => pem.trimEnd().replaceAll("\n", "\r\n")],
   ])("takes a key from stdin as a clipboard may hand it over: %s", async (how, change) => {
     const repo = await repository(`pasted-${how.split(" ").at(-1)}`)
-    const key = await newKey(`pasted-${how.split(" ").at(-1)}`)
+    const key = s.releaseKey
     const args = [join(ROOT, "tools/update/src/main.ts"), "release", repo.node, "--key", "-"]
     const release = spawn(process.execPath, args, {
       cwd: repo.dir,
@@ -667,7 +761,7 @@ describe("the owner's tool", () => {
 describe("automatic mode", () => {
   /** A machine that takes what `key` signs. */
   const automatic = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv = {}) => {
-    const key = await newKey(name)
+    const key = s.releaseKey
     const it = await machine(name, repo, extra)
     await it.ok("update", "trust", key.releaseKey)
     await it.ok("update", "mode", "automatic")
@@ -729,8 +823,11 @@ fi
   it("refuses a wrong signature, another key, an older update and a changed bundle", async () => {
     const repo = await repository("refuses")
     let lies = false
+    let forged: Update | null = null
     const node = await inFront(async (response) => {
       const body = Buffer.from(await response.arrayBuffer())
+      if (forged !== null && response.url.endsWith("/update.json"))
+        return { status: 200, body: Buffer.from(JSON.stringify(forged)) }
       if (lies && response.url.endsWith(".bundle"))
         body[body.length - 30] = (body[body.length - 30] ?? 0) ^ 1
       return { status: response.status, body }
@@ -754,11 +851,17 @@ fi
       expect(await erin.ran()).toBe(ranBefore)
     }
     await repo.commit("third", { "flavor.sh": "# third\n" })
+    // The coordinator refuses to serve what the owner did not sign, so these come from a node that lies.
     const thief = await newKey("thief")
-    await refuses("another release key", () => publish(repo, thief))
+    const { signature: _, ...stolen } = (await offered()) as Update
+    forged = signObject(importPrivateKey(await readFile(thief.file, "utf8")), {
+      ...stolen,
+      signedAt: new Date().toISOString(),
+      releaseKey: thief.releaseKey,
+    })
+    await refuses("another release key", async () => undefined)
+    forged = null
 
-    // The node cannot rename the key: the coordinator refuses to serve what does not verify, so
-    // this one comes from a node that lies.
     const third = await publish(repo, erin.key, "HEAD~1")
     const signed = await offered()
     const lying = createServer((_req, res) =>
@@ -814,24 +917,79 @@ fi
     expect(service.log().split("other than plain files").length - 1).toBe(1)
   })
 
-  it("refuses the past of a version that was installed by hand", async () => {
-    const repo = await repository("by-hand")
-    const past = repo.first
-    repo.first = await repo.commit("second", { "flavor.sh": "# second\n" })
-    const frank = await automatic("frank", repo)
-    await publish(repo, frank.key, past)
-    const service = frank.service()
-    await waitFor("the refusal", async () => service.log().includes("older than what this machine"))
-    await frank.reaches("failed", repo.first)
-    expect(await frank.ran()).toBe(`installed ${repo.first}\n`)
-  })
+  it.each(["there", "gone", "of an unknown commit"])(
+    "goes back only if the operator approves it, with the first checkout %s",
+    async (checkout) => {
+      const name = checkout.split(" ").at(-1)
+      const repo = await repository(`by-hand-${name}`)
+      const past = repo.first
+      const git = join(repo.dir, ".git")
+      repo.first = await repo.commit("second", { "flavor.sh": "# second\n" })
+      if (checkout === "of an unknown commit") repo.first = ""
+      const frank = await automatic(`frank-${name}`, repo)
+      const update = await publish(repo, s.releaseKey, past)
+      if (checkout === "gone") await rename(git, `${git}.away`)
+      const service = frank.service()
+      await waitFor("it to wait", async () =>
+        service.log().includes("does not contain what this machine runs"),
+      )
+      await waitFor(
+        "it to say so to the node",
+        async () => (await frank.status())?.state === "waiting",
+      )
+      // Reading it does not make it a step forward, and it is asked once, not at every check.
+      expect((await frank.ok("update", "show")).stdout).toContain(
+        "does not contain what this machine runs",
+      )
+      await new Promise((r) => setTimeout(r, 4_000))
+      expect(await frank.ran()).toBe(`installed ${repo.first}\n`)
+      expect(service.log().split("exited 75").length - 1).toBeLessThanOrEqual(1)
+      await frank.ok("update", "approve", update.id)
+      await frank.reaches("current", past)
+    },
+  )
+
+  it.each([
+    ["build", "mode"],
+    ["trial", "mode"],
+    ["build", "trust"],
+    ["trial", "trust"],
+  ])(
+    "gives up an installation when, during its %s, the operator changes the %s",
+    async (when, what) => {
+      const repo = await repository(`gives-up-${when}-${what}`)
+      const wendy = await automatic(`wendy-${when}-${what}`, repo)
+      const next = await newKey(`gives-up-${when}-${what}`)
+      const wait = `touch "$TEST_DATA/there"; while [ ! -e "$TEST_DATA/go" ]; do sleep 1; done\n`
+      await repo.commit(
+        "second",
+        when === "build"
+          ? { "apps/worker/install.sh": `${INSTALL}${wait}` }
+          : { "flavor.sh": `if [ "$*" = "run --trial" ]; then\n${wait}fi\n` },
+      )
+      const service = wendy.service()
+      await publish(repo, s.releaseKey)
+      await waitFor(`the ${when}`, async () => existsSync(join(wendy.data, "there")))
+      await wendy.ok(
+        "update",
+        ...(what === "mode" ? ["mode", "approve"] : ["trust", next.releaseKey]),
+      )
+      await writeFile(join(wendy.data, "go"), "")
+      await waitFor("it to be given up", async () => service.log().includes("is not installed"))
+      await wendy.reaches(what === "mode" ? "waiting" : "refused", repo.first)
+      expect(service.log()).not.toContain("Updated to commit")
+      // Nothing of the old key counts under the new one.
+      if (what === "trust")
+        expect(existsSync(join(wendy.data, "update", next.releaseKey, "newest"))).toBe(false)
+    },
+  )
 
   it("follows a node to its fork, which shares no history and uses the other hash", async () => {
     const repo = await repository("upstream")
     const fork = await repository("fork", "sha256")
     await fork.commit("our own", { "flavor.sh": "# fork\n" })
     const grace = await machine("grace", repo)
-    const key = await newKey("fork")
+    const key = s.releaseKey
     await grace.ok("update", "trust", key.releaseKey)
     const service = grace.service()
     const update = await publish(fork, key)
