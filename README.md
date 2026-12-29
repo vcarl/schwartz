@@ -23,6 +23,7 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 | `PUBLIC_URL` | coordinator | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
 | `TRUSTED_PROXY` | coordinator | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
 | `CONSOLE_DIR` | coordinator | The console's build, `apps/console/dist`. Without it only the API is served. |
+| `UPDATE_DIR` | coordinator | The signed update for this node's workers: [Worker updates](#worker-updates). Without it, or while it is empty, the node offers none. |
 | `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
 | `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
 | `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
@@ -67,6 +68,25 @@ node services/coordinator/src/main.ts job show <jobId>                          
 - **Its sources** are a separate file, `[{"digest": "...", "size": 123, "url": "https://..."}]`, with at most one entry per weights file. To move a download, run `model add` again with the same spec and new sources: the model keeps its digest, and idle workers pick up the address within about 10 minutes, busy ones once they have no job. Without `--sources` the ones it has stay.
 - **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it.
 - If no worker can take a new job, `job add` warns and says why. The console's Jobs page and `job show` say the same for as long as it waits.
+
+### Worker updates
+
+Workers get their code from their node: whatever commit you sign, from this repository or your fork. Sign on a machine that is **not the node**. Whoever takes over the node can then neither change the code nor sign other code.
+
+```sh
+node tools/update/src/main.ts keygen ~/schwartz-release.key    # once
+node tools/update/src/main.ts sign --key ~/schwartz-release.key --out signed   # the commit you are on
+```
+
+`keygen` prints the public key and its twelve words. Send each operator the words, or the key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
+
+`sign` writes `update.json` and a `.bundle` with the commit and all its history. It sends nothing. Copy both into the node's `UPDATE_DIR`, the bundle first. No restart is needed: workers ask every 10 minutes. The bundle is public to anyone who can reach the node, so sign no commit with a secret anywhere in its history.
+
+- **Order:** update the node first, then sign the version for its workers. If the new version has other runtime builds, run `runtime add` for each: `schwartz-worker doctor` on an updated machine prints the digest.
+- **Partners approve** each update on their machine. The console's Machines page shows which ones wait, or undid an update. Before a change that old workers cannot follow, give them time: a machine that has not updated gets no work.
+- **Your own machines:** `schwartz-worker update mode automatic`, on the machine.
+- **To go back,** sign the earlier commit again: `sign --key ... --out ... <commit>`. Workers go by the time you signed, not by the commit. To make machines retry one that failed, sign it again too.
+- **Lost or stolen key:** make another, sign with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once: with the key and the node together, a thief can run code on every machine in automatic mode.
 
 ### Update a node
 

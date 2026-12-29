@@ -30,11 +30,18 @@ A virtual machine works too, with its GPUs passed through.
 
 ## Install
 
+The code comes from the node you join, which may run its own version. Put its address in the first line:
+
 ```sh
-git clone https://github.com/vcarl/schwartz.git
+curl -fo schwartz.bundle https://node.example.org/updates/source.bundle
+git clone schwartz.bundle schwartz
 cd schwartz
 sh apps/worker/install.sh
 ```
+
+If the first line answers `404`, the node offers no code of its own: ask its owner which version to use, usually `git clone https://github.com/vcarl/schwartz.git`.
+
+This is the one time that you run code nobody has checked for you. If you do not know the owner well, read it first, or install a version you trust and let the node's [update](#updates) bring you to theirs.
 
 This adds a `schwartz-worker` command to `~/.local/bin`. On Linux it builds a container image; with an NVIDIA GPU it downloads about 840 MB of llama.cpp and CUDA. On a Mac it downloads a small llama.cpp build and runs from this checkout, so keep the directory where it is.
 
@@ -57,7 +64,9 @@ On Linux with NVIDIA, the `gpu` line must name your GPUs. If it does not, `docke
 3. Run it on the machine. It runs `doctor` first, then shows six words.
 4. Compare them with the six words in the console. **Confirm only if they are the same, in the same order.** If they differ, someone else used your command: discard that machine and start again.
 
-The command then says that the machine is enrolled, and to which account it belongs. If it stops earlier, it says why and what to do; running it again never does harm.
+The command then says that the machine is enrolled, and to which account it belongs. If the node offers updates, it also shows twelve words: those of the owner's **release key**, which signs them. The key came from the node, so compare the words once with the owner, by phone or message. If they differ, stop: the node may have been taken over.
+
+If the command stops earlier, it says why and what to do; running it again never does harm.
 
 A Mac that joins this way is marked *unattested*, like every Linux machine. It means the node takes your word for what the machine runs. A job may require an attested machine; this one does not get those.
 
@@ -146,14 +155,32 @@ It runs while you are logged in. `caffeinate` keeps the Mac awake; a laptop with
 
 After a crash or a power cut the worker starts again, and continues the job it had if it is back within about a minute.
 
-## Pause, stop, update, leave
+## Updates
+
+The node's owner signs each new version of the worker with a key that the node itself does not have. This machine takes nothing else, and by default nothing that you have not approved.
+
+```sh
+schwartz-worker update                  # what this machine runs, and what waits
+schwartz-worker update show             # what the update changes: every commit and every line
+schwartz-worker update approve <id>     # install it after the current job
+```
+
+- **You are told** in the worker's log and in the console, beside the machine. None of the update's code runs before you approve it: `show` only fetches it, checks it and prints it.
+- **If you wait,** the machine keeps the version it has and keeps getting jobs. If the node one day stops accepting that version, the machine gets no work until you approve. Nothing is ever installed for that reason alone.
+- **Installing** builds the new version beside the old one, then tries it. If it does not come up within 5 minutes, or its build fails, everything goes back to how it was, the worker's data included, and `schwartz-worker update` says so. Your service starts the worker again, as set up above; without a service, start `schwartz-worker run` again yourself.
+- **Your own machines:** if you run the node too, `schwartz-worker update mode automatic` installs every signed update without asking, between two jobs. Then whoever holds the release key can run anything on the machine with your rights. `update mode approve` goes back. The node cannot change this setting.
+- **Another key:** if the owner changes the release key, they send you the new one. Run `schwartz-worker update trust <key>`, and compare the words it shows. Take a key only from the owner, by phone or message, **never from the console**: whoever takes over the node can write anything there. A machine that joined before the node offered updates needs this once too.
+
+What to look for in `show`: `apps/worker/install.sh`, `apps/worker/launcher.sh` and `apps/worker/Dockerfile` run on your machine while it installs. `pnpm-lock.yaml`, `apps/worker/image/` and the `FROM` line name, by hash, what they download. A change that removes a hash deserves a question.
+
+## Pause, stop, leave
 
 - **Pause:** press **Drain** for the machine in the console. It finishes its job and gets no new one until you resume it.
 - **Stop:** `systemctl --user stop schwartz-worker`, or on a Mac `launchctl bootout gui/$(id -u)/schwartz-worker`. A job in progress goes to another machine, so drain first if you can wait.
-- **Update:** `git pull`, `sh apps/worker/install.sh`, then `systemctl --user restart schwartz-worker`, or on a Mac `launchctl kickstart -k gui/$(id -u)/schwartz-worker`.
+- **Update by hand:** only a worker from before [updates](#updates) needs this. Get the code as under [Install](#install) into a new directory, run `sh apps/worker/install.sh` there, then `systemctl --user restart schwartz-worker`, or on a Mac `launchctl kickstart -k gui/$(id -u)/schwartz-worker`. Then run `schwartz-worker update trust <key>` with the key the node's owner sends you.
   If `doctor` or the worker then says that a model was chosen in an older format, choose it again: `schwartz-worker model list`, then `schwartz-worker model choose <name>`. Its files stay, so nothing is downloaded again. If it says that the node does not know this version of the worker, the node has to be updated first; tell its owner.
 - **Changed hardware:** a machine whose processor, memory or GPUs changed must join again. Press **Add machine** and run the new command. Its models stay.
-- **Leave:** revoke the machine in the console and stop the service. Then delete the service file, `~/.local/bin/schwartz-worker`, this checkout and the data, models included: `docker volume rm schwartz-worker` and `docker image rm schwartz-worker` on Linux (or `podman`), `~/.local/share/schwartz-worker` on a Mac.
+- **Leave:** revoke the machine in the console and stop the service. Then delete the service file, `~/.local/bin/schwartz-worker`, this checkout, `~/.local/share/schwartz-worker` and, on Linux, the data and the program: `docker volume rm schwartz-worker` and `docker image rm $(docker images --format '{{.Repository}}:{{.Tag}}' schwartz-worker)` (or `podman`). Models go with the data.
 
 ## What the worker can and cannot do
 
@@ -165,7 +192,8 @@ After a crash or a power cut the worker starts again, and continues the job it h
 - **What the node learns:** your IP address, the machine's processor, memory, GPUs and system version, which models it holds, how fast it is, and every answer it gives. Never your host name, user name or files: the worker refuses to send a result that contains them.
 - **What may become public:** nothing is published yet. Later, the node will publish its log of machines: your handle, and for each machine a short id and its hardware. Someone could recognize you from those together.
 - **What you can see:** every prompt and answer that passes through. You are not told which answers are right. Do not change them: every result is signed by your machine and tied to your account, and the node may run samples again elsewhere.
-- **What the node cannot do:** log in to your machine, run commands on it or read its files. It can stop giving it work.
+- **What the node cannot do:** log in to your machine, run commands on it, read its files or change its code. It can offer an update that the owner signed, and it can stop giving the machine work.
+- **What the node's owner can do:** write the next version of the worker. It installs with your user's rights, and on Linux as someone who may use Docker, which is as good as root. That is why you read an update before you approve it. A stolen release key is as good as the owner.
 
 ## When something is wrong
 
@@ -177,5 +205,7 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | `the hardware or the runtime's backend changed` | Join again, as above. If you changed nothing, a GPU is missing: `nvidia-smi` shows whether the driver sees it. |
 | `model spec ... withdrawn` | The model did not load, and the line says why. It is tried again later by itself. Out of memory is the usual reason: drop the model or close other programs. |
 | `these models get no work here` | The lines below it name each model and what to do. `doctor` lists the same. |
-| `The node refuses our requests (bad-signature). Update the worker` | The node was updated and this worker was not. Update it, as above. |
+| `The node refuses our requests (bad-signature). Update the worker` | The node was updated and this worker was not. `schwartz-worker update` shows what waits. |
+| `update ... failed on this machine and was undone` | The log above it says why. Tell the node's owner. `update approve <id>` tries it again. |
+| `signed with another release key`, `signature is wrong` or `older than` | The node offers something this machine will not take, and it keeps the version it has. Ask the owner, by phone or message, what happened. |
 | No jobs for a long time | Run `doctor`: it names every chosen model that cannot get work here, and why. In the console the machine should be `online`; it turns `offline` when the node has not heard from it for 90 seconds. If both are fine, there is no work for your models right now. |
