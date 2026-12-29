@@ -299,7 +299,7 @@ const cgiResponse = Effect.fnUntraced(function* <E>(output: Stream.Stream<Uint8A
 export const layerRepository = (pushed: Effect.Effect<void>) =>
   HttpRouter.use((router) =>
     Effect.gen(function* () {
-      const dir = Option.getOrNull(yield* Config.option(repositoryDir))
+      let dir = Option.getOrNull(yield* Config.option(repositoryDir))
       const running = { read: 0, push: 0 }
       // What a node that was killed in mid-push left behind. No push takes an hour.
       if (dir !== null)
@@ -307,7 +307,16 @@ export const layerRepository = (pushed: Effect.Effect<void>) =>
           Effect.catch((e) => Effect.logWarning(`the repository was not tidied: ${String(e)}`)),
         )
       // By now a release that is on offer has set it.
-      if (dir !== null) yield* stopFollowingMain(dir)
+      if (dir !== null)
+        yield* stopFollowingMain(dir).pipe(
+          Effect.catch((e) => {
+            // The workers' jobs do not depend on it.
+            dir = null
+            return Effect.logError(
+              `the repository is not served until the node is started again, because a push could choose what a clone gets: ${String(e)}`,
+            )
+          }),
+        )
 
       const serve = (request: HttpServerRequest.HttpServerRequest, path: string, service: string) =>
         Effect.gen(function* () {
