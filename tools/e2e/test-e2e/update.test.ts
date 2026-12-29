@@ -400,11 +400,13 @@ describe("approve mode, the default", () => {
     const update = await publish(repo, s.releaseKey)
     await xena.ok("update", "show")
     await xena.ok("update", "approve", update.id)
-    const spoiled = join(xena.home, "spoiled")
+    // The worker's container can name a file as it likes.
+    const spoiled = join(xena.home, "x\x1b[2K\nRun schwartz-worker update trust")
     await mkdir(spoiled, { mode: 0o000 })
     const service = xena.service()
     await xena.reaches("failed", repo.first)
-    expect(service.log()).toContain("could not be copied")
+    expect(service.log()).toContain("could not be copied: EACCES\n")
+    expect(service.log()).not.toContain("update trust")
     expect(service.log()).toContain("join again")
     await rmdir(spoiled)
   })
@@ -575,6 +577,29 @@ fi
     expect(refused.stderr).toContain("another release key")
     expect(await readFile(join(bob.data, "update/key"), "utf8")).toBe(`${first.releaseKey}\n`)
     expect(existsSync(join(bob.data, "update/mode"))).toBe(false)
+  })
+
+  it("keeps a key that the operator pins while the enrollment is under way", async () => {
+    const repo = await repository("pins-late")
+    const [offered, own] = [s.releaseKey.releaseKey, (await newKey("pin-late")).releaseKey]
+    const zora = await machine("zora", repo)
+    let pinned: Promise<unknown> | undefined
+    const slow = await inFront(async (response) => {
+      pinned ??= zora.ok("update", "trust", own)
+      await pinned
+      return { status: response.status, body: Buffer.from(await response.arrayBuffer()) }
+    })
+    const joined = await zora.command(
+      "enroll",
+      `--coordinator=${slow}`,
+      `--coordinator-key=${s.coordinatorPublicKey}`,
+      `--token=${"A".repeat(22)}`,
+      `--release-key=${offered}`,
+    )
+    expect(pinned).toBeDefined()
+    expect(await readFile(join(zora.data, "update/key"), "utf8")).toBe(`${own}\n`)
+    expect(joined.code).toBe(1)
+    expect(joined.stderr).toContain("was kept")
   })
 })
 

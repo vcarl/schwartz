@@ -346,18 +346,18 @@ const forLauncher = Effect.gen(function* () {
   if (name === "home") {
     const home = path("WORKER_HOME")
     yield* lockHome(home)
-    if (first === "save") {
-      try {
-        return saveHome(home)
-      } catch (e) {
-        // The command tells this from a home that another worker uses.
-        say(`The worker's data could not be copied: ${e instanceof Error ? e.message : e}`)
-        process.exitCode = 2
-        return
-      }
+    try {
+      if (first === "save") return saveHome(home)
+      if (first === "restore") return restoreHome(home)
+      return forgetHome(home)
+    } catch (e) {
+      // Only the code: the message names files, and the worker's container chooses their names.
+      const code = (e as NodeJS.ErrnoException).code ?? "unknown error"
+      say(`The worker's data could not be copied: ${code}`)
+      // The command tells this from a home that another worker uses.
+      process.exitCode = first === "save" ? 2 : 1
+      return
     }
-    if (first === "restore") return restoreHome(home)
-    return forgetHome(home)
   }
   if (name === "restart") return askRestart(path("WORKER_HOME"), first ?? "")
   const { coordinatorUrl } = savedNode()
