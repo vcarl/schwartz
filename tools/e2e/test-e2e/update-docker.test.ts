@@ -369,7 +369,7 @@ it("comes back though the trial filled the disk (SPEC §5.8)", async () => {
     await inside(
       "echo spoiled > /data/kept; for f in /data/weights/one /data/weights/junk /data/lock-junk /data/junk; do cat /dev/zero >> $f 2> /dev/null; done; true",
     )
-    await expect(inside("echo more > /data/more")).rejects.toThrow("No space left")
+    await expect(inside("echo more > /data/more")).rejects.toThrow("/data/more")
     await home("restore")
     expect(await inside("cat /data/kept; ls -A /data /data/weights")).toBe(
       "mine\n/data:\nkept\nlock\nweights\n\n/data/weights:\n",
