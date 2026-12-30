@@ -10,7 +10,7 @@ import { describe, expect, it, onTestFinished } from "vitest"
 import { ROOT, spawnCommand, waitFor } from "../src/harness.ts"
 import { guideBlock } from "../src/join-guide.ts"
 import {
-  machine,
+  automatic,
   newKey,
   offered,
   offeredBundle,
@@ -35,9 +35,7 @@ describe("the node's repository (SPEC §5.9)", () => {
     const repo = await repository("unreleased")
     const key = s.releaseKey
     await publish(repo, key)
-    const rita = await machine("rita", repo)
-    await rita.ok("update", "trust", key.releaseKey)
-    await rita.ok("update", "mode", "automatic")
+    const rita = await automatic("rita", repo)
     const service = rita.service()
     await rita.reaches("current", repo.first)
 
@@ -296,6 +294,28 @@ describe("the owner's tool", () => {
     release.stdin.end(change(await readFile(key.file, "utf8")))
     expect(await new Promise((resolve) => release.once("close", resolve)), said).toBe(0)
     expect((await offered())?.releaseKey).toBe(key.releaseKey)
+  })
+
+  it("says what a release does not bring to Linux workers (SPEC §5.8)", async () => {
+    const repo = await repository("by-hand")
+    const releases = async () => {
+      const args = [join(ROOT, "tools/update/src/main.ts"), "release", repo.node]
+      const { stderr } = await run(process.execPath, [...args, "--key", s.releaseKey.file], {
+        cwd: repo.dir,
+      })
+      return stderr
+    }
+    await releases()
+    await repo.commit("program", { "flavor.sh": "# second\n" })
+    expect(await releases()).not.toMatch(/by hand/)
+    await repo.commit("command", { "apps/worker/launcher.sh": "# changed\n" })
+    const changed = await releases()
+    expect(changed).toContain("  apps/worker/launcher.sh\n")
+    expect(changed).toContain("raise the number")
+    await repo.commit("number", { "apps/worker/host": "2\n" })
+    expect(await releases()).toContain("went from 1 to 2")
+    await repo.commit("no number", { "apps/worker/host": "two\n" })
+    await expect(releases()).rejects.toThrow("Nothing was released")
   })
 
   it("writes no key into a clone, and says when what it is given is none", async () => {

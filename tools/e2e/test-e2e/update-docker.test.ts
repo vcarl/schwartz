@@ -1,12 +1,12 @@
 /**
- * Worker updates on Linux (SPEC §5.6, §5.8): the Docker branch of launcher.sh, with real containers, a
- * real volume and images. What it calls `schwartz-worker` gets a name of this run's own on the way to
- * Docker, so it meets no worker that is installed here. The versions are small layers over the real
- * worker with the fake runtime; join-linux builds the real image.
+ * Worker updates on Linux (SPEC §5.6, §5.8): the real install.sh, launcher.sh and Dockerfile, with real
+ * containers, a real volume and images. What they call `schwartz-worker` gets a name of this run's own on
+ * the way to Docker, so it meets no worker that is installed here. Of the worker only the runtime is fake.
  */
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { workerIdOf } from "@schwartz/contracts"
@@ -20,48 +20,47 @@ import {
   startScenario,
   waitFor,
 } from "../src/harness.ts"
-import { docker, publishUpdate, writeContext } from "../src/join-guide.ts"
+import { docker, ownersCopy, publishUpdate, writeContext } from "../src/join-guide.ts"
 import { jobState, updateStatus } from "../src/queries.ts"
 
 const run = promisify(execFile)
 const NAME = `schwartz-e2e-${randomUUID().slice(0, 8)}`
-const BASE = `${NAME}-base`
 
-/** Docker, but for the name. */
+/** Docker, but for the name and the runtime. */
 const ENGINE = `#!/bin/sh
 for each in "$@"; do
   shift
-  set -- "$@" "$(printf %s "$each" | sed 's/schwartz-worker/${NAME}/g')"
+  set -- "$@" "$(printf %s "$each" | sed 's/schwartz-worker/${NAME}/g; s/^RUNTIME=llamacpp$/RUNTIME=fake/')"
 done
+PATH=$REAL_PATH
 [ "$1 $2" = 'image ls' ] || exec docker "$@"
 docker "$@" | sed 's/${NAME}/schwartz-worker/g'
 `
-/** Builds a version's image and writes the command, as the real one does. */
-const INSTALL = `#!/bin/sh
-set -eu
-here=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
-command=\${SCHWARTZ_COMMAND:-$TEST_DIR/bin/schwartz-worker}
-tag="\${SCHWARTZ_UPDATE:+:$(printf %.12s "\${SCHWARTZ_UPDATE:-}")}"
-docker build --quiet --tag "${NAME}$tag" "$here/image" >&2
-{
-  echo '#!/bin/sh'
-  echo "self='$TEST_DIR/bin/schwartz-worker' data='$TEST_DIR/data' root='$here' node=''"
-  echo "commit='$SCHWARTZ_COMMIT' update='\${SCHWARTZ_UPDATE:-}' repo='$SCHWARTZ_REPO'"
-  echo "engine='$TEST_DIR/engine' gpus='' image='schwartz-worker$tag' variant='' path='$PATH'"
-  cat "$here/apps/worker/launcher.sh"
-} > "$command.tmp"
-chmod 755 "$command.tmp"
-mv "$command.tmp" "$command"
+/** This may run on a Mac, whose Docker runs Linux on the same processor. */
+const UNAME = `#!/bin/sh
+case "$1" in -m) echo ${process.arch === "arm64" ? "aarch64" : "x86_64"} ;; *) echo Linux ;; esac
 `
-const WORKS = `exec node /app/apps/worker/src/main.ts "$@"\n`
-/** Its trial ruins the data but for the copy and the locks, then does `end`. */
-const BROKEN = (end: string) =>
-  `case "$*" in 'run --trial')
-  find /data -type f ! -path '*before-update*' ! -name '*lock*' -exec sh -c 'for f; do echo spoiled > "$f"; done' _ {} +
-  rm -f /data/kept && touch /data/added && echo "the trial spoiled the data" >&2
-  ${end} ;;
-esac
-${WORKS}`
+const MAIN = "apps/worker/src/main.ts"
+/** Its trial ruins the data in every way it can, tries the same on the copy, then does `end`. */
+const BROKEN = (end: string) => `import fs from "node:fs"
+if (process.argv.slice(2).join(" ") === "run --trial") {
+  const attempt = (what: () => void) => {
+    try { what() } catch (e) { process.stderr.write("refused: " + (e as { code?: string }).code + "\\n") }
+  }
+  for (const each of fs.readdirSync("/data", { recursive: true, withFileTypes: true }))
+    if (each.isFile()) attempt(() => fs.writeFileSync(each.parentPath + "/" + each.name, "spoiled".repeat(999)))
+  attempt(() => fs.writeFileSync("/data/before-update/machine-key.pem", "spoiled"))
+  attempt(() => fs.renameSync("/data/before-update", "/data/gone"))
+  attempt(() => fs.writeFileSync("/data/lock", "spoiled".repeat(999)))
+  attempt(() => fs.unlinkSync("/data/kept"))
+  fs.mkdirSync("/data/closed/deep", { recursive: true })
+  fs.chmodSync("/data/closed/deep", 0)
+  fs.chmodSync("/data/closed", 0)
+  fs.chmodSync("/data", 0)
+  process.stderr.write("the trial spoiled the data\\n")
+  ${end}
+}
+`
 
 let s: Scenario
 let close: (() => Promise<void>) | undefined
@@ -70,6 +69,7 @@ let repo: string
 let pushTo: string
 let first: string
 let env: NodeJS.ProcessEnv
+let hostIp: string
 let workerId: string
 let service: { stop: () => Promise<void>; log: () => string } | undefined
 
@@ -92,10 +92,13 @@ const commit = async (message: string, files: Readonly<Record<string, string>>) 
   }
   await git("commit", "--quiet", "-m", message)
 }
+/** This checkout's program, with something in front of it. */
+const program = async (front = "") => front + (await readFile(join(ROOT, MAIN), "utf8"))
 const release = () => publishUpdate(repo, s.releaseKey.file, pushTo)
 
+const finished = async (proc: Proc) => ({ code: await proc.exited, stderr: proc.stderr() })
 const command = async (...args: Array<string>) => {
-  const proc = spawnCommand(join(dir, "bin/schwartz-worker"), args, env)
+  const proc = spawnCommand(join(dir, "home/.local/bin/schwartz-worker"), args, env)
   const code = await proc.exited
   if (code !== 0) throw new Error(`${args.join(" ")}: ${code}\n${proc.stderr()}`)
   return proc
@@ -107,7 +110,7 @@ const startService = () => {
   let stopping = false
   const loop = (async () => {
     while (!stopping) {
-      current = spawnCommand(join(dir, "bin/schwartz-worker"), ["run"], env)
+      current = spawnCommand(join(dir, "home/.local/bin/schwartz-worker"), ["run"], env)
       const { stderr } = current
       const code = await current.exited
       log += `${stderr()}exited ${code}\n`
@@ -141,7 +144,7 @@ const works = async (reference: string) => {
 /** Every file of the worker's data with its digest, but for locks and the restart mark. */
 const data = () =>
   docker(
-    ...["run", "--rm", "--volume", `${NAME}:/data:ro`, "--entrypoint", "sh", BASE, "-c"],
+    ...["run", "--rm", "--volume", `${NAME}:/data:ro`, "--entrypoint", "sh", NAME, "-c"],
     "cd /data && find . -type f ! -name '*lock*' ! -name restart -exec sha256sum {} + | sort",
   )
 const lines = async (...args: Array<string>) =>
@@ -157,54 +160,44 @@ beforeAll(async () => {
     leaseSeconds: 60,
   }))
   dir = join(s.dir, "machine")
-  repo = join(s.dir, "code")
-  await mkdir(join(dir, "bin"), { recursive: true })
-  await mkdir(join(dir, "data"))
-  await writeFile(join(dir, "engine"), ENGINE)
-  await chmod(join(dir, "engine"), 0o755)
+  for (const each of ["bin", "home"]) await mkdir(join(dir, each), { recursive: true })
+  for (const [name, text] of Object.entries({ docker: ENGINE, uname: UNAME }))
+    await writeFile(join(dir, "bin", name), text, { mode: 0o755 })
+
+  repo = await ownersCopy(join(s.dir, "code"), s.releaseKey.releaseKey)
   // The label gets the name too: uninstalling a worker on this machine deletes all that has the real one.
   const dockerfile = await readFile(join(ROOT, "apps/worker/Dockerfile"), "utf8")
   const renamed = dockerfile.replace("\nLABEL schwartz-worker=", `\nLABEL ${NAME}=`)
   expect(renamed).not.toBe(dockerfile)
-  await writeFile(join(s.dir, "Dockerfile"), renamed)
-  await docker(
-    ...["build", "--file", join(s.dir, "Dockerfile"), "--target", "app", "--tag", BASE, ROOT],
-  )
-
-  await mkdir(join(repo, "apps/worker"), { recursive: true })
-  await git("init", "--quiet")
-  const node = `http://${await containerHostIp()}:${new URL(s.origin).port}`
-  await commit("first", {
-    "apps/worker/launcher.sh": await readFile(join(ROOT, "apps/worker/launcher.sh"), "utf8"),
-    "apps/worker/install.sh": INSTALL,
-    "apps/worker/release.pub": `${s.releaseKey.releaseKey}\n`,
-    "image/Dockerfile": `FROM ${BASE}
-ENV RUNTIME=fake WORKER_HOME=/data COORDINATOR_URL=${node} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}
-RUN install -d -o node -g node -m 700 /data
-COPY entry.sh /entry.sh
-VOLUME /data
-USER node
-ENTRYPOINT ["sh", "/entry.sh"]
-`,
-    "image/entry.sh": WORKS,
-  })
+  await commit("first", { "apps/worker/Dockerfile": renamed })
   first = await git("rev-parse", "HEAD")
   pushTo = await s.hostCode(repo)
 
+  hostIp = await containerHostIp()
   env = {
     ...process.env,
-    TEST_DIR: dir,
+    HOME: join(dir, "home"),
+    REAL_PATH: process.env["PATH"],
+    PATH: `${join(dir, "bin")}:${process.env["PATH"]}`,
     ALLOW_HTTP: "1",
     POLL_SECONDS: "1",
     UPDATE_SECONDS: "1",
   }
-  await run("sh", [join(repo, "apps/worker/install.sh")], {
-    env: { ...env, SCHWARTZ_COMMIT: first, SCHWARTZ_REPO: join(repo, ".git") },
+  const { code, stderr } = await finished(
+    spawnCommand("sh", [join(repo, "apps/worker/install.sh")], env),
+  )
+  expect(code, stderr).toBe(0)
+  // What the console's command would bring. Every version's image is made from this one, and has it too.
+  const context = join(s.dir, "node-address")
+  await writeContext(context, {
+    Dockerfile: `FROM ${NAME}\nENV COORDINATOR_URL=http://${hostIp}:${new URL(s.origin).port} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}\n`,
   })
+  await docker("build", "--quiet", "--tag", NAME, context)
+  // The node of these tests is at a private address.
+  await command("network", "allow", hostIp)
   const request = JSON.parse((await command("init")).stdout()) as { machineKeyId: string }
   await s.enroll(request, "op-docker")
   workerId = workerIdOf(request.machineKeyId)
-  await command("update", "trust", s.releaseKey.releaseKey)
 }, 900_000)
 
 afterAll(async () => {
@@ -216,21 +209,62 @@ afterAll(async () => {
   await quiet("volume", "rm", NAME)
   for (const id of new Set(await quiet("image", "ls", "-q", "--filter", `label=${NAME}`)))
     await quiet("image", "rm", "-f", id)
-  await quiet("image", "rm", BASE)
+  await quiet("network", "rm", NAME)
   await close?.()
 }, 120_000)
 
-it("runs the worker with a limit on processes and none on memory (SPEC §5.6)", async () => {
+/** The container of the worker itself. */
+const running = async () => {
+  for (const id of await lines("ps", "-q", "--filter", `volume=${NAME}`)) return id
+  throw new Error(`no worker runs\n${service?.log()}`)
+}
+
+it("runs the worker with fixed limits, a limit on processes and none on memory (SPEC §5.6)", async () => {
   service = startService()
   await works("before")
-  const [id] = await lines("ps", "-q", "--filter", `ancestor=${NAME}`)
   expect(
     await docker(
       ...["inspect", "--format"],
-      "{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.ReadonlyRootfs}}",
-      id ?? "",
+      "{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}} {{.Config.User}}",
+      await running(),
     ),
-  ).toBe("2048 0 true\n")
+  ).toBe("2048 0 true [ALL] [] 1000:1000\n")
+})
+
+it("keeps the worker's container out of private networks, whatever runs in it (SPEC §5.6)", async () => {
+  // One connection, as any program may make it: also bound to the interface, where routing rules fail.
+  const tries = `use Socket; my ($a, $p, $if) = @ARGV; $SIG{ALRM} = sub { print "timeout"; exit }; alarm 10;
+socket(my $s, PF_INET, SOCK_STREAM, 0) or die; !$if or setsockopt($s, SOL_SOCKET, 25, "$if\\0") or die;
+print connect($s, sockaddr_in($p, inet_aton($a))) ? "reached" : "$!"`
+  const reach = async (...args: Array<string>) =>
+    docker("exec", await running(), "perl", "-e", tries, ...args)
+  const gateway = (
+    await docker("network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}", NAME)
+  ).trim()
+  // The node's port is open at the first address, and at the gateway too on Linux.
+  const { port } = new URL(s.origin)
+  expect(await reach(hostIp, port)).toBe("reached")
+  for (const address of [gateway, "192.168.1.1", "10.0.0.1", "169.254.169.254", "100.64.0.1"]) {
+    if (address === hostIp) continue
+    expect(await reach(address, port), address).toBe("No route to host")
+    expect(await reach(address, port, "eth0"), address).toBe("No route to host")
+  }
+  // `forbid` counts at once.
+  await command("network", "forbid", hostIp)
+  expect(await reach(hostIp, port)).toBe("No route to host")
+  await waitFor("the worker to say so", async () =>
+    service?.log().includes(`schwartz-worker network allow ${hostIp}`),
+  )
+  await command("network", "allow", hostIp)
+  expect(await reach(hostIp, port)).toBe("reached")
+})
+
+it("does not go on without its guard, and starts again with one (SPEC §5.6)", async () => {
+  const before = await running()
+  await docker("stop", `${NAME}-guard`)
+  await waitFor("the worker to end", async () => service?.log().includes("exited "))
+  await works("with-a-new-guard")
+  expect(await running()).not.toBe(before)
 })
 
 it("shows first what can run here, then the rest, and leaves nothing out (SPEC §5.8)", async () => {
@@ -245,28 +279,27 @@ it("shows first what can run here, then the rest, and leaves nothing out (SPEC �
   await commit("many places", {
     ...Object.fromEntries([...above, ...below].map((f) => [f, `text of ${f}\n`])),
     ...Object.fromEntries([...read, ...odd].map((f) => [f, evil])),
-    "image/entry.sh": BROKEN("exit 1"),
+    [MAIN]: await program(BROKEN("process.exit(1)")),
   })
   await release()
   const text = (await command("update", "show")).stdout()
-  const order = ["\n==== WHAT CAN RUN ON THIS MACHINE ====\n", "\n==== THE REST ====\n"]
+  const order = ["\n==== WHAT CAN RUN IN THE WORKER'S CONTAINER ====\n", "\n==== THE REST ====\n"]
   const [list = "", runs = "", rest = "", ...more] = text.split(new RegExp(order.join("|")))
   expect(more).toEqual([])
   const headers = (part: string) =>
     [...part.matchAll(/^diff --git "?a\/(\S+?)"? /gm)].map((m) => m[1])
   expect(headers(list)).toEqual([])
-  expect(headers(runs).sort()).toEqual([...above, ...read, ...oddly, "image/entry.sh"].sort())
+  expect(headers(runs).sort()).toEqual([...above, ...read, ...oddly, MAIN].sort())
   expect(headers(rest).sort()).toEqual([...below].sort())
-  for (const file of [...above, ...read, ...oddly, ...below, "image/entry.sh"])
-    expect(list).toContain(file)
+  for (const file of [...above, ...read, ...oddly, ...below, MAIN]) expect(list).toContain(file)
   for (const file of above) expect(runs).toContain(`+text of ${file}\n`)
   for (const file of below) expect(rest).toContain(`+text of ${file}\n`)
 })
 
 it.each([
-  ["ends", "exit 1", "300"],
+  ["ends", "process.exit(1)", "300"],
   // Docker's own stop cannot end it, only its removal.
-  ["hangs", "trap '' TERM; while :; do sleep 1; done", "10"],
+  ["hangs", "process.on('SIGTERM', () => {}); await new Promise((r) => setTimeout(r, 1e9))", "10"],
 ])(
   "goes back to the version it had, with its data, when the trial %s (SPEC §5.8)",
   async (how, end, seconds) => {
@@ -274,12 +307,12 @@ it.each([
     env["TRIAL_SECONDS"] = seconds
     await docker(
       ...["run", "--rm", "--user", "node", "--volume", `${NAME}:/data`, "--entrypoint", "sh"],
-      ...[BASE, "-c", "echo mine > /data/kept"],
+      ...[NAME, "-c", "echo mine > /data/kept"],
     )
     const before = await data()
     expect(before).toContain("./kept\n")
 
-    await commit(`broken: ${how}`, { "image/entry.sh": `# ${how}\n${BROKEN(end)}` })
+    await commit(`broken: ${how}`, { [MAIN]: await program(`// ${how}\n${BROKEN(end)}`) })
     const update = await release()
     await command("update", "show")
     await command("update", "approve", update.id.slice(0, 12))
@@ -291,17 +324,20 @@ it.each([
     if (how === "ends") expect(service.log()).toContain("the trial spoiled the data")
     else expect(service.log()).toContain("It took too long.")
     expect(service.log()).toContain("did not work on this machine and was undone")
+    expect(service.log()).toContain("refused: EROFS")
+    expect(service.log()).toContain("refused: EBUSY")
     expect(await lines("ps", "-aq", "--filter", `name=${NAME}-trial`)).toEqual([])
     expect(await data()).toBe(before)
     // The same worker, with the same key, on the image it had.
     await works(`after-${how}`)
-    expect(await lines("ps", "-q", "--filter", `ancestor=${NAME}`)).toHaveLength(1)
+    expect(await lines("ps", "-q", "--filter", `volume=${NAME}`)).toHaveLength(1)
   },
   400_000,
 )
 
 it("removes what older versions and builds left behind, and nothing else (SPEC §5.8)", async () => {
   delete env["TRIAL_SECONDS"]
+  const script = await readFile(join(env["HOME"] ?? "", ".local/bin/schwartz-worker"), "utf8")
   await service?.stop()
   service = startService()
   const build = async (lines: string) => {
@@ -310,21 +346,39 @@ it("removes what older versions and builds left behind, and nothing else (SPEC �
     return (await docker("build", "--quiet", context)).trim()
   }
   // Every stage of the Dockerfile hands its label on.
-  const ours = await build(`FROM ${BASE}\nENV A=1\n`)
+  const ours = await build(`FROM ${NAME}\nENV A=1\n`)
   const others = await build(`FROM scratch\nLABEL other-${NAME}=\n`)
   // Somebody's own image on top of ours keeps its tag.
   await docker("tag", NAME, `${NAME}-mine:1`)
 
   const updates = []
   for (const name of ["second", "third"]) {
-    await commit(name, { "image/entry.sh": `# ${name}\n${WORKS}` })
+    await commit(name, {
+      [MAIN]: await program(`// ${name}\n`),
+      // Runs nowhere: neither here nor while the image is built.
+      "apps/worker/install.sh": `touch '${dir}/pwned'\n`,
+      "apps/worker/Dockerfile": `FROM scratch\n# ${name}\n`,
+      ".pnpmfile.cjs": `require("node:fs").writeFileSync("/version/app/pwned", "${name}")\n`,
+    })
     const update = await release()
     updates.push(update)
     await command("update", "show")
     await command("update", "approve", update.id.slice(0, 12))
     await reaches("current", update.commit)
   }
-  expect(await tags()).toEqual(updates.map(tag).sort())
+  // The one that was installed by hand stays: the others are made from it, and the guard runs from it.
+  expect(await tags()).toEqual([`${NAME}:latest`, ...updates.map(tag)].sort())
+  expect(await readFile(join(env["HOME"] ?? "", ".local/bin/schwartz-worker"), "utf8")).toBe(script)
+  expect(existsSync(join(dir, "pwned"))).toBe(false)
+  expect(
+    await docker(
+      "exec",
+      await running(),
+      "sh",
+      "-c",
+      "ls -A /version/app | grep pwned || echo none",
+    ),
+  ).toBe("none\n")
   const exists = (image: string) =>
     docker("image", "inspect", image).then(
       () => true,

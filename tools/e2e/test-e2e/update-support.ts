@@ -1,7 +1,8 @@
 /**
  * Worker updates (SPEC §4.16, §5.8): the real coordinator, signing tool, worker and `schwartz-worker`
  * command, over small repositories made here. Their install.sh is a stand-in that puts the real
- * launcher.sh around this checkout's worker, with a line of its own; join-linux builds a real one.
+ * launcher.sh around this checkout's worker, with a line of its own; join-linux builds a real one. In
+ * approve mode the machines are like a Mac, without containers; in automatic mode they are like Linux.
  */
 import { execFile } from "node:child_process"
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises"
@@ -46,11 +47,40 @@ echo "installed $SCHWARTZ_COMMIT" >> "$TEST_DATA/ran"
   echo '#!/bin/sh'
   echo "self='$TEST_BIN/schwartz-worker' data='$TEST_DATA' root='${ROOT}' node='${process.execPath}'"
   echo "commit='$SCHWARTZ_COMMIT' update='\${SCHWARTZ_UPDATE:-}' repo='$SCHWARTZ_REPO'"
-  echo "engine='' gpus='' image='' variant='' path='$PATH'"
+  echo "engine='\${TEST_ENGINE:-}' gpus='' image='schwartz-worker' variant='' path='$PATH' host='1'"
   cat "$here/flavor.sh" '${ROOT}apps/worker/launcher.sh'
 } > "$command.tmp"
 chmod 755 "$command.tmp"
 mv "$command.tmp" "$command"
+`
+
+/**
+ * Stands in for Docker, so that the way of Linux is tried without it: an image is a directory with the
+ * update's files, and a container a process here, over which `flavor.sh` of its version has the say, as
+ * it has on a Mac over the command. `build.sh` is what the build runs into. update-docker.test.ts has
+ * the real one.
+ */
+const ENGINE = `#!/bin/sh
+images="$TEST_DATA/images"
+case "$1 $2" in
+  'container inspect') [ ! -e "$TEST_DATA/guard" ] || echo true ;;
+  'image inspect') [ -d "$images/$3" ] ;;
+  'image rm') rm -rf "\${images:?}/\${3:?}" ;;
+  'rm --force') rm -rf "\${images:?}/building" ;;
+  'commit '*) mv "$images/building" "$images/$3" ;;
+  'run --detach') touch "$TEST_DATA/guard" ;;
+  'run '*)
+    case "$*" in *schwartz-worker-build*)
+      mkdir -p "$images/building" && tar -xf - -C "$images/building"
+      [ ! -e "$images/building/build.sh" ] || exec sh "$images/building/build.sh"
+      exit ;;
+    esac
+    image=''
+    while case "$1" in */src/main.ts) false ;; esac; do image=$1; shift; done
+    shift
+    [ ! -e "$images/$image/flavor.sh" ] || . "$images/$image/flavor.sh"
+    exec '${process.execPath}' '${ROOT}apps/worker/src/main.ts' "$@" ;;
+esac
 `
 
 /** A repository for the owner to release from, and the node's, made from it. */
@@ -85,6 +115,7 @@ export const repository = async (name: string, format = "sha1") => {
   const first = await commit("first", {
     "apps/worker/install.sh": INSTALL,
     "apps/worker/release.pub": `${s.releaseKey.releaseKey}\n`,
+    "apps/worker/host": "1\n",
     "flavor.sh": "",
   })
   return { dir, git, commit, first, node: await s.hostCode(dir) }
@@ -261,10 +292,12 @@ export const machine = async (name: string, repo: Repository, extra: NodeJS.Proc
 export const accepted = (jobId: string) =>
   waitFor("the job to be accepted", async () => (await jobState(s, jobId)).state === "accepted")
 
-/** A machine that takes what `key` signs. */
+/** A machine that takes what `key` signs. Only Linux can (SPEC §4.16). */
 export const automatic = async (name: string, repo: Repository, extra: NodeJS.ProcessEnv = {}) => {
   const key = s.releaseKey
-  const it = await machine(name, repo, extra)
+  const engine = join(s.dir, "engine")
+  await writeFile(engine, ENGINE, { mode: 0o755 })
+  const it = await machine(name, repo, { TEST_ENGINE: engine, ...extra })
   await it.ok("update", "trust", key.releaseKey)
   await it.ok("update", "mode", "automatic")
   return { ...it, key }
