@@ -8,6 +8,7 @@ import { existsSync } from "node:fs"
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { generateKeyPair } from "@schwartz/contracts"
@@ -97,7 +98,11 @@ describe("install.sh", () => {
     await writeFile(file, `${other}\n`)
     const second = await it.install()
     expect(await it.pin()).toBe(`${key}\n`)
-    expect(second.out).toContain(`schwartz-worker update trust ${other}`)
+    // Nobody knows yet which of the two is wrong, so it hands out no command, and no next step.
+    expect(second.code).toBe(1)
+    for (const both of [key, other]) expect(second.out).toContain(both)
+    expect(second.out).toMatch(/by phone or message/)
+    expect(second.out).not.toMatch(/update trust|Next:|To run this version/)
 
     await writeFile(file, "not a key\n")
     expect((await it.install()).code).toBe(1)
@@ -192,23 +197,62 @@ describe("schwartz-worker join", () => {
     expect(await readdir(dir)).not.toContain("pwned")
   })
 
-  it("does not leave a second line for the shell", async () => {
-    const it = await machine("Linux", docker)
+  // The person's own shell, in a terminal, with `join` started from it. What `join` leaves in the
+  // terminal's input when it ends, however it ends, that shell would run.
+  const HARMFUL = "touch pwned\n"
+  it.each([
+    ["a second line", `${COMMAND}\n${HARMFUL}`],
+    ["Ctrl-C", `\x03\n${HARMFUL}`],
+    ["Ctrl-C twice", `\x03\x03\n${HARMFUL}`],
+    ["Ctrl-D", `\x04${HARMFUL}`],
+    ["Ctrl-Z", `\x1a\n${HARMFUL}`],
+    ["Ctrl-\\", `\x1c\n${HARMFUL}`],
+    ["the command, then Ctrl-C", `${COMMAND}\n\x03\n${HARMFUL}`],
+    ["a line that comes late", `\x03\n`, HARMFUL],
+    ["a paste during a check that fails", HARMFUL],
+  ])("leaves nothing of a paste for the shell: %s", async (what, pasted, late = "") => {
+    const failing = what.includes("fails")
+    const it = await machine(
+      "Linux",
+      failing ? { docker: `case "$*" in "run "*) sleep 1; exit 1 ;; esac` } : docker,
+    )
     await it.install()
-    // `script` gives it a terminal, as the person has one. Its arguments differ between systems.
+    const shell = "/bin/bash --norc --noprofile -i"
+    // `cat`: on a Mac `script` takes no socket, which is what Node.js would give it.
     const terminal =
-      process.platform === "darwin" ? "script -q /dev/null sh go" : "script -qec 'sh go' /dev/null"
-    // What reads the terminal after `join`, as the person's shell would.
-    await writeFile(
-      join(it.dir, "go"),
-      `'${it.command}' join\nstty -icanon min 0 time 5\nprintf 'left:%s:\\n' "$(cat)"\n`,
-    )
-    const { out } = await it.sh(
-      `(sleep 1; printf '%s\\ntouch pwned\\n' '${COMMAND}'; sleep 3) | ${terminal}`,
-    )
-    expect(out).toContain("left::")
-    expect(await it.calls()).toContain(" enroll ")
-  }, 20_000)
+      process.platform === "darwin"
+        ? `script -q /dev/null ${shell}`
+        : `script -qec '${shell}' /dev/null`
+    const child = spawn("/bin/sh", ["-c", `cat | ${terminal}`], {
+      cwd: it.dir,
+      env: { HOME: it.home, PATH: `${it.bin}:/usr/bin:/bin:/usr/sbin:/sbin` },
+      detached: true,
+    })
+    let out = ""
+    child.stdout.on("data", (d: Buffer) => {
+      out += d
+    })
+    const shows = async (text: () => boolean | Promise<boolean>) =>
+      expect.poll(text, { timeout: 20_000, interval: 50, message: out }).toBe(true)
+    try {
+      await shows(() => /bash-[\d.]+[$#] $/.test(out))
+      child.stdin.write(`'${it.command}' join; echo it-"ended"\n`)
+      await shows(async () =>
+        failing ? (await it.calls()).includes("doctor --joining") : out.includes("\r\n> "),
+      )
+      child.stdin.write(pasted)
+      // Longer than the pauses that a terminal's paste has by itself.
+      if (late !== "") await new Promise((r) => setTimeout(r, 500))
+      child.stdin.write(late)
+      await shows(() => out.includes("it-ended") || existsSync(join(it.dir, "pwned")))
+      // The shell reads on now, and runs what is left. This comes after it.
+      child.stdin.write('echo shell-"done"\n')
+      await shows(() => out.includes("shell-done"))
+      expect(await readdir(it.dir)).not.toContain("pwned")
+    } finally {
+      if (child.pid !== undefined) process.kill(-child.pid, "SIGHUP")
+    }
+  })
 
   it("refuses a command that names another key than the code", async () => {
     const it = await machine("Linux", docker)
@@ -331,7 +375,7 @@ describe("schwartz-worker uninstall", () => {
     // By our own names: an operator may have named the same image, or one built on it.
     const removed = (await it.calls()).split("\n").filter((c) => c.startsWith("docker image rm"))
     expect(removed).toContain("docker image rm schwartz-worker:latest")
-    expect(removed.join("\n")).not.toMatch(/mine|my\/| -f|--force/)
+    expect(removed.join("\n")).not.toMatch(/mine|my\/|node| -f|--force/)
     expect(await it.calls()).not.toContain("volume rm")
     // It did not make the checkout, and does not delete it.
     expect(existsSync(it.root)).toBe(true)
@@ -352,5 +396,24 @@ describe("schwartz-worker uninstall", () => {
     expect((await it.worker("uninstall", "yes\n")).code).toBe(1)
     expect(existsSync(it.command)).toBe(true)
     expect(await it.calls()).not.toMatch(/volume rm|image rm/)
+  })
+
+  it.skipIf(process.platform !== "darwin")("asks the lock on the data on a Mac", async () => {
+    const it = await installed()
+    await writeFile(join(it.bin, "uname"), "#!/bin/sh\necho Darwin\n")
+    await writeFile(join(it.bin, "launchctl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+    const script = await readFile(it.command, "utf8")
+    await writeFile(it.command, script.replace("engine='docker'", "engine=''"))
+    await mkdir(join(it.data, "home"))
+    const worker = new DatabaseSync(join(it.data, "home/lock"))
+    worker.exec("BEGIN EXCLUSIVE")
+    const refused = await it.worker("uninstall", "yes\n")
+    expect(refused.code, refused.out).toBe(1)
+    expect(refused.out).toContain("still runs")
+    expect(existsSync(it.command)).toBe(true)
+    worker.close()
+    const done = await it.worker("uninstall", "yes\n")
+    expect(done.code, done.out).toBe(0)
+    expect(existsSync(it.data)).toBe(false)
   })
 })

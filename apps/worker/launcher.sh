@@ -517,27 +517,33 @@ join() {
     fail "The words above are not those of the key this machine trusts: you set another while it was joining, and yours was kept. To see its words: schwartz-worker update"
 }
 
-# Reads what else was typed or pasted, so that it does not reach the shell when this ends.
+# Reads what else was typed or pasted, so that it does not reach the shell when this ends. Meanwhile a
+# pasted Ctrl-C is a character like any other. It ends at a pause of a second (SPEC §4.3).
 drain() {
   [ -t 0 ] || return 0
+  trap '' TERM INT HUP QUIT TSTP
   modes=$(stty -g)
-  trap 'stty "$modes"; exit 1' TERM INT HUP
-  # `read` ends at a pause of 0.3 seconds.
-  stty -icanon -echo min 0 time 3 && cat > /dev/null
+  stty -icanon -echo -isig min 0 time 10 && cat > /dev/null || true
   stty "$modes"
-  trap - TERM INT HUP
+  end_on_signals
+}
+# Through EXIT, which drains. Ctrl-Z would hand the terminal to the shell, so it does nothing.
+end_on_signals() {
+  trap 'exit 130' TERM INT HUP QUIT
+  trap '' TSTP
 }
 
 # Joins the node, step by step. The console's command is data here: no shell sees what was copied from
 # a page (SPEC §4.3).
 guide() {
+  trap drain EXIT
+  end_on_signals
   # A container would take what was typed ahead.
   call '' rw doctor --joining < /dev/null || fail "
 This machine cannot join yet. Do what is said above, then run this again."
   say "This machine can run the worker."
   printf '\nOpen your node in a browser, press "Add machine", and paste the command it shows here:\n> ' >&2
   IFS= read -r line || [ -n "$line" ] || fail "Nothing was pasted."
-  drain
   LC_ALL=C
   line=$(printf %s "$line" | tr -d '\r' | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')
   case $line in
