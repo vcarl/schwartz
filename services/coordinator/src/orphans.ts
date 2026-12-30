@@ -10,15 +10,15 @@ const KEEP_MS = 7 * 24 * 3600 * 1_000
  * Deletes each upload that is 7 days old at `at` and whose ticket ended without an accepted result.
  * Such a ticket never becomes live or accepted again, so nothing that starts meanwhile can need it.
  * An upload that it knows no ended ticket for, it keeps: losing a result is worse than garbage.
- * ponytail: goes through every upload each time, those of accepted results too, a thousand at once.
+ * ponytail: goes through every upload each time, those of accepted results too.
  */
-export const deleteOrphans = Effect.fnUntraced(function* (at: number) {
+export const deleteOrphans = Effect.fnUntraced(function* (at: number, pageSize = 1_000) {
   const sql = yield* SqlClient.SqlClient
   const store = yield* ArtifactStore
   let after = ""
   let deleted = 0
   while (true) {
-    const page = yield* store.list(INCOMING, after)
+    const page = yield* store.list(INCOMING, after, pageSize)
     const last = page.at(-1)?.key ?? ""
     // Every page has to lead further. A name that is not ours could be escaped, and lead back.
     if (last <= after) break

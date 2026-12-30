@@ -1,5 +1,5 @@
 /** The CLI contract and the worker API, against real processes and the raw bytes they send. */
-import type { ChildProcess } from "node:child_process"
+import { type ChildProcess, spawn } from "node:child_process"
 import { mkdtempSync, readFileSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -245,6 +245,24 @@ it("refuses every request that is not signed by a key in good standing (SPEC §6
   await cli("revoke", worker.workerId)
   await expect(cli("revoke", worker.workerId)).rejects.toThrow()
   expect(await poll(worker)).toMatchObject(refused("revoked-key"))
+})
+
+it("looks for old uploads when it starts (SPEC §5.5)", async () => {
+  // Nothing here is 7 days old, so the only sign of it is that it cannot read a store that is not there.
+  const child = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts"), "serve"], {
+    env: { ...env, S3_BUCKET: "no-such-bucket" },
+    stdio: ["ignore", "ignore", "pipe"],
+  })
+  // Ends the wait, and the process, if it never says so.
+  const deadline = setTimeout(() => child.kill("SIGTERM"), 30_000)
+  let said = ""
+  for await (const text of child.stderr.setEncoding("utf8")) {
+    said += text
+    if (said.includes("deleting old uploads failed")) break
+  }
+  clearTimeout(deadline)
+  child.kill("SIGTERM")
+  expect(said).toContain("deleting old uploads failed")
 })
 
 it("the log is one chain of public facts, and SIGTERM stops the server cleanly", async () => {

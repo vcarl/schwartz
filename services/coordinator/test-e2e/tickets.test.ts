@@ -879,6 +879,34 @@ layer(Live)("tickets and intake", (it) => {
     }),
   )
 
+  it.effect("goes on past a page with nothing old in it, to the last one", () =>
+    Effect.gen(function* () {
+      const { workers } = yield* setup(5, 5)
+      const all = yield* Effect.forEach(workers, leased)
+      for (const { worker, digest } of all) yield* release(worker.workerId, digest, "test")
+      const digests = all.map((t) => t.digest).sort()
+      const at = 30 * DAY
+      // Pages of two: both new, one of each, one old. The real store dates everything today.
+      const objects = digests.map((digest, i) => ({
+        key: keys.incoming(digest),
+        modified: i === 3 || i === 4 ? 0 : at,
+      }))
+      const deleted: Array<string> = []
+      let calls = 0
+      const store = {
+        ...(yield* ArtifactStore),
+        list: (_prefix: string, after: string, limit = 1_000) =>
+          Effect.sync(() => {
+            if (++calls > 10) throw new Error("it asks for the same page again and again")
+            return objects.filter((o) => o.key > after).slice(0, limit)
+          }),
+        delete: (key: string) => Effect.sync(() => void deleted.push(key)),
+      }
+      yield* deleteOrphans(at, 2).pipe(Effect.provideService(ArtifactStore, store))
+      expect(deleted).toEqual(objects.slice(3).map((o) => o.key))
+    }),
+  )
+
   it.effect("keeps an upload whose acceptance waits for its turn or is under way", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient
