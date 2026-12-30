@@ -82,7 +82,11 @@ export const repository = async (name: string, format = "sha1") => {
     await git("commit", "--quiet", "-m", message)
     return git("rev-parse", "HEAD")
   }
-  const first = await commit("first", { "apps/worker/install.sh": INSTALL, "flavor.sh": "" })
+  const first = await commit("first", {
+    "apps/worker/install.sh": INSTALL,
+    "apps/worker/release.pub": `${s.releaseKey.releaseKey}\n`,
+    "flavor.sh": "",
+  })
   return { dir, git, commit, first, node: await s.hostCode(dir) }
 }
 export type Repository = Awaited<ReturnType<typeof repository>>

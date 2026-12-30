@@ -18,7 +18,6 @@ import {
   Workload,
 } from "@schwartz/contracts"
 import { Role } from "@schwartz/contracts/console"
-import { ScorerConfig } from "@schwartz/contracts/job-file"
 import { Schema } from "effect"
 
 const Time = Schema.Date
@@ -158,13 +157,12 @@ export const JobRow = Schema.Struct({
 })
 export type JobRow = typeof JobRow.Type
 
-/** Private: `scorer` holds the expected answer (SPEC §3.5). */
+/** Without `scorer`, which nothing reads: in old rows it holds the expected answer. */
 export const JobItemRow = Schema.Struct({
   jobId: Schema.String,
   position: Schema.Int,
   itemKey: Schema.String,
   inputDigest: Schema.String,
-  scorer: ScorerConfig,
 })
 export type JobItemRow = typeof JobItemRow.Type
 
@@ -209,23 +207,6 @@ export const ReceiptRow = Schema.Struct({
   logIndex: Schema.Int,
 })
 export type ReceiptRow = typeof ReceiptRow.Type
-
-export const ExecutionRow = Schema.Struct({
-  digest: Schema.String,
-  ticketId: Schema.String,
-  inputDigest: Schema.String,
-  sample: Schema.Int,
-})
-export type ExecutionRow = typeof ExecutionRow.Type
-
-export const GradeRow = Schema.Struct({
-  executionDigest: Schema.String,
-  scorerDigest: Schema.String,
-  score: Schema.Finite,
-  detail: Schema.NullOr(Schema.String),
-  gradedAt: Time,
-})
-export type GradeRow = typeof GradeRow.Type
 
 /** Insert only `entry`; the rest is generated. */
 export const LogEntryRow = Schema.Struct({

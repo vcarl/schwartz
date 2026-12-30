@@ -142,7 +142,7 @@ export const addMachine = async ({ page }: Person): Promise<string> => {
   expect(text).toMatch(/^schwartz-worker enroll /)
   await caption(
     page,
-    "The console shows one command, good once. The operator pastes it on the machine",
+    "The console shows one command, good once. The operator pastes it where `join` asks for it",
   )
   await linger(page, 2500)
   return text
@@ -186,9 +186,7 @@ export const joinMachine = async (
   await linger(page, 3500)
   await page.getByRole("button", { name: /^Confirm machine / }).click()
   expect(await proc.exited).toBe(0)
-  const { workerId } = JSON.parse(proc.stdout().trim().split("\n").at(-1) ?? "{}") as {
-    workerId: string
-  }
+  const workerId = /enrolled as worker ([0-9a-f]{12})/.exec(proc.stderr())?.[1] ?? ""
   await visible(page.getByRole("row", { name: new RegExp(workerId) }))
   await caption(page, `Confirmed with the passkey: the machine is worker ${workerId}`)
   if (shots) {

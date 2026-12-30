@@ -22,7 +22,9 @@ import { RateLimit, remoteAddress } from "./access.ts"
 import { layerConsole } from "./console.ts"
 import { checkFresh, enrollmentStatus, requestEnrollment } from "./enrollment.ts"
 import { boundsOf, finalize, Intake } from "./intake.ts"
+import { pausesOf } from "./matching.ts"
 import { iso, now, Site } from "./node.ts"
+import { deleteOrphansDaily } from "./orphans.ts"
 import { layerRepository } from "./repository.ts"
 import { rowsOf } from "./sql.ts"
 import {
@@ -113,6 +115,12 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
         return { assignment: { ticket, modelSpec, inputs } }
       }).pipe(answer),
     )
+    .handle("pause", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        return { pauses: (yield* pausesOf(worker.id)).map((p) => p.pause) }
+      }).pipe(answer),
+    )
     .handle("heartbeat", ({ payload }) =>
       Effect.gen(function* () {
         const worker = yield* authenticate(payload)
@@ -181,9 +189,10 @@ const Sweeper = Layer.effectDiscard(
     Effect.forkScoped,
   ),
 )
+const Orphans = Layer.effectDiscard(Effect.forkScoped(deleteOrphansDaily))
 
-/** Both APIs and the console on `HOST`:`PORT`, and the sweep. Provides the `HttpServer`, for its address. */
-export const layerServer = Layer.merge(
+/** Both APIs and the console on `HOST`:`PORT`, the sweep and the deletion of old uploads. Provides the `HttpServer`, for its address. */
+export const layerServer = Layer.mergeAll(
   HttpRouter.serve(
     Layer.mergeAll(
       HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)),
@@ -196,6 +205,7 @@ export const layerServer = Layer.merge(
     { disableListenLog: true },
   ),
   Sweeper,
+  Orphans,
 ).pipe(
   Layer.provide([Intake.layer, RateLimit.layer, Watchers.layer, Site.layer, Updates.layer]),
   Layer.provideMerge(

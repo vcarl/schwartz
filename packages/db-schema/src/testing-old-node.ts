@@ -157,7 +157,7 @@ export const seedOldNode = Effect.fnUntraced(function* (coordinator: KeyPair) {
         position,
         itemKey: item.key,
         inputDigest: digestOf(item.input),
-        scorer: json(item.scorer),
+        scorer: json({ kind: "exact-match", expected: ["tangerine", "4"][position] }),
       })}`
     return id
   })

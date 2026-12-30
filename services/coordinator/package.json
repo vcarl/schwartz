@@ -2,7 +2,7 @@
   "name": "@schwartz/coordinator",
   "private": true,
   "license": "AGPL-3.0-only",
-  "description": "HttpApi, queue, leases, intake, standing, log (SPEC \u00a75.1).",
+  "description": "The API and console, the job queue, leases, intake, the log and the node's repository (SPEC \u00a75.1).",
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

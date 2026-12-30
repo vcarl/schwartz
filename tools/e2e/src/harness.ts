@@ -1,6 +1,6 @@
 /**
  * The M0 harness: compose stack on its own project and ports, then the real coordinator,
- * verifier and worker as separate processes, driven through the CLI contract only.
+ * and worker as separate processes, driven through the CLI contract only.
  */
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -118,7 +118,7 @@ const forward = async (to: number): Promise<{ port: number; close: () => Promise
   }
 }
 
-const freePort = () =>
+export const freePort = () =>
   new Promise<number>((resolve, reject) => {
     const probe = createServer()
     probe.once("error", reject)
@@ -237,14 +237,13 @@ export interface Scenario {
   readonly dir: string
   /**
    * Makes the node's repository from the one at `from`, in place of any it had, and returns the
-   * address at which the owner pushes to it, push token included (README, The node's code).
+   * address at which the owner pushes to it, push token included (docs/NODE.md, Release to workers).
    */
   hostCode(from: string): Promise<string>
   /** The owner's release key, which the node knows the public half of. */
   readonly releaseKey: { readonly file: string; readonly releaseKey: string }
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
-  startVerifier(): Proc
 }
 
 /** A fresh database, bucket and coordinator key, with a coordinator serving on a free port. */
@@ -307,6 +306,8 @@ export const startScenario = async (
       ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),
       ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
       LEASE_SECONDS: String(options.leaseSeconds ?? LEASE_SECONDS),
+      // The only worker gets a job that it failed again at once, or a test would wait ten minutes.
+      RETRY_SECONDS: "1",
     }
     const coordinator = (args: Array<string>) =>
       spawnProc("services/coordinator/src/main.ts", args, env)
@@ -501,12 +502,6 @@ export const startScenario = async (
         )
         if (!response.ok) throw new Error(`reading result ${resultDigest}: ${response.status}`)
         return new Uint8Array(await response.arrayBuffer())
-      },
-      startVerifier: () => {
-        const proc = spawnProc("services/verifier/src/main.ts", ["run"], env)
-        procs.push(proc)
-        named.push(["verifier", proc])
-        return proc
       },
     }
     return { scenario, close }

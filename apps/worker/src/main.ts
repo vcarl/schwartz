@@ -1,6 +1,10 @@
-/** Worker CLI (SPEC §9.3); see `USAGE`. JSON on stdout, logs on stderr. */
+/**
+ * Worker CLI (SPEC §9.3); see `USAGE`. What a person reads goes to stderr, and JSON to stdout: always
+ * from commands that only answer something, and with `--json` from those that also say it in words.
+ */
 import { statSync } from "node:fs"
 import { basename, resolve } from "node:path"
+import { createInterface } from "node:readline"
 import { NodeRuntime } from "@effect/platform-node"
 import { keyIdOf, PublicKey, releaseKeyWordsOf } from "@schwartz/contracts"
 import {
@@ -9,6 +13,7 @@ import {
   askForUpdate,
   askRestart,
   buildDigest,
+  checkService,
   describeOffer,
   doctor,
   dropModelSpec,
@@ -29,6 +34,8 @@ import {
   maxBodySize,
   missingWeights,
   type NodeAddress,
+  nothingOffered,
+  type Offer,
   offeredModels,
   oldModelSpecs,
   parsePairing,
@@ -59,30 +66,37 @@ const env = (name: string): string => {
 const number = (name: string, fallback: number): number => Number(process.env[name] ?? fallback)
 
 const USAGE = `usage: schwartz-worker <command>
-  enroll --coordinator=... --coordinator-key=... --token=...   the command the console shows
+  join                                                         join a node, step by step
+  service [install | status | remove]                          keep the worker running
   doctor                                                       check everything a job needs
-  run [--once]                                                 work until stopped
+  run [--once]                                                 work until stopped, in this terminal
+  uninstall                                                    delete the worker, and its data if you say so
+  enroll --coordinator=... --coordinator-key=... --token=...   the console's command, which \`join\` asks for
   init                                                         print a request the owner enrolls by hand
   model list                                                   the models this machine could run
-  model choose <name or digest>...                             pick models; the worker downloads them
+  model choose [<name or digest>...]                           pick models; the worker downloads them
   model drop <name or digest>...                               forget models and delete their weights
   weights pull [<name or digest>...]                           download chosen models now
   weights add <file> | model add <modelspec.json>              use files already on this machine
   inspect <file.gguf | runtime directory>                      print digests for a model spec
   update [show | approve <id> | mode approve|automatic | trust <key>]
-                                                               what the node offers, and what to do with it`
+                                                               what the node offers, and what to do with it
+doctor, enroll, model and weights pull print JSON with --json.`
 
 /** Absolute, because the runtime starts in its own build directory. */
 const path = (name: string) => resolve(env(name))
 
-const args = process.argv.slice(2)
-const command = args[0] === "enroll" ? "enroll" : args.join(" ")
+const args = process.argv.slice(2).filter((a) => a !== "--json")
+const json = args.length < process.argv.length - 2
+const command = args[0] === "enroll" || args[0] === "doctor" ? args[0] : args.join(" ")
 /** Everything this program connects to goes through here (SPEC §5.2). */
 const network = makeNetwork({ allowHttp: process.env["ALLOW_HTTP"] === "1" })
 
 /** For the person at the terminal; stdout is JSON. */
 const say = (text: string) => void process.stderr.write(`${text}\n`)
-const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
+const out = (value: unknown) => void process.stdout.write(`${JSON.stringify(value)}\n`)
+/** After the same was said in words. */
+const report = (value: unknown) => (json ? out(value) : undefined)
 
 /** `RUNTIME=llamacpp`, or `fake`, which is null here. No default: the fake one makes answers up. */
 const runtimeFiles = () => {
@@ -151,39 +165,51 @@ const onFiles = async (): Promise<unknown> => {
 const savedNode = (): NodeAddress => {
   const node = readNode(path("WORKER_HOME"))
   if (node === null)
-    throw new Error(
-      "this machine has not joined a node; press Add machine in the console and run the command it shows",
-    )
+    throw new Error("this machine has not joined a node; to do that, run `schwartz-worker join`")
   network.trust(node.coordinatorUrl)
   return node
 }
 
-/** Prints the report. False if anything would keep this machine from working. */
-const examine = (node: NodeAddress | null, joining: boolean) =>
-  doctor({ home: path("WORKER_HOME"), runtime: runtimeFiles(), node, joining }).pipe(
+/**
+ * Prints the report, or while joining only what needs attention. Not passed if anything would keep
+ * this machine from working.
+ */
+const examine = (node: NodeAddress | null, joining: boolean, service?: string) =>
+  doctor({
+    ...{ home: path("WORKER_HOME"), runtime: runtimeFiles(), node, joining },
+    service: checkService(service),
+  }).pipe(
     Effect.map((checks) => {
-      say(formatReport(checks))
+      const shown = joining
+        ? checks.filter((c) => c.status === "warning" || c.status === "failure")
+        : checks
+      if (shown.length > 0) say(formatReport(shown))
       return { checks, passed: checks.every((c) => c.status !== "failure") }
     }),
   )
 
+/** `--joining` and `--service=<state>` come from launcher.sh, which alone can see the service. */
 const doctorHere = Effect.gen(function* () {
-  const node = readNode(path("WORKER_HOME"))
+  const options = args.slice(1)
+  const joining = options.includes("--joining")
+  const service = options.find((a) => a.startsWith("--service="))?.slice("--service=".length)
+  if (options.some((a) => a !== "--joining" && !a.startsWith("--service="))) throw new Error(USAGE)
+  const node = joining ? null : readNode(path("WORKER_HOME"))
   if (node !== null) network.trust(node.coordinatorUrl)
-  const { checks, passed } = yield* examine(node, false)
+  const { checks, passed } = yield* examine(node, joining, service)
   if (!passed) process.exitCode = 1
-  return out({ passed, checks })
+  return report({ passed, checks })
 })
 
 /** Doctor runs first (SPEC §5.6), so that a machine that cannot work does not use up its token. */
 const enrollHere = Effect.gen(function* () {
   const pairing = parsePairing(args.slice(1))
   if (pairing === null)
-    throw new Error("the command is incomplete; copy all of it from the console's Add machine page")
+    throw new Error("The command is incomplete. Copy all of it from the console's Machines page.")
   network.trust(pairing.coordinatorUrl)
   if (!(yield* examine(pairing, true)).passed)
     throw new Error(
-      "\nThis machine cannot join yet. Fix the failures above, then run the same command again: the token has not been used, and is good for 10 minutes from when the console showed it.",
+      "\nThis machine cannot join yet. Fix the failures above, then use the same command again: the token has not been used, and is good for 10 minutes from when the console showed it.",
     )
   yield* joinNode(pairing).pipe(Effect.provide(runtime))
 })
@@ -223,19 +249,19 @@ const joinNode = Effect.fnUntraced(function* (
     const { workerId, operatorHandle, already } = result
     say(
       already
-        ? `\nThis machine was already enrolled, as worker ${workerId} of the account "${operatorHandle}". Its enrollment is as it was, and the new token was not used.\nIf that is not the account you meant, revoke the machine there first; then press Add machine in yours and run the new command.`
+        ? `\nThis machine was already enrolled, as worker ${workerId} of the account "${operatorHandle}". Its enrollment is as it was, and the new token was not used.\nIf that is not the account you meant, revoke the machine there first; then run \`schwartz-worker join\` with a new command from yours.`
         : `\nThis machine is enrolled as worker ${workerId}. It belongs to the account "${operatorHandle}".`,
     )
-    const pinned = updateSettings().releaseKey ?? pairing.releaseKey
-    if (pinned !== null)
+    // One that came with the code was covered by the commit id. This one is only the node's word.
+    if (updateSettings().releaseKey === null && pairing.releaseKey !== null)
       say(
-        `\nIt takes only updates signed with the release key that has these twelve words:\n\n${words(pinned)}\n\nAsk the node's owner for their words, by phone or message and not through the console. If they differ, stop the worker: the node may not be what it seems.`,
+        `\nIt takes only updates signed with the release key that has these twelve words:\n\n${words(pairing.releaseKey)}\n\nAsk the node's owner for their words, by phone or message and not through the console. If they differ, stop the worker: the node may not be what it seems.`,
       )
   } else {
     say(`\n${result.advice}`)
     process.exitCode = 1
   }
-  return out(result)
+  return report(result)
 })
 
 const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`
@@ -244,8 +270,29 @@ const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`
 const chosen = (specs: ReadonlyMap<string, { readonly name: string }>) =>
   [...specs].map(([digest, { name }]) => ({ digest, name }))
 
-/** `model list` and `model choose`: what the node offers this machine. */
-const chooseModels = (wanted: ReadonlyArray<string>) =>
+/** Asks for one of so many, by its number. Null for none. */
+const askForOne = async (count: number): Promise<number | null> => {
+  const prompt = () =>
+    process.stderr.write(`\nWhich one? Type its number, or nothing for none now: `)
+  prompt()
+  try {
+    for await (const line of createInterface({ input: process.stdin })) {
+      const answer = line.trim()
+      if (answer === "") break
+      if (/^\d+$/.test(answer) && Number(answer) >= 1 && Number(answer) <= count)
+        return Number(answer) - 1
+      say(`Type a number from 1 to ${count}.`)
+      prompt()
+    }
+    return null
+  } finally {
+    // A terminal stays open, and would keep this program from ending.
+    process.stdin.destroy()
+  }
+}
+
+/** `model list` and `model choose`: what the node offers this machine. `asking`: by a number. */
+const chooseModels = (wanted: ReadonlyArray<string>, asking = false) =>
   Effect.gen(function* () {
     const node = savedNode()
     const home = path("WORKER_HOME")
@@ -253,11 +300,27 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
     const machine = loadMachine(home, node.coordinatorPublicKey, false, ref.backend)
     const { gpus, memoryBytes } = machine.hardwareProfile
     const memory = gpus.reduce((sum, gpu) => sum + gpu.memoryBytes, 0) || memoryBytes
-    const offers = yield* offeredModels(machine, node.coordinatorUrl, ref.artifactDigest)
-    const picked = wanted.map((w) => pick(offers, w))
+    const tooBig = (offer: Offer) => offer.downloadBytes > memory
+    // What fits comes first.
+    const offers = (yield* offeredModels(
+      machine,
+      node.coordinatorUrl,
+      ref.artifactDigest,
+    )).toSorted((a, b) => Number(tooBig(a)) - Number(tooBig(b)))
+    if (asking && offers.length > 0) {
+      say("\nThe models that the node has for this machine, with what there is to download:\n")
+      for (const [i, offer] of offers.entries())
+        say(
+          `${String(i + 1).padStart(3)})  ${sizeOf(offer).padStart(9)}  ${offer.name}${tooBig(offer) ? `  (more than the ${gib(memory)} of memory here)` : ""}`,
+        )
+    }
+    const answer =
+      asking && offers.length > 0 ? yield* Effect.promise(() => askForOne(offers.length)) : null
+    const picked =
+      answer === null ? wanted.map((w) => pick(offers, w)) : offers.slice(answer, answer + 1)
     for (const offer of picked) {
       saveModelSpec(home, offer.modelSpec, offer.weightsSources)
-      if (offer.downloadBytes > memory)
+      if (tooBig(offer))
         say(
           `${offer.name} is ${gib(offer.downloadBytes)}, more than this machine's ${gib(memory)}: it will probably fail to load.`,
         )
@@ -273,11 +336,13 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
       chosen: mine.has(offer.digest),
       onDisk: mine.has(offer.digest) && !offer.modelSpec.weightsDigests.some((w) => missing.has(w)),
     }))
-    if (models.length === 0) say("The node has no model for this machine's runtime build.")
-    for (const m of models)
-      say(
-        `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.size.padStart(9)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
-      )
+    if (models.length === 0)
+      say(`The node offers this machine no model. Tell its owner ${nothingOffered(ref)}`)
+    if (!asking)
+      for (const m of models)
+        say(
+          `${m.chosen ? "*" : " "} ${m.digest.slice(0, 12)}  ${m.size.padStart(9)}  ${m.name}${m.onDisk ? "  (on disk)" : ""}`,
+        )
     const old = [...oldModelSpecs(home).values()].map((o) => o.name)
     if (old.length > 0)
       say(
@@ -288,11 +353,17 @@ const chooseModels = (wanted: ReadonlyArray<string>) =>
         say(
           `\n${offer.name} has ${sizeOf(offer)}: get what is missing from the node's owner and add it with \`schwartz-worker weights add <file>\`.`,
         )
-    if (picked.some((offer) => offer.downloadBytes > 0))
+    if (asking)
+      say(
+        picked.length === 0
+          ? "\nNo model chosen, and without one there is no work. To choose later: schwartz-worker model choose"
+          : `\nChosen: ${picked[0]?.name}. The worker downloads it once it runs. For another: schwartz-worker model choose`,
+      )
+    else if (picked.some((offer) => offer.downloadBytes > 0))
       say(
         "\nThe running worker downloads chosen models. To do it now: schwartz-worker weights pull",
       )
-    return out({ models })
+    return report({ models })
   }).pipe(Effect.provide(runtime))
 
 const pullHere = (wanted: ReadonlyArray<string>) =>
@@ -319,7 +390,7 @@ const pullHere = (wanted: ReadonlyArray<string>) =>
       Effect.catch((e) => Effect.die(new Error(e.message))),
     )
     if (sources.length < missing.length) process.exitCode = 1
-    return out({ downloaded: sources.map((s) => s.digest) })
+    return report({ downloaded: sources.map((s) => s.digest) })
   })
 
 const dropModels = (wanted: ReadonlyArray<string>) =>
@@ -328,7 +399,8 @@ const dropModels = (wanted: ReadonlyArray<string>) =>
     const all = chosen(new Map([...knownModelSpecs(home), ...oldModelSpecs(home)]))
     const dropped = wanted.map((w) => pick(all, w).digest)
     for (const digest of dropped) dropModelSpec(home, digest)
-    return out({ dropped })
+    say(`Dropped ${dropped.map((d) => d.slice(0, 12)).join(", ")}.`)
+    return report({ dropped })
   })
 
 /** The program ends with this when it should be started again. The service manager does that. */
@@ -422,7 +494,7 @@ const program = Effect.suspend(() => {
   if (command === "doctor") return doctorHere
   const [noun, verb, ...rest] = args
   if (command === "model list") return chooseModels([])
-  if (noun === "model" && verb === "choose" && rest.length > 0) return chooseModels(rest)
+  if (noun === "model" && verb === "choose") return chooseModels(rest, rest.length === 0)
   if (noun === "model" && verb === "drop" && rest.length > 0) return dropModels(rest)
   if (noun === "weights" && verb === "pull") return pullHere(rest)
   if (["init", "run", "run --once", "run --trial"].includes(command)) return withRuntime

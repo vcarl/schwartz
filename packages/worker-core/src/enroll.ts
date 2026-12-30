@@ -36,7 +36,8 @@ export type EnrollOutcome =
   /** `advice` says what to do next, in full sentences. */
   | { readonly outcome: "failed"; readonly reason: string; readonly advice: string }
 
-const AGAIN = "Press Add machine in the console and run the new command it shows."
+const AGAIN =
+  "To try again, run `schwartz-worker join`, press Add machine in the console, and paste the new command."
 
 const ADVICE = {
   "bad-token": `The node does not accept this token: it is unknown, was used before, or is older than 10 minutes. ${AGAIN}`,
@@ -44,7 +45,7 @@ const ADVICE = {
   discarded: `The machine was discarded in the console. If the words differed, another machine answered with your token, and discarding it was right. ${AGAIN}`,
   expired: `Nobody confirmed the words within 10 minutes. ${AGAIN}`,
   "clock-skew":
-    "This machine's clock is more than a minute off. Turn on time synchronization (Linux: `timedatectl set-ntp true`), then run the same command again.",
+    "This machine's clock is more than a minute off. Turn on time synchronization (Linux: `timedatectl set-ntp true`), then use the same command again.",
   "revoked-key": `This machine's key was revoked. ${AGAIN}`,
   "wrong-node": `The command belongs to another node. ${AGAIN}`,
   "bad-signature": `The node could not verify this machine's request. Update the worker. ${AGAIN}`,
@@ -126,7 +127,7 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
     if (e._tag !== "RequestRefused")
       return failed(
         "unreachable",
-        `The node at ${new URL(pairing.coordinatorUrl).host} does not answer. Check this machine's network, then run the same command again: the token has not been used.`,
+        `The node at ${new URL(pairing.coordinatorUrl).host} does not answer. Check this machine's network, then use the same command again: the token has not been used.`,
       )
     if (e.reason !== "unknown-key") return refused(e.reason)
   }
@@ -139,7 +140,7 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
   if (sent.failure._tag === "RateLimited")
     return failed(
       "rate-limited",
-      "Too many machines tried to join from this network. Wait a minute, then run the same command again.",
+      "Too many machines tried to join from this network. Wait a minute, then use the same command again.",
     )
   // The answer was lost. Never send the token twice: ask what became of it.
   for (let tries = 0; tries < 5; tries++) {
@@ -150,12 +151,12 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
       return after.failure.reason === "unknown-key"
         ? failed(
             "not-received",
-            "The request did not reach the node, so the token has not been used. Run the same command again.",
+            "The request did not reach the node, so the token has not been used. Use the same command again.",
           )
         : refused(after.failure.reason)
   }
   return failed(
     "unreachable",
-    "The node stopped answering. Run the same command again: it picks up where this one stopped.",
+    "The node stopped answering. Use the same command again: it picks up where this one stopped.",
   )
 })

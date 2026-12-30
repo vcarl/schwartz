@@ -1,5 +1,5 @@
 /** The CLI contract and the worker API, against real processes and the raw bytes they send. */
-import type { ChildProcess } from "node:child_process"
+import { type ChildProcess, spawn } from "node:child_process"
 import { mkdtempSync, readFileSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -66,6 +66,19 @@ afterAll(async () => {
   await Effect.runPromise(Scope.close(scope, Exit.void))
 })
 
+it("says in --help what every command does", async () => {
+  for (const group of [[], ["account"], ["runtime"], ["model"], ["job"], ["repository"]]) {
+    // A runner may ask for colors, which would stand between the words.
+    const { stdout } = await execCli(
+      { ...env, FORCE_COLOR: undefined, NO_COLOR: "1" },
+      ...group,
+      "--help",
+    )
+    const commands = (stdout.split("SUBCOMMANDS\n")[1] ?? "").trimEnd().split("\n")
+    for (const line of commands) expect(line).toMatch(/^ +[\w-]+ {2,}\w+ \w+/)
+  }
+})
+
 it("keygen writes a private file once", async () => {
   expect(statSync(keyFile).mode & 0o777).toBe(0o600)
   const before = readFileSync(keyFile, "utf8")
@@ -96,7 +109,6 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
     items: fakeJobFile.items.map((item, i) => ({
       ...item,
       key: `pool/hidden-key-${i}`,
-      scorer: { kind: "exact-match", expected: `hidden-answer-${i}` },
     })),
   })
   const { jobId } = await cli<{ jobId: string }>("job", "add", file(job))
@@ -148,25 +160,31 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
     attempts: 1,
     reason: null,
     receipts: [finalized.body],
-    grades: [],
   })
   const usage = await cli<Array<UsageRecord>>("usage", jobId)
   expect(usage).toMatchObject([
     { outcome: "accepted", purpose: "canary", requesterReference: reference },
   ])
 
-  // Refusals quote nothing either (SPEC §3.5, §6.7).
+  // Refusals quote nothing either (SPEC §6.7).
   const everything = sent.join("\n")
-  for (const secret of [
-    "purpose",
-    "canary",
-    "scorer",
-    "expected",
-    "exact-match",
-    "hidden",
-    "alice",
-  ])
+  for (const secret of ["purpose", "canary", "hidden", "alice"])
     expect(everything).not.toContain(secret)
+})
+
+it("refuses a job file from before the node stopped grading, and repeats no answer (SPEC §3.5)", async () => {
+  const model = newModel()
+  await cli("model", "add", file(model))
+  const job = jobFor(model)
+  const scorer = { kind: "exact-match", expected: "the-right-answer" }
+  const old = file({ ...job, items: job.items.map((item) => ({ ...item, scorer })) })
+  const { stdout, stderr } = await execCli(env, "job", "add", old).catch((e) => e)
+  expect(stdout).toBe("")
+  expect(stderr).toContain("take `scorer` out of every item")
+  expect(stderr).not.toContain("the-right-answer")
+  // Any other key that a job file does not have is refused as well.
+  const typo = file({ ...job, items: job.items.map((item) => ({ ...item, answer: "x" })) })
+  await expect(cli("job", "add", typo)).rejects.toThrow(/\["answer"\]/)
 })
 
 it("`job add` warns when full-length answers would not fit in a result, and queues the job", async () => {
@@ -243,6 +261,24 @@ it("refuses every request that is not signed by a key in good standing (SPEC §6
   expect(await poll(worker)).toMatchObject(refused("revoked-key"))
 })
 
+it("looks for old uploads when it starts (SPEC §5.5)", async () => {
+  // Nothing here is 7 days old, so the only sign of it is that it cannot read a store that is not there.
+  const child = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts"), "serve"], {
+    env: { ...env, S3_BUCKET: "no-such-bucket" },
+    stdio: ["ignore", "ignore", "pipe"],
+  })
+  // Ends the wait, and the process, if it never says so.
+  const deadline = setTimeout(() => child.kill("SIGTERM"), 30_000)
+  let said = ""
+  for await (const text of child.stderr.setEncoding("utf8")) {
+    said += text
+    if (said.includes("deleting old uploads failed")) break
+  }
+  clearTimeout(deadline)
+  child.kill("SIGTERM")
+  expect(said).toContain("deleting old uploads failed")
+})
+
 it("the log is one chain of public facts, and SIGTERM stops the server cleanly", async () => {
   const rows = await Effect.runPromise(
     Effect.flatMap(
@@ -264,6 +300,7 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
     "receipt",
     "model-spec-added",
     "model-spec-added",
+    "model-spec-added",
     "worker-enrolled",
     "model-spec-added",
     "worker-enrolled",
@@ -276,4 +313,14 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
   const stopped = new Promise((resolve) => server?.once("exit", resolve))
   server?.kill("SIGTERM")
   expect(await stopped).toBe(130)
+})
+
+it("registers every build that install.sh can install", async () => {
+  const table = readFileSync(new URL("../../../apps/worker/image/runtimes.txt", import.meta.url))
+  const variants = new Set(
+    [...table.toString().matchAll(/^(?!base|build)(\S+) \S+\.tar\.gz /gm)].map((m) => m[1]),
+  )
+  const added = await cli<Array<{ variant: string }>>("runtime", "add-supported")
+  expect(added.map((b) => b.variant).sort()).toEqual([...variants].sort())
+  expect(variants.size).toBeGreaterThan(0)
 })

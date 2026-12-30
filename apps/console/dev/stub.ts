@@ -51,6 +51,7 @@ const worker = (workerId: string, operatorHandle: string): WorkerSummary => ({
   lastSeenAt: iso(-20_000),
   drainedAt: null,
   drainedBy: null,
+  pauses: [],
   revokedAt: null,
   advertisement: {
     status: "online",
@@ -73,7 +74,13 @@ const worker = (workerId: string, operatorHandle: string): WorkerSummary => ({
 })
 const workers: Array<WorkerSummary> = [
   worker("0a1b2c3d4e5f", "owner"),
-  worker("9f8e7d6c5b4a", "ada"),
+  {
+    ...worker("9f8e7d6c5b4a", "ada"),
+    pauses: [
+      { model: { digest: hex(64), name: "Example 8B" }, failures: 3, until: iso(600_000) },
+      { model: { digest: hex(64), name: "Example 32B" }, failures: 4, until: iso(1_200_000) },
+    ],
+  },
 ]
 let pending: Array<PendingEnrollment> = []
 const words = ["acid", "bacon", "cloud", "delta", "ember", "frost"]
@@ -258,7 +265,7 @@ const Console = HttpApiBuilder.group(ConsoleApi, "console", (h) =>
     .handle("resume", ({ params }) =>
       Effect.sync(() => {
         const w = find(workers, params.workerId)
-        if (w) workers[workers.indexOf(w)] = { ...w, drainedAt: null, drainedBy: null }
+        if (w) workers[workers.indexOf(w)] = { ...w, drainedAt: null, drainedBy: null, pauses: [] }
         tell("workers")
       }),
     )

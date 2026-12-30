@@ -19,6 +19,53 @@ fail() {
   exit 1
 }
 
+# Something is missing. The line that brought the operator here made this directory, and would stop at it.
+missing() { # <what> <what to type>
+  echo "$1
+
+$2
+
+Then go on with:
+
+  sh $(quote "$root/apps/worker/install.sh")" >&2
+  exit 1
+}
+# A new group counts for the terminal, and for services of this user, only from the next start on.
+RESTART="Then restart the machine (Windows: run \`wsl --shutdown\`, then open Ubuntu again)."
+
+get_docker() {
+  if command -v apt-get > /dev/null; then
+    missing "Docker is not installed. To install it:" "  sudo apt install docker.io && sudo usermod -aG docker $(id -un)
+
+$RESTART"
+  elif command -v dnf > /dev/null; then
+    missing "Neither Docker nor Podman is installed. To install Podman:" "  sudo dnf install podman"
+  fi
+  missing "Neither Docker nor Podman is installed." "How to install Docker: https://docs.docker.com/engine/install/"
+}
+
+check_engine() {
+  why=$($engine info 2>&1 > /dev/null) && return
+  case $why in
+    *'ermission denied'*)
+      user=$(id -un)
+      case " $(id -nG "$user") " in
+        *' docker '*) missing "You are in the docker group, but not since this machine started." "$RESTART" ;;
+      esac
+      missing "You may not use Docker yet. To change that:" "  sudo usermod -aG docker $user
+
+$RESTART"
+      ;;
+  esac
+  [ "$engine" = docker ] ||
+    missing "\`$engine info\` fails: $why" "Make that command work first."
+  missing "Docker does not answer: $why" "To start it, now and with the machine:
+
+  sudo systemctl enable --now docker
+
+With Docker Desktop, open that instead."
+}
+
 # The archives of a variant, as "<url> <sha256> ...".
 archives() {
   awk -v v="$1" '$1 == "base" { base = $2 } $1 == v { printf "%s/%s %s ", base, $2, $3 }' "$table"
@@ -60,10 +107,9 @@ install_linux() {
     engine=podman
     gpus='--device nvidia.com/gpu=all'
   else
-    fail "Install Docker or Podman first."
+    get_docker
   fi
-  $engine info > /dev/null 2>&1 ||
-    fail "\`$engine info\` fails. Is $engine running, and may this user use it? (Docker: add yourself to the docker group, then log in again.)"
+  check_engine
 
   if [ -n "$variant" ]; then
     :
@@ -76,6 +122,7 @@ install_linux() {
     fi
   else
     variant="cpu-$arch"
+    echo "\`nvidia-smi\` finds no NVIDIA GPU here: installing the build that runs without one." >&2
   fi
   case $variant in
     cuda-*) ;;
@@ -89,6 +136,13 @@ install_linux() {
   image="schwartz-worker${SCHWARTZ_UPDATE:+:$(printf %.12s "$SCHWARTZ_UPDATE")}"
   $engine build --file "$root/apps/worker/Dockerfile" --build-arg "RUNTIME_ARCHIVES=$list" \
     --tag "$image" "$root"
+  # shellcheck disable=SC2086 # it is a list
+  [ -z "$gpus" ] || why=$($engine run --rm $gpus --entrypoint true "$image" 2>&1) ||
+    missing "$engine cannot give a container your GPU: $why" "Install the package nvidia-container-toolkit as this page says, up to and with its part about configuring $engine:
+
+  https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+
+This then has to work: $engine run --rm $gpus ubuntu nvidia-smi"
 
   write_command << END
 engine='$engine'
@@ -105,9 +159,12 @@ install_macos() {
   printf '13.3\n%s\n' "$os" | sort -t. -k1,1n -k2,2n -c 2> /dev/null ||
     fail "The worker needs macOS 13.3 or newer; this is $os."
   wanted=$(cat "$root/.node-version")
-  node=$(command -v node) || fail "Install Node.js $wanted first."
+  newer="  brew install node
+
+Or get it from https://nodejs.org"
+  node=$(command -v node) || missing "Node.js is not installed. The worker needs $wanted or newer:" "$newer"
   "$node" -e 'const [a, b] = [process.versions.node, process.argv[1]].map((v) => v.split(".").map(Number)); process.exit(a[0] > b[0] || (a[0] === b[0] && a[1] >= b[1]) ? 0 : 1)' "$wanted" ||
-    fail "Node.js is $("$node" --version); install $wanted or newer first."
+    missing "Node.js is $("$node" --version). The worker needs $wanted or newer:" "$newer"
 
   variant=${variant:-macos-arm64}
   list=$(archives "$variant")
@@ -134,6 +191,23 @@ export WORKER_HOME="\${WORKER_HOME:-\$data/home}"
 END
 }
 
+# The key that signs the node's updates comes with the code, so the commit id that the owner sent covers
+# it too (SPEC §4.16). Never over an existing pin, and never by an update.
+pin() {
+  file="$root/apps/worker/release.pub"
+  [ -z "${SCHWARTZ_COMMAND:-}" ] && [ -e "$file" ] || return 0
+  key=$(tr -d '[:space:]' < "$file")
+  case $key in *[!A-Za-z0-9_-]*) key='' ;; esac
+  [ ${#key} -eq 122 ] || fail "$file holds no release key, so this is no code to install. Tell the node's owner."
+  mkdir -p "$data/update"
+  # In one step that never replaces.
+  printf '%s\n' "$key" > "$data/update/key.new"
+  ln "$data/update/key.new" "$data/update/key" 2> /dev/null || true
+  rm -f "$data/update/key.new"
+  pinned=$(cat "$data/update/key")
+  [ "$pinned" = "$key" ] || other_key=$key
+}
+
 asked=${1:-}
 variant=$asked
 # When the version before installs this one as an update, it sets these (SPEC §5.8).
@@ -147,6 +221,10 @@ if [ -z "$commit" ] && [ -e "$root/.git" ] && command -v git > /dev/null; then
     commit=$(git -C "$root" rev-parse HEAD)
   fi
 fi
+again=''
+[ ! -e "$bin/schwartz-worker" ] || again=yes
+other_key=''
+pin
 case $(uname -s) in
   Linux) install_linux ;;
   Darwin) install_macos ;;
@@ -156,8 +234,31 @@ esac
 [ -z "${SCHWARTZ_COMMAND:-}" ] || exit 0
 echo >&2
 echo "Installed $bin/schwartz-worker." >&2
+if [ -n "$other_key" ]; then
+  echo "
+STOP. This machine already trusts a release key, and it is not the one in this code. One of the two is wrong, unless the node's owner changed their key.
+
+  It trusts:  $(cat "$data/update/key")
+  The code:   $other_key
+
+Do not join, start the worker or approve an update before the owner has told you, by phone or message, which one is theirs. Whoever holds the other could choose what this machine runs. This machine still trusts the one it had. What to do then is in docs/JOIN-REFERENCE.md, under Updates, \"Another key\"." >&2
+  exit 1
+fi
+name=schwartz-worker
 case ":$PATH:" in
   *":$bin:"*) ;;
-  *) echo "Add $bin to your PATH, then open a new terminal." >&2 ;;
+  *)
+    name="$bin/schwartz-worker"
+    case ${SHELL:-} in
+      */fish) add='fish_add_path ~/.local/bin' ;;
+      */zsh) add="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && exec zsh" ;;
+      *) add="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && exec bash" ;;
+    esac
+    echo "To be able to type \`schwartz-worker\` alone: $add" >&2
+    ;;
 esac
-echo "Check this machine with: schwartz-worker doctor" >&2
+if [ -n "$again" ]; then
+  echo "To run this version: $name service install" >&2
+else
+  echo "Next: $name join" >&2
+fi

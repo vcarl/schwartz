@@ -1,0 +1,433 @@
+/**
+ * install.sh and the parts of launcher.sh that a person meets while setting a machine up (SPEC §4.16,
+ * §5.6), run for real with a home directory of their own. What would touch the machine (docker,
+ * systemctl, launchctl, ...) is a stand-in that writes down how it was called.
+ */
+import { execFile, spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+import { generateKeyPair } from "@schwartz/contracts"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+
+const run = promisify(execFile)
+const WORKER = fileURLToPath(new URL("../", import.meta.url))
+const key = generateKeyPair().publicKey
+
+let scratch: string
+beforeAll(async () => {
+  scratch = await mkdtemp(join(tmpdir(), "schwartz-command-"))
+})
+afterAll(() => rm(scratch, { recursive: true, force: true }))
+
+/** A checkout with this version's scripts, a home, and stand-ins for `uname` and what is given. */
+const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<string, string>>) => {
+  const dir = await mkdtemp(join(scratch, "machine-"))
+  const [home, bin, root] = [join(dir, "home"), join(dir, "bin"), join(dir, "schwartz")]
+  await mkdir(home)
+  await mkdir(bin)
+  await mkdir(join(root, "apps/worker/image"), { recursive: true })
+  for (const file of ["install.sh", "launcher.sh", "Dockerfile", "image/runtimes.txt"])
+    await copyFile(join(WORKER, file), join(root, "apps/worker", file))
+  const log = join(dir, "calls")
+  await writeFile(log, "")
+  const all: Record<string, string> = {
+    uname: `case "$1" in -m) echo x86_64 ;; *) echo ${system} ;; esac`,
+    ...programs,
+  }
+  for (const [name, body] of Object.entries(all)) {
+    await writeFile(
+      join(bin, name),
+      `#!/bin/sh\n${name === "uname" ? "" : `echo "${name} $*" >> '${log}'\n`}${body}\n`,
+    )
+    await chmod(join(bin, name), 0o755)
+  }
+  const command = join(home, ".local/bin/schwartz-worker")
+  const sh = (
+    script: string,
+    input = "",
+    env: NodeJS.ProcessEnv = {},
+  ): Promise<{ code: number | null; out: string }> =>
+    new Promise((resolve) => {
+      const child = spawn("/bin/sh", ["-c", script], {
+        cwd: dir,
+        env: {
+          HOME: home,
+          PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+          SHELL: "/bin/bash",
+          ...env,
+        },
+      })
+      let out = ""
+      for (const stream of [child.stdout, child.stderr])
+        stream.on("data", (d: Buffer) => {
+          out += d
+        })
+      child.on("close", (code) => resolve({ code, out }))
+      child.stdin.on("error", () => {}).end(input)
+    })
+  return {
+    ...{ dir, home, bin, root, command, sh },
+    install: (env: NodeJS.ProcessEnv = {}) => sh(`sh '${root}/apps/worker/install.sh'`, "", env),
+    worker: (args: string, input = "") => sh(`'${command}' ${args}`, input),
+    pin: () => readFile(join(home, ".local/share/schwartz-worker/update/key"), "utf8"),
+    calls: () => readFile(log, "utf8"),
+  }
+}
+
+/** Docker that is there and does as it is told. A container takes all of its input, as a real one. */
+const docker = { docker: "[ -t 0 ] || cat > /dev/null" }
+
+describe("install.sh", () => {
+  it("pins the key in the code once: not over another, and not as an update", async () => {
+    const it = await machine("Linux", docker)
+    const file = join(it.root, "apps/worker/release.pub")
+    await writeFile(file, `${key}\n`)
+    const update = await it.install({ SCHWARTZ_COMMAND: join(it.dir, "new"), SCHWARTZ_UPDATE: "a" })
+    expect(update.code, update.out).toBe(0)
+    await expect(it.pin()).rejects.toThrow()
+
+    const first = await it.install()
+    expect(first.code, first.out).toBe(0)
+    expect(await it.pin()).toBe(`${key}\n`)
+    const other = generateKeyPair().publicKey
+    await writeFile(file, `${other}\n`)
+    const second = await it.install()
+    expect(await it.pin()).toBe(`${key}\n`)
+    // Nobody knows yet which of the two is wrong, so it hands out no command, and no next step.
+    expect(second.code).toBe(1)
+    for (const both of [key, other]) expect(second.out).toContain(both)
+    expect(second.out).toMatch(/by phone or message/)
+    expect(second.out).not.toMatch(/update trust|Next:|To run this version/)
+
+    await writeFile(file, "not a key\n")
+    expect((await it.install()).code).toBe(1)
+  })
+
+  it("installs without a key in the code, and pins none", async () => {
+    const it = await machine("Linux", docker)
+    const done = await it.install()
+    expect(done.code, done.out).toBe(0)
+    await expect(it.pin()).rejects.toThrow()
+    // Not on the PATH yet: what it says to type next works all the same.
+    expect(done.out).toContain(`${it.command} join`)
+  })
+
+  it.each([
+    [
+      "this user may not use Docker",
+      { docker: "echo 'permission denied while trying to connect' >&2; exit 1", id: "echo me" },
+      "sudo usermod -aG docker me",
+    ],
+    [
+      "the new group does not count yet",
+      { docker: "echo 'permission denied' >&2; exit 1", id: "echo docker" },
+      "restart",
+    ],
+    [
+      "Docker does not run",
+      { docker: "echo 'Cannot connect to the Docker daemon' >&2; exit 1" },
+      "sudo systemctl enable --now docker",
+    ],
+    [
+      "containers get no GPU",
+      {
+        "nvidia-smi": "exit 0",
+        docker: 'case "$*" in "run "*) echo "could not select device driver" >&2; exit 1 ;; esac',
+      },
+      "nvidia-container-toolkit",
+    ],
+  ])("says what to type when %s", async (_what, programs, advice) => {
+    const it = await machine("Linux", programs as Record<string, string>)
+    const { code, out } = await it.install()
+    expect(code).toBe(1)
+    expect(out).toContain(advice)
+    // And how to go on, as the line that got here would stop at the directory it made.
+    expect(out).toContain(`sh '${it.root}/apps/worker/install.sh'`)
+    expect(existsSync(it.command)).toBe(false)
+  })
+})
+
+// Where a real one would be found instead.
+it.skipIf(existsSync("/usr/bin/docker") || existsSync("/usr/bin/podman"))(
+  "says how to install Docker",
+  async () => {
+    const it = await machine("Linux", { "apt-get": "exit 0", id: "echo me" })
+    const { code, out } = await it.install()
+    expect(code).toBe(1)
+    expect(out).toContain("sudo apt install docker.io && sudo usermod -aG docker me\n")
+  },
+)
+
+describe("schwartz-worker join", () => {
+  const COMMAND = `schwartz-worker enroll --coordinator=https://node.example.org --coordinator-key=${key} --token=${"A".repeat(22)}`
+  const joining = async (pasted: string) => {
+    const it = await machine("Linux", docker)
+    await it.install()
+    const done = await it.worker("join", pasted)
+    const enrolled = (await it.calls()).split("\n").filter((c) => / enroll /.test(c))
+    return { ...it, ...done, enrolled }
+  }
+
+  it("hands the pasted command over, then asks for a model", async () => {
+    const { code, out, enrolled, calls } = await joining(`  ${COMMAND} \r\n`)
+    expect(code, out).toBe(0)
+    expect(enrolled).toHaveLength(1)
+    expect(enrolled[0]).toMatch(new RegExp(`${COMMAND.slice("schwartz-worker ".length)}$`))
+    expect(await calls()).toMatch(/enroll [\s\S]*model choose\n/)
+    expect(out).toContain("schwartz-worker service install")
+  })
+
+  it.each([
+    ["another program", "touch pwned"],
+    ["another command of ours", "schwartz-worker update trust x"],
+    ["a second command", `${COMMAND}; touch pwned`],
+    ["a substitution", `${COMMAND}$(touch pwned)`],
+    ["a redirection", `${COMMAND} > pwned`],
+    ["a wildcard", `${COMMAND} *`],
+    ["nothing", ""],
+  ])("runs nothing of what was pasted: %s", async (_what, pasted) => {
+    const { code, enrolled, dir } = await joining(`${pasted}\n`)
+    expect(code).toBe(1)
+    expect(enrolled).toEqual([])
+    expect(await readdir(dir)).not.toContain("pwned")
+  })
+
+  // The person's own shell, in a terminal, with `join` started from it. What `join` leaves in the
+  // terminal's input when it ends, however it ends, that shell would run.
+  const HARMFUL = "touch pwned\n"
+  /** The node, or a check, takes its time over `what`, and then ends like this. */
+  const slow = (what: string, code: number) => ({
+    docker: `[ -t 0 ] || cat > /dev/null; case "$*" in *"${what}"*) sleep 2; exit ${code} ;; esac`,
+  })
+  it.each<
+    [
+      what: string,
+      pasted: string,
+      late?: string,
+      programs?: Record<string, string>,
+      during?: string,
+    ]
+  >([
+    ["a second line", `${COMMAND}\n${HARMFUL}`],
+    ["Ctrl-C", `\x03\n${HARMFUL}`],
+    ["Ctrl-C twice", `\x03\x03\n${HARMFUL}`],
+    ["Ctrl-D", `\x04${HARMFUL}`],
+    ["Ctrl-Z", `\x1a\n${HARMFUL}`],
+    ["Ctrl-\\", `\x1c\n${HARMFUL}`],
+    ["the command, then Ctrl-C", `${COMMAND}\n\x03\n${HARMFUL}`],
+    ["a line that comes late", `\x03\n`, HARMFUL],
+    ["a second line, and the node refuses", `${COMMAND}\n${HARMFUL}`, "", slow(" enroll ", 1)],
+    ["a paste during a check that fails", HARMFUL, "", slow("--joining", 1), "--joining"],
+    ["Ctrl-C during the check", `\x03\n${HARMFUL}`, "", slow("--joining", 0), "--joining"],
+    ["Ctrl-C while the page is awaited", `${COMMAND}\n`, `\x03\n${HARMFUL}`, slow(" enroll ", 0)],
+  ])("leaves nothing of a paste for the shell: %s", async (...row) => {
+    const [, pasted, late = "", programs = docker, during] = row
+    const it = await machine("Linux", programs)
+    await it.install()
+    const shell = "/bin/bash --norc --noprofile -i"
+    // `cat`: on a Mac `script` takes no socket, which is what Node.js would give it.
+    const terminal =
+      process.platform === "darwin"
+        ? `script -q /dev/null ${shell}`
+        : `script -qec '${shell}' /dev/null`
+    const child = spawn("/bin/sh", ["-c", `cat | ${terminal}`], {
+      cwd: it.dir,
+      env: { HOME: it.home, PATH: `${it.bin}:/usr/bin:/bin:/usr/sbin:/sbin` },
+      detached: true,
+    })
+    let out = ""
+    child.stdout.on("data", (d: Buffer) => {
+      out += d
+    })
+    const shows = async (text: () => boolean | Promise<boolean>) =>
+      expect.poll(text, { timeout: 20_000, interval: 50, message: out }).toBe(true)
+    try {
+      await shows(() => /bash-[\d.]+[$#] $/.test(out))
+      child.stdin.write(`'${it.command}' join; echo it-"ended"\n`)
+      await shows(async () =>
+        during === undefined ? out.includes("\r\n> ") : (await it.calls()).includes(during),
+      )
+      child.stdin.write(pasted)
+      // Longer than the pauses that a terminal's paste has by itself.
+      if (late !== "") await new Promise((r) => setTimeout(r, 500))
+      if (programs !== docker && late !== "")
+        await shows(async () => (await it.calls()).includes(" enroll "))
+      child.stdin.write(late)
+      await shows(() => out.includes("it-ended") || existsSync(join(it.dir, "pwned")))
+      // The shell reads on now, and runs what is left. This comes after it.
+      child.stdin.write('echo shell-"done"\n')
+      await shows(() => out.includes("shell-done"))
+      expect(await readdir(it.dir)).not.toContain("pwned")
+    } finally {
+      if (child.pid !== undefined) process.kill(-child.pid, "SIGHUP")
+    }
+  })
+
+  it("refuses a command that names another key than the code", async () => {
+    const it = await machine("Linux", docker)
+    await writeFile(join(it.root, "apps/worker/release.pub"), `${key}\n`)
+    await it.install()
+    const other = `${COMMAND} --release-key=${generateKeyPair().publicKey}`
+    for (const { code, out } of [
+      await it.worker("join", `${other}\n`),
+      await it.worker(other.slice(16)),
+    ]) {
+      expect(code).toBe(1)
+      expect(out).toContain("another release key")
+    }
+    expect(await it.calls()).not.toContain(" enroll ")
+    expect((await it.worker("join", `${COMMAND} --release-key=${key}\n`)).code).toBe(0)
+  })
+})
+
+describe("schwartz-worker service", () => {
+  const systemd = {
+    ...docker,
+    systemctl: "exit 0",
+    "systemd-run": 'shift 4; "$@"',
+    loginctl: `case "$1" in enable-linger) touch "$HOME/lingers" ;; *) [ ! -e "$HOME/lingers" ] || echo Linger=yes ;; esac`,
+  }
+  const unitOf = (home: string) => join(home, ".config/systemd/user/schwartz-worker.service")
+
+  it("sets up systemd, says how it is, and removes itself", async () => {
+    const it = await machine("Linux", systemd)
+    await it.install()
+    expect((await it.worker("service status")).code).toBe(1)
+    const installed = await it.worker("service install")
+    expect(installed.code, installed.out).toBe(0)
+    expect(await readFile(unitOf(it.home), "utf8")).toContain(
+      "ExecStart=%h/.local/bin/schwartz-worker run\n",
+    )
+    expect(await it.calls()).toMatch(/systemctl --user enable [\s\S]*loginctl enable-linger/)
+    expect(await it.worker("service status")).toMatchObject({
+      code: 0,
+      out: expect.stringContaining("journalctl --user -u schwartz-worker"),
+    })
+    // A file that someone changed is kept beside the new one.
+    await writeFile(unitOf(it.home), "[Service]\nNice=5\n")
+    expect((await it.worker("service install")).out).toContain("service.old")
+    expect(await readFile(`${unitOf(it.home)}.old`, "utf8")).toContain("Nice=5")
+    const removed = await it.worker("service remove")
+    expect(removed.code, removed.out).toBe(0)
+    expect(existsSync(unitOf(it.home))).toBe(false)
+    expect(await it.calls()).toContain("systemctl --user disable")
+  })
+
+  it("installs nothing if services of this user may not use Docker, or there is no systemd", async () => {
+    const denied = await machine("Linux", { ...systemd, "systemd-run": "exit 1" })
+    await denied.install()
+    const { code, out } = await denied.worker("service install")
+    expect(code).toBe(1)
+    expect(out).toMatch(/restart/i)
+    expect(existsSync(unitOf(denied.home))).toBe(false)
+
+    const without = await machine("Linux", { ...systemd, systemctl: "exit 1" })
+    await without.install()
+    expect(await without.worker("service install")).toMatchObject({
+      code: 1,
+      out: expect.stringContaining("systemd=true"),
+    })
+  })
+
+  it.skipIf(process.platform !== "darwin")("sets up launchd on a Mac", async () => {
+    // Installing on a Mac downloads things, so the command is the one for Linux, moved to a Mac.
+    const it = await machine("Linux", {
+      ...docker,
+      launchctl: `case "$1" in print) [ -e "$HOME/loaded" ] && echo "state = running" ;; bootstrap) touch "$HOME/loaded" ;; bootout) rm "$HOME/loaded" ;; esac`,
+    })
+    await it.install()
+    await writeFile(join(it.bin, "uname"), "#!/bin/sh\necho Darwin\n")
+    const plist = join(it.home, "Library/LaunchAgents/schwartz-worker.plist")
+    for (let twice = 0; twice < 2; twice++) {
+      const installed = await it.worker("service install")
+      expect(installed.code, installed.out).toBe(0)
+    }
+    const { stdout } = await run("plutil", ["-convert", "json", "-o", "-", plist])
+    expect(JSON.parse(stdout)).toMatchObject({
+      Label: "schwartz-worker",
+      ProgramArguments: ["/usr/bin/caffeinate", "-i", it.command, "run"],
+      RunAtLoad: true,
+      KeepAlive: true,
+    })
+    expect((await it.worker("service status")).code).toBe(0)
+    expect((await it.worker("service remove")).code).toBe(0)
+    expect(existsSync(plist)).toBe(false)
+    expect((await it.worker("service status")).code).toBe(1)
+  })
+})
+
+describe("schwartz-worker uninstall", () => {
+  const images = {
+    docker: `case "$*" in "images "*) [ -e "$HOME/gone" ] || echo schwartz-worker:latest; echo mine:latest; echo my/schwartz-worker:1 ;; "ps -q "*) cat "$HOME/running" 2> /dev/null || true ;; "image rm "*) touch "$HOME/gone" ;; esac`,
+    systemctl: "exit 0",
+    "systemd-run": "exit 0",
+    loginctl: "echo yes",
+  }
+  const installed = async () => {
+    const it = await machine("Linux", images)
+    await writeFile(join(it.root, "apps/worker/release.pub"), `${key}\n`)
+    await it.install()
+    await it.worker("service install")
+    const data = join(it.home, ".local/share/schwartz-worker")
+    await mkdir(join(data, "versions/abc/src"), { recursive: true })
+    return { ...it, data }
+  }
+
+  it("keeps the machine's identity and models unless told otherwise", async () => {
+    const it = await installed()
+    const { code, out } = await it.worker("uninstall", "\n")
+    expect(code, out).toBe(0)
+    expect(existsSync(it.command)).toBe(false)
+    expect(existsSync(join(it.home, ".config/systemd/user/schwartz-worker.service"))).toBe(false)
+    // The pin goes with the identity: the machine that comes back trusts whom it trusted.
+    expect(await readdir(it.data)).toEqual(["update"])
+    // By our own names: an operator may have named the same image, or one built on it.
+    const removed = (await it.calls()).split("\n").filter((c) => c.startsWith("docker image rm"))
+    expect(removed).toContain("docker image rm schwartz-worker:latest")
+    expect(removed.join("\n")).not.toMatch(/mine|my\/|node| -f|--force/)
+    expect(await it.calls()).not.toContain("volume rm")
+    // It did not make the checkout, and does not delete it.
+    expect(existsSync(it.root)).toBe(true)
+    expect(out).toContain(it.root)
+  })
+
+  it("deletes all of it on a yes", async () => {
+    const it = await installed()
+    const { code, out } = await it.worker("uninstall", "yes\n")
+    expect(code, out).toBe(0)
+    expect(await it.calls()).toContain("docker volume rm schwartz-worker")
+    expect(existsSync(it.data)).toBe(false)
+  })
+
+  it("deletes nothing while a worker runs", async () => {
+    const it = await installed()
+    await writeFile(join(it.home, "running"), "feedbeef\n")
+    expect((await it.worker("uninstall", "yes\n")).code).toBe(1)
+    expect(existsSync(it.command)).toBe(true)
+    expect(await it.calls()).not.toMatch(/volume rm|image rm/)
+  })
+
+  it.skipIf(process.platform !== "darwin")("asks the lock on the data on a Mac", async () => {
+    const it = await installed()
+    await writeFile(join(it.bin, "uname"), "#!/bin/sh\necho Darwin\n")
+    await writeFile(join(it.bin, "launchctl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+    const script = await readFile(it.command, "utf8")
+    await writeFile(it.command, script.replace("engine='docker'", "engine=''"))
+    await mkdir(join(it.data, "home"))
+    const worker = new DatabaseSync(join(it.data, "home/lock"))
+    worker.exec("BEGIN EXCLUSIVE")
+    const refused = await it.worker("uninstall", "yes\n")
+    expect(refused.code, refused.out).toBe(1)
+    expect(refused.out).toContain("still runs")
+    expect(existsSync(it.command)).toBe(true)
+    worker.close()
+    const done = await it.worker("uninstall", "yes\n")
+    expect(done.code, done.out).toBe(0)
+    expect(existsSync(it.data)).toBe(false)
+  })
+})

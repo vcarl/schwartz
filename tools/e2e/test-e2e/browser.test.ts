@@ -46,7 +46,6 @@ it("an invited stranger joins a machine, sees its jobs live, drains, resumes and
     )
     await boss.page.getByRole("link", { name: "Receipts" }).click()
     await caption(boss.page, "The owner watches Receipts. Nothing is reloaded")
-    s.startVerifier()
     const worker = home.start()
     const first = await s.addJob("job-1")
     await visible(

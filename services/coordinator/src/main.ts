@@ -11,6 +11,7 @@ import {
   addJob,
   addModel,
   addRuntime,
+  addSupportedRuntimes,
   enroll,
   inviteWithLink,
   requeueJob,
@@ -56,58 +57,112 @@ const file = (name: string) => ({ file: Argument.String(name) })
 const jobId = { jobId: Argument.String("jobId") }
 
 const account = Command.make("account").pipe(
+  Command.withDescription("Accounts of people who have signed up"),
   Command.withSubcommands([
     Command.make("reset", { handle: Argument.String("handle") }, ({ handle }) =>
       printed(resetAccount(handle)).pipe(database),
+    ).pipe(
+      Command.withDescription(
+        "Remove an account's passkeys and sessions, for one that is lost or stolen; prints its machines and the accounts it invited",
+      ),
     ),
   ]),
 )
 const runtime = Command.make("runtime").pipe(
+  Command.withDescription("The runtime builds that workers may run"),
   Command.withSubcommands([
     Command.make(
       "add",
       { family: Argument.String("family"), digest: Argument.String("digest") },
       ({ family, digest }) => printed(addRuntime(family, digest)).pipe(database),
+    ).pipe(
+      Command.withDescription(
+        "Register a runtime build, by its digest, for a family such as llamacpp",
+      ),
+    ),
+    Command.make("add-supported", {}, () => printed(addSupportedRuntimes).pipe(database)).pipe(
+      Command.withDescription(
+        "Register every llama.cpp build that the worker's installer can install",
+      ),
     ),
   ]),
 )
 const model = Command.make("model").pipe(
+  Command.withDescription("The models that jobs may use"),
   Command.withSubcommands([
     Command.make(
       "add",
       { ...file("modelspec.json"), sources: Flag.String("sources").pipe(Flag.optional) },
       ({ file, sources }) => printed(addModel(file, sources)).pipe(database),
+    ).pipe(
+      Command.withDescription(
+        "Add a model from its spec, or give one new download sources; prints its digest",
+      ),
     ),
   ]),
 )
 const job = Command.make("job").pipe(
+  Command.withDescription("The queue of jobs"),
   Command.withSubcommands([
     Command.make("add", file("job.json"), ({ file }) =>
       printed(addJob(file)).pipe(database, store, settings),
+    ).pipe(
+      Command.withDescription(
+        "Queue a job from a file; prints its id, and warns if no worker can take it",
+      ),
     ),
-    Command.make("requeue", jobId, ({ jobId }) => printed(requeueJob(jobId)).pipe(database)),
-    Command.make("show", jobId, ({ jobId }) => printed(showJob(jobId)).pipe(database, settings)),
+    Command.make("requeue", jobId, ({ jobId }) => printed(requeueJob(jobId)).pipe(database)).pipe(
+      Command.withDescription("Queue a job again that ran out of attempts, with 5 more"),
+    ),
+    Command.make("show", jobId, ({ jobId }) =>
+      printed(showJob(jobId)).pipe(database, settings),
+    ).pipe(Command.withDescription("Show a job's state, why it waits, and its receipts")),
   ]),
 )
 const repository = Command.make("repository").pipe(
+  Command.withDescription("The git repository with the code that this node and its workers run"),
   Command.withSubcommands([
     Command.make("create", { from: Argument.String("from") }, ({ from }) =>
       printed(createRepository(from)),
+    ).pipe(
+      Command.withDescription(
+        "Make REPOSITORY_DIR from a clone, with the commit that is checked out there",
+      ),
     ),
-    Command.make("token", {}, () => printed(createPushToken).pipe(database)),
-    Command.make("revoke", {}, () => printed(revokePushToken).pipe(database)),
+    Command.make("token", {}, () => printed(createPushToken).pipe(database)).pipe(
+      Command.withDescription(
+        "Make a new push token, which ends the one before it; prints it once",
+      ),
+    ),
+    Command.make("revoke", {}, () => printed(revokePushToken).pipe(database)).pipe(
+      Command.withDescription("End the push token without making a new one"),
+    ),
   ]),
 )
 
 const coordinator = Command.make("coordinator").pipe(
   Command.withSubcommands([
-    Command.make("keygen", {}, () => printed(keygen)),
-    Command.make("migrate", {}, () => printed(migrateAll).pipe(database, store, key)),
-    Command.make("serve", {}, () => serve.pipe(database, store, key)),
+    Command.make("keygen", {}, () => printed(keygen)).pipe(
+      Command.withDescription(
+        "Make the node's signing key at COORDINATOR_KEY_FILE; refuses to overwrite one",
+      ),
+    ),
+    Command.make("migrate", {}, () => printed(migrateAll).pipe(database, store, key)).pipe(
+      Command.withDescription(
+        "Prepare the database and the bucket, for a first start or a new version",
+      ),
+    ),
+    Command.make("serve", {}, () => serve.pipe(database, store, key)).pipe(
+      Command.withDescription("Run the coordinator until SIGTERM"),
+    ),
     Command.make(
       "enroll",
       { ...file("request.json"), operator: Flag.String("operator") },
       ({ file, operator }) => printed(enroll(file, operator)).pipe(database, key),
+    ).pipe(
+      Command.withDescription(
+        "Enroll a machine by hand from the request that `schwartz-worker init` printed",
+      ),
     ),
     Command.make(
       "invite",
@@ -116,16 +171,22 @@ const coordinator = Command.make("coordinator").pipe(
         for: Flag.String("for").pipe(Flag.optional),
       },
       ({ role, for: handle }) => printed(inviteWithLink(role, handle)).pipe(database),
+    ).pipe(
+      Command.withDescription(
+        "Print a sign-up link for a new owner or operator, or with --for a new passkey for an account",
+      ),
     ),
     Command.make("revoke", { workerId: Argument.String("workerId") }, ({ workerId }) =>
       printed(revoke(workerId)).pipe(database),
-    ),
+    ).pipe(Command.withDescription("Bar a machine's key for good")),
     account,
     runtime,
     model,
     job,
     repository,
-    Command.make("usage", jobId, ({ jobId }) => printed(usageOf(jobId)).pipe(database)),
+    Command.make("usage", jobId, ({ jobId }) => printed(usageOf(jobId)).pipe(database)).pipe(
+      Command.withDescription("Print the usage record of each of a job's tickets"),
+    ),
   ]),
 )
 

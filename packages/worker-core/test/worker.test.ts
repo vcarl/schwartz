@@ -187,17 +187,18 @@ it("waits before polling again unless the last receipt was accepted", async () =
       yield* Fiber.interrupt(fiber)
     }),
   )
-  expect(stub.kinds().slice(0, 4)).toEqual(["poll", "heartbeat", "release", "poll"])
-  const [released, again] = stub.requests
-    .slice(2, 4)
+  // Before it waits, it asks whether the node pauses it (SPEC §6.8).
+  expect(stub.kinds().slice(0, 5)).toEqual(["poll", "heartbeat", "release", "pause", "poll"])
+  const [released, , again] = stub.requests
+    .slice(2, 5)
     .map((r) => Date.parse(String(r.body["signedAt"])))
   expect((again ?? 0) - (released ?? 0)).toBeGreaterThan(900) // pollSeconds is 1
 })
 
 it.each([
-  ["revoked-key", /revoked.*stop the worker.*owner.*Add machine/i, 1],
-  ["unknown-key", /does not know this machine.*Add machine/i, 1],
-  ["wrong-node", /another node.*Add machine/i, 3],
+  ["revoked-key", /revoked.*owner.*schwartz-worker join/, 1],
+  ["unknown-key", /does not know this machine.*schwartz-worker join/, 1],
+  ["wrong-node", /another node.*schwartz-worker join/, 3],
   ["clock-skew", /clock is 90 s behind.*time synchronization/i, 3],
 ] as const)(
   "says what to do when a poll is refused with %s, and stays up",
@@ -369,7 +370,7 @@ it("init never replaces a saved hardware id (SPEC §4.3)", () => {
   loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
   expect(() => loadMachine(home, config.coordinatorPublicKey, true, "cpu")).toThrow(
-    /new WORKER_HOME/,
+    /schwartz-worker join/,
   )
   expect(readFileSync(join(home, "hardware-id"), "utf8")).toBe("0".repeat(64))
 })

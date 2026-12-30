@@ -61,7 +61,7 @@
                   "@effect/rpc": "Effect 3 package. Use effect's rpc modules (SPEC §9.4).",
                   "@effect/cli": "Effect 3 package. Use effect's cli modules (SPEC §9.4).",
                   "@effect/experimental": "Effect 3 package (SPEC §9.4).",
-                  "@schwartz/contracts/job-file": "Holds expected answers; worker code never sees them (SPEC §3.5).",
+                  "@schwartz/contracts/job-file": "Holds a job's purpose; worker code never sees it (SPEC §6.7).",
                   "@schwartz/contracts/fixtures": "Only the fake runtime file and tests may use the fixtures."
                 }
               }
@@ -85,7 +85,7 @@
                   "@effect/rpc": "Effect 3 package. Use effect's rpc modules (SPEC §9.4).",
                   "@effect/cli": "Effect 3 package. Use effect's cli modules (SPEC §9.4).",
                   "@effect/experimental": "Effect 3 package (SPEC §9.4).",
-                  "@schwartz/contracts/job-file": "Holds expected answers; worker code never sees them (SPEC §3.5)."
+                  "@schwartz/contracts/job-file": "Holds a job's purpose; worker code never sees it (SPEC §6.7)."
                 }
               }
             }
