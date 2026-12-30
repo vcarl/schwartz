@@ -1,4 +1,4 @@
-/** docs/JOIN.md as data: the tests run what it says, so a wrong step fails them. */
+/** docs/JOIN.md and its reference as data: the tests run what they say, so a wrong step fails them. */
 import { execFile } from "node:child_process"
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises"
 import { createServer as createHttps, type Server } from "node:https"
@@ -8,13 +8,15 @@ import { ROOT } from "./harness.ts"
 
 const run = promisify(execFile)
 
-const guide = readFile(join(ROOT, "docs/JOIN.md"), "utf8")
+const guide = Promise.all(
+  ["docs/JOIN.md", "docs/JOIN-REFERENCE.md"].map((file) => readFile(join(ROOT, file), "utf8")),
+).then((files) => files.join("\n"))
 
 /** The `index`th fenced block under the heading `title` (`##` or `###`), as lines. */
 export const guideBlock = async (title: string, index = 0): Promise<Array<string>> => {
   const lines = (await guide).split("\n")
   const start = lines.findIndex((l) => /^#{2,3} /.test(l) && l.replace(/^#+ /, "") === title)
-  if (start < 0) throw new Error(`docs/JOIN.md has no heading "${title}"`)
+  if (start < 0) throw new Error(`the guide has no heading "${title}"`)
   const blocks: Array<Array<string>> = []
   let open: Array<string> | null = null
   for (const line of lines.slice(start + 1)) {
@@ -28,15 +30,8 @@ export const guideBlock = async (title: string, index = 0): Promise<Array<string
     } else open?.push(line)
   }
   const block = blocks[index]
-  if (block === undefined) throw new Error(`docs/JOIN.md has no block ${index} under "${title}"`)
+  if (block === undefined) throw new Error(`the guide has no block ${index} under "${title}"`)
   return block
-}
-
-/** Every inline code span of the bullet that starts with `**<label>:**`. */
-export const guideSpans = async (label: string): Promise<Array<string>> => {
-  const line = (await guide).split("\n").find((l) => l.startsWith(`- **${label}:**`))
-  if (line === undefined) throw new Error(`docs/JOIN.md has no bullet "${label}"`)
-  return [...line.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? "")
 }
 
 /** A self-signed certificate for `host` (an IP address), and a server that answers some files. */
@@ -76,16 +71,13 @@ export const publishUpdate = async (
   repository: string,
   keyFile: string,
   node: string,
-): Promise<{ readonly id: string; readonly commit: string; readonly releaseKey: string }> => {
+): Promise<{ readonly id: string; readonly commit: string; readonly installLine: string }> => {
   const tool = (...args: Array<string>) =>
     run(process.execPath, [join(ROOT, "tools/update/src/main.ts"), ...args], { cwd: repository })
   return JSON.parse((await tool("release", node, "--key", keyFile)).stdout)
 }
 
-/** This repository with one more commit, which changes the worker's program but not what it does. */
-export const nextVersion = async (dir: string): Promise<string> => {
-  await run("git", ["clone", "--quiet", ROOT, dir])
-  await appendFile(join(dir, "apps/worker/src/main.ts"), "// The next version.\n")
+const commit = async (dir: string, message: string, file: string) => {
   const git = (...args: Array<string>) =>
     run(
       "git",
@@ -95,9 +87,31 @@ export const nextVersion = async (dir: string): Promise<string> => {
       ],
       { cwd: dir },
     )
-  await git("commit", "--quiet", "-m", "the next version", "apps/worker/src/main.ts")
+  await git("add", file)
+  await git("commit", "--quiet", "-m", message, file)
   return dir
 }
+
+/** The owner's copy of this repository, with their release key in it (README, Worker updates). */
+export const ownersCopy = async (dir: string, releaseKey: string): Promise<string> => {
+  await run("git", ["clone", "--quiet", ROOT, dir])
+  await writeFile(join(dir, "apps/worker/release.pub"), `${releaseKey}\n`)
+  return commit(dir, "our release key", "apps/worker/release.pub")
+}
+
+/** One more commit there, which changes the worker's program but not what it does. */
+export const nextVersion = async (dir: string): Promise<string> => {
+  await appendFile(join(dir, "apps/worker/src/main.ts"), "// The next version.\n")
+  return commit(dir, "the next version", "apps/worker/src/main.ts")
+}
+
+/** The digests that `runtime add-supported` registers. */
+export const supportedBuilds = async (): Promise<Array<string>> =>
+  [
+    ...(await readFile(join(ROOT, "apps/worker/image/runtimes.txt"), "utf8")).matchAll(
+      /^build \S+ (\S+)$/gm,
+    ),
+  ].map((m) => m[1] ?? "")
 
 export const docker = async (...args: Array<string>): Promise<string> =>
   (await run("docker", args, { maxBuffer: 64 * 1024 * 1024 })).stdout

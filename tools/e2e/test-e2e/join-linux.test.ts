@@ -2,7 +2,7 @@
  * M2: docs/JOIN.md for "Linux on CPU", followed literally in a Linux container (the machine) that
  * drives this host's Docker engine through its socket and shares no files with it. The commands come
  * from the file itself, so a wrong step fails here. The runtime is the stand-in, laid over the image
- * the install built; the weights come from a local HTTPS server. The systemd unit cannot run here.
+ * the install built; the weights come from a local HTTPS server. There is no systemd here, so no service.
  * The code comes from the node, and so does an update, which is built and tried for real.
  */
 import { mkdtemp, readFile, rm } from "node:fs/promises"
@@ -26,7 +26,6 @@ import {
 import {
   containerHostIp,
   type Proc,
-  ROOT,
   type Scenario,
   spawnCommand,
   startScenario,
@@ -35,10 +34,11 @@ import {
 import {
   docker,
   guideBlock,
-  guideSpans,
   nextVersion,
+  ownersCopy,
   publishUpdate,
   serveOverHttps,
+  supportedBuilds,
   writeContext,
 } from "../src/join-guide.ts"
 import { jobState, tickets, updateStatus, waitForPolls, workerRows } from "../src/queries.ts"
@@ -55,7 +55,7 @@ const inMachine = (command: string, pathAdded = true): Proc =>
     "docker",
     [
       // The wrapper passes ALLOW_HTTP on from its caller: the node here is plain http.
-      ...["exec", "-w", "/root", "-e", "ALLOW_HTTP=1", "-e", "UPDATE_SECONDS=5"],
+      ...["exec", "-i", "-w", "/root", "-e", "ALLOW_HTTP=1", "-e", "UPDATE_SECONDS=5"],
       ...(pathAdded ? ["-e", `PATH=${PATH_IN_MACHINE}`] : []),
       ...[MACHINE, "sh", "-c", command],
     ],
@@ -133,8 +133,9 @@ describe("Linux on CPU", () => {
     closeScenario = started.close
     const s = scenario
     const releaseKey = s.releaseKey.file
-    const pushTo = await s.hostCode(ROOT)
-    const { commit } = await publishUpdate(ROOT, releaseKey, pushTo)
+    const copy = await ownersCopy(join(scratch, "copy"), s.releaseKey.releaseKey)
+    const pushTo = await s.hostCode(copy)
+    const { commit, installLine } = await publishUpdate(copy, releaseKey, pushTo)
 
     // The machine, in its own network. Git is in its image.
     await docker("network", "create", NETWORK)
@@ -154,18 +155,21 @@ describe("Linux on CPU", () => {
     )
 
     const node = `http://${await containerHostIp()}:${new URL(s.origin).port}`
-    const install = [...(await guideBlock("Install")), ...(await guideBlock("Install", 1))]
-      .join(" && \\\n")
+    const [example = ""] = await guideBlock("Install")
+    const install = example
       .replace("https://node.example.org", node)
+      .replace("FULL_COMMIT_ID", commit)
+    // The tool prints what the guide shows. It knows only the address that the owner pushes to.
+    expect(installLine.replace(s.coordinatorUrl, node)).toBe(install)
     const installed = await ok(await logged("Install", install, inMachine(install, false)))
     expect(installed.stderr()).toContain("Installed /root/.local/bin/schwartz-worker.")
-    expect(installed.stdout()).toContain(`${commit.slice(0, 20)}\n`)
-    // The script says the directory is not on the PATH, as the guide says it may: it is added above.
-    expect(installed.stderr()).toContain("Add /root/.local/bin to your PATH")
+    // The directory is not on the PATH, so it says what to type: it is added above.
+    expect(installed.stderr()).toContain("Next: /root/.local/bin/schwartz-worker join")
 
-    const [check] = await guideBlock("Check")
-    const doctor = await ok(await logged("Check", check ?? "", inMachine(check ?? "")))
-    expect(doctor.stdout()).toContain('"passed":true')
+    const check = "schwartz-worker doctor"
+    const doctor = await ok(await logged("Check", check, inMachine(check)))
+    expect(doctor.stdout()).toBe("")
+    expect(await supportedBuilds()).toContain(/build ([0-9a-f]{64})/.exec(doctor.stderr())?.[1])
 
     // The stand-in replaces llama.cpp in the image the install built; its CA lets the worker trust the weights server.
     const standIn = await installStandIn(scratch)
@@ -207,21 +211,34 @@ describe("Linux on CPU", () => {
     const alice = await newPerson(browser)
     await signUp(alice, s, await operatorInvite(boss), "alice")
     const joinCommand = await addMachine(alice)
-    const proc = inMachine(joinCommand)
+    const [join_ = ""] = await guideBlock("Join")
+    const proc = inMachine(join_)
+    const type = (text: string) => void proc.child.stdin?.write(`${text}\n`)
+    type(joinCommand)
     const printed = await wordsPrinted(proc)
     await visible(alice.page.getByRole("list", { name: "Fingerprint words" }))
     expect(await wordsShown(alice)).toEqual(printed)
     await alice.page.getByRole("button", { name: /^Confirm machine / }).click()
-    await ok(await logged("Join: the command from the console", joinCommand, proc))
-    expect(proc.stderr()).toContain("these twelve words")
-    const workerId = (
-      JSON.parse(proc.stdout().trim().split("\n").at(-1) ?? "{}") as { workerId: string }
-    ).workerId
+    // The used command goes from the page.
+    await waitFor(
+      "the command to go",
+      async () => (await alice.page.getByLabel("Enrollment command").count()) === 0,
+    )
+    await waitFor("the models", async () => proc.stderr().includes("Which one?"))
+    type("1")
+    proc.child.stdin?.end()
+    await ok(await logged("Join", join_, proc))
+    expect(proc.stderr()).toMatch(/1\) .* stand-in/)
+    expect(proc.stderr()).toContain("Chosen: stand-in")
+    // The code held the key.
+    expect(proc.stderr()).not.toContain("twelve words")
+    const workerId = (await workerRows(s))[0]?.id ?? ""
 
-    const models = await guideBlock("Choose models")
-    const chooseCommand = models.map((l) => l.replace("<name>", "stand-in")).join("\n")
-    const chosen = await ok(await logged("Choose models", chooseCommand, inMachine(chooseCommand)))
-    expect(chosen.stdout() + chosen.stderr()).toContain("stand-in")
+    // No systemd in this container: it says so, and what else to do.
+    const [serviceCommand = ""] = await guideBlock("Keep it running")
+    const service = inMachine(serviceCommand)
+    await logged("Keep it running", serviceCommand, service)
+    expect(service.stderr()).toContain("schwartz-worker run")
 
     // Run unattended: what the service manager does, and starts again after a kill.
     s.startVerifier()
@@ -272,7 +289,7 @@ describe("Linux on CPU", () => {
 
     // An update, read and approved on the machine. The worker ends, and the service manager starts
     // the command again, which builds the update, tries it and becomes it.
-    const update = await publishUpdate(await nextVersion(join(scratch, "next")), releaseKey, pushTo)
+    const update = await publishUpdate(await nextVersion(copy), releaseKey, pushTo)
     await alice.page.getByRole("link", { name: "Machines" }).click()
     await visible(alice.page.getByText("An update waits for approval."))
     const show = await ok(
@@ -332,10 +349,8 @@ describe("Linux on CPU", () => {
         code: await worker.exited,
       },
     )
-    const leave = await guideSpans("Leave")
-    const removals = leave.filter((c) => /^docker (volume|image) rm /.test(c))
-    expect(removals).toHaveLength(2)
-    const leaving = ["rm ~/.local/bin/schwartz-worker", ...removals].join("\n")
+    const [leave = ""] = await guideBlock("Pause, stop, leave")
+    const leaving = `echo yes | ${leave}`
     await ok(await logged("Leave", leaving, inMachine(leaving)))
     expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
     expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
