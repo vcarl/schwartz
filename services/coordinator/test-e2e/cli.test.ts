@@ -75,7 +75,7 @@ it("says in --help what every command does", async () => {
       "--help",
     )
     const commands = (stdout.split("SUBCOMMANDS\n")[1] ?? "").trimEnd().split("\n")
-    for (const line of commands) expect(line).toMatch(/^ +\w+ {2,}\w+ \w+/)
+    for (const line of commands) expect(line).toMatch(/^ +[\w-]+ {2,}\w+ \w+/)
   }
 })
 

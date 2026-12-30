@@ -176,7 +176,8 @@ git update-ref refs/heads/main "$new"
 git pack-refs --all
 echo "$new"`)
   ).trim()
-  await ok(backUp)
+  // A backup is named after the second it began in, and refuses to share that with another.
+  await ok(`sleep 1\n${backUp}`)
 
   // Another machine, with nothing but the second backup.
   await removeStorage(true)
