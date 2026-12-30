@@ -122,6 +122,9 @@ const startService = () => {
   }
   return { stop, log: () => log + (current?.stderr() ?? "") }
 }
+const withLog = (e: Error) => {
+  throw new Error(`${e.message}\n${service?.log()}`)
+}
 const reaches = (state: string, at: string) =>
   waitFor(
     `the worker to be ${state}`,
@@ -130,9 +133,7 @@ const reaches = (state: string, at: string) =>
       return now?.state === state && now.commit === at
     },
     240,
-  ).catch((e) => {
-    throw new Error(`${e.message}\n${service?.log()}`)
-  })
+  ).catch(withLog)
 const works = async (reference: string) => {
   const job = await s.addJob(reference)
   await waitFor("the job", async () => (await jobState(s, job)).state === "accepted", 240)
@@ -161,9 +162,13 @@ beforeAll(async () => {
   await mkdir(join(dir, "data"))
   await writeFile(join(dir, "engine"), ENGINE)
   await chmod(join(dir, "engine"), 0o755)
+  // The label gets the name too: uninstalling a worker on this machine deletes all that has the real one.
+  const dockerfile = await readFile(join(ROOT, "apps/worker/Dockerfile"), "utf8")
+  const renamed = dockerfile.replace("\nLABEL schwartz-worker=", `\nLABEL ${NAME}=`)
+  expect(renamed).not.toBe(dockerfile)
+  await writeFile(join(s.dir, "Dockerfile"), renamed)
   await docker(
-    ...["build", "--file", join(ROOT, "apps/worker/Dockerfile"), "--target", "app"],
-    ...["--tag", BASE, ROOT],
+    ...["build", "--file", join(s.dir, "Dockerfile"), "--target", "app", "--tag", BASE, ROOT],
   )
 
   await mkdir(join(repo, "apps/worker"), { recursive: true })
@@ -173,7 +178,6 @@ beforeAll(async () => {
     "apps/worker/launcher.sh": await readFile(join(ROOT, "apps/worker/launcher.sh"), "utf8"),
     "apps/worker/install.sh": INSTALL,
     "image/Dockerfile": `FROM ${BASE}
-LABEL ${NAME}=true
 ENV RUNTIME=fake WORKER_HOME=/data COORDINATOR_URL=${node} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}
 RUN install -d -o node -g node -m 700 /data
 COPY entry.sh /entry.sh
@@ -214,12 +218,6 @@ afterAll(async () => {
   await quiet("image", "rm", BASE)
   await close?.()
 }, 120_000)
-
-it("the image of the worker carries the label that `clean` looks for", async () => {
-  expect(await docker("image", "inspect", "--format", "{{json .Config.Labels}}", BASE)).toContain(
-    '"schwartz-worker":',
-  )
-})
 
 it("runs the worker with a limit on processes and none on memory (SPEC ยง5.6)", async () => {
   service = startService()
@@ -280,7 +278,9 @@ it.each([
     await command("update", "show")
     await command("update", "approve", update.id.slice(0, 12))
     service = startService()
-    await waitFor("it to be undone", async () => service?.log().includes("was undone"), 300)
+    await waitFor("it to be undone", async () => service?.log().includes("was undone"), 300).catch(
+      withLog,
+    )
     await reaches("failed", first)
     if (how === "ends") expect(service.log()).toContain("the trial spoiled the data")
     else expect(service.log()).toContain("It took too long.")
@@ -298,12 +298,14 @@ it("removes what older versions and builds left behind, and nothing else (SPEC ย
   delete env["TRIAL_SECONDS"]
   await service?.stop()
   service = startService()
-  const build = async (label: string) => {
+  const build = async (lines: string) => {
     const context = join(s.dir, "untagged")
-    await writeContext(context, { Dockerfile: `FROM ${BASE}\nLABEL ${label}\nENV A=${label}\n` })
+    await writeContext(context, { Dockerfile: lines })
     return (await docker("build", "--quiet", context)).trim()
   }
-  const [ours, others] = [await build(`${NAME}=true`), await build(`other-${NAME}=true`)]
+  // Every stage of the Dockerfile hands its label on.
+  const ours = await build(`FROM ${BASE}\nENV A=1\n`)
+  const others = await build(`FROM scratch\nLABEL other-${NAME}=\n`)
   // Somebody's own image on top of ours keeps its tag.
   await docker("tag", NAME, `${NAME}-mine:1`)
 
