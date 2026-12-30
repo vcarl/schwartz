@@ -7,6 +7,7 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -15,6 +16,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
@@ -34,6 +36,7 @@ import {
   verifyObject,
 } from "@schwartz/contracts"
 import { Schema } from "effect"
+import { remove } from "./lock.ts"
 
 /** What the command keeps on the host, where the worker cannot write, and hands over at each start. */
 export interface UpdateSettings {
@@ -45,8 +48,8 @@ export interface UpdateSettings {
   /** The id of the update that was tried and undone. */
   readonly failed: string | null
   /**
-   * The id of the update that does not contain what this machine runs, which the command found out.
-   * It is installed only if the operator approves it, in automatic mode too (SPEC §4.16).
+   * The id of the update that the command does not install by itself, in automatic mode either: it does
+   * not contain what this machine runs (SPEC §4.16), or needs a newer command (SPEC §5.8).
    */
   readonly held: string | null
   /** What this installation was made from. */
@@ -228,17 +231,24 @@ export const saveHome = (home: string): void => {
 
 export const forgetHome = (home: string): void => {
   // In one step, so that nothing is ever put back from a copy that is half deleted.
-  rmSync(join(home, `${SAVED}.tmp`), { recursive: true, force: true })
+  remove(join(home, `${SAVED}.tmp`))
   if (existsSync(join(home, SAVED))) renameSync(join(home, SAVED), join(home, `${SAVED}.tmp`))
-  rmSync(join(home, `${SAVED}.tmp`), { recursive: true, force: true })
+  remove(join(home, `${SAVED}.tmp`))
 }
 
-/** Puts it back, without what was added since. If it stops half way, running it again finishes it. */
+/**
+ * Puts it back, without what was added since. If it stops half way, running it again finishes it. The
+ * version that was tried may have left anything here, except in the copy, which it cannot reach.
+ */
 export const restoreHome = (home: string): void => {
   const saved = join(home, SAVED)
+  chmodSync(home, 0o700)
   if (!existsSync(saved)) return
-  for (const name of readdirSync(home))
-    if (!stays(name)) rmSync(join(home, name), { recursive: true, force: true })
+  for (const name of readdirSync(home)) if (!stays(name)) remove(join(home, name))
+  const weights = join(home, "weights")
+  // A link to a directory may be the operator's own.
+  if (statSync(weights, { throwIfNoEntry: false })?.isDirectory() !== true) remove(weights)
+  else if (!lstatSync(weights).isSymbolicLink()) chmodSync(weights, 0o700)
   copyHome(saved, home)
   flush()
   forgetHome(home)
@@ -282,7 +292,7 @@ export const describeOffer = (offer: Offer, settings: UpdateSettings): string | 
     return `${what} was not installed on this machine. It is not tried again until the owner signs a new one, or you read it with \`schwartz-worker update show\` and approve it.`
   if (installsItself(offer, settings)) return `${what} is installed after the current job`
   return settings.mode === "automatic"
-    ? `${what} waits for your approval, although this machine is in automatic mode: it does not contain what this machine runs, so it goes back or comes from a fork. To read what it changes: schwartz-worker update show.`
+    ? `${what} does not install by itself, although this machine is in automatic mode: it goes back, comes from a fork, or needs a newer schwartz-worker command. To see which, and what it changes: schwartz-worker update show.`
     : `${what} waits for your approval. To read what it changes: schwartz-worker update show. None of it runs before you approve it. Until then this machine keeps the version it has; if the node stops accepting that version, the machine gets no work until you approve.`
 }
 

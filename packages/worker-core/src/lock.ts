@@ -1,7 +1,33 @@
 /** One daemon at a time uses a worker home (SPEC §5.6), and one process at a time downloads into it. */
+import { execFileSync } from "node:child_process"
+import { chmodSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Effect } from "effect"
+
+/** Deletes it, also if it holds directories that nobody may enter. */
+export const remove = (path: string): void => {
+  try {
+    rmSync(path, { recursive: true, force: true })
+  } catch {
+    execFileSync("chmod", ["-R", "u+rwX", path], { stdio: "ignore" })
+    rmSync(path, { recursive: true, force: true })
+  }
+}
+
+class Held extends Error {}
+
+const take = (path: string): DatabaseSync => {
+  const db = new DatabaseSync(path)
+  try {
+    db.exec("BEGIN EXCLUSIVE")
+  } catch (e) {
+    db.close()
+    // 5 is SQLITE_BUSY.
+    throw (e as { errcode?: number }).errcode === 5 ? new Held() : e
+  }
+  return db
+}
 
 /**
  * Holds the home until the scope closes. The lock is SQLite's, which is the operating system's: it
@@ -10,15 +36,16 @@ import { Effect } from "effect"
 const lock = (home: string, name: string, held: string) =>
   Effect.acquireRelease(
     Effect.sync(() => {
-      const db = new DatabaseSync(join(home, name))
       try {
-        db.exec("BEGIN EXCLUSIVE")
+        return take(join(home, name))
       } catch (e) {
-        db.close()
-        // 5 is SQLITE_BUSY.
-        throw (e as { errcode?: number }).errcode === 5 ? new Error(held) : e
+        if (e instanceof Held) throw new Error(held)
+        // No lock at all, so nobody holds it: what a bad version left must not stop the one before it
+        // (SPEC §5.8).
+        chmodSync(home, 0o700)
+        for (const end of ["", "-journal", "-wal", "-shm"]) remove(join(home, name + end))
+        return take(join(home, name))
       }
-      return db
     }),
     (db) => Effect.sync(() => db.close()),
   )

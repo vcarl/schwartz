@@ -7,8 +7,10 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs"
 import { createServer } from "node:net"
@@ -19,6 +21,7 @@ import { digestBytes, generateKeyPair, signObject, updateIdOf } from "@schwartz/
 import { Effect, Fiber, Logger } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { fakeRuntimeLayer, maxBodySize, runForever, type WorkerConfig } from "../src/index.ts"
+import { lockHome } from "../src/lock.ts"
 import {
   askForUpdate,
   askRestart,
@@ -95,7 +98,7 @@ describe("whether an update may be taken (SPEC §4.16)", () => {
     }
     expect(text(null)).toContain("installed after the current job")
     expect(text(null, "approve")).toContain("waits for your approval")
-    expect(text(updateIdOf(update))).toContain("waits for your approval")
+    expect(text(updateIdOf(update))).toContain("does not install by itself")
     expect(text(updateIdOf(update))).toContain("automatic mode")
   })
 
@@ -201,6 +204,50 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     await new Promise((r) => socket.close(r))
     expect(readdirSync(dir).sort()).toEqual(["lock", "machine-key.pem", "models", "weights"])
     expect(readdirSync(join(dir, "models"))).toEqual(["a.json"])
+  })
+
+  // What the version before finds, whatever the new one did in its trial, but for the copy.
+  it.each<[string, (dir: string) => void]>([
+    ["a garbled lock", (dir) => writeFileSync(join(dir, "lock"), "x".repeat(5000))],
+    [
+      "a directory as the lock",
+      (dir) => {
+        unlinkSync(join(dir, "lock"))
+        mkdirSync(join(dir, "lock/full"), { recursive: true })
+      },
+    ],
+    [
+      "directories that nobody may enter",
+      (dir) => {
+        mkdirSync(join(dir, "closed/deep"), { recursive: true })
+        chmodSync(join(dir, "closed/deep"), 0)
+        chmodSync(join(dir, "closed"), 0)
+        chmodSync(join(dir, "weights"), 0)
+        chmodSync(dir, 0)
+      },
+    ],
+    [
+      "a file as the weights",
+      (dir) => {
+        renameSync(join(dir, "weights"), join(dir, "elsewhere"))
+        writeFileSync(join(dir, "weights"), "")
+      },
+    ],
+  ])("comes back over %s", async (_what, spoil) => {
+    const dir = home()
+    saveHome(dir)
+    writeFileSync(join(dir, "machine-key.pem"), "other")
+    spoil(dir)
+    await Effect.runPromise(
+      lockHome(dir).pipe(Effect.andThen(Effect.sync(() => restoreHome(dir))), Effect.scoped),
+    )
+    expect(readFileSync(join(dir, "machine-key.pem"), "utf8")).toBe("key")
+    expect(readdirSync(dir)).not.toContain("closed")
+    mkdirSync(join(dir, "weights/usable"), { recursive: true })
+    // And it is a lock again.
+    await expect(
+      Effect.runPromise(lockHome(dir).pipe(Effect.andThen(lockHome(dir)), Effect.scoped)),
+    ).rejects.toThrow("another worker")
   })
 
   it("is never put back from a copy that is half deleted", () => {
