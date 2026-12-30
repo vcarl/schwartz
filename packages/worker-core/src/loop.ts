@@ -276,13 +276,14 @@ const LOCKED_OUT_SECONDS = 600
 
 /**
  * One poll. No assignment when there is none or the coordinator cannot be reached; `lockedOut` when
- * the node no longer takes this key; `answered` when it answered as it should.
+ * the node no longer takes this key; `answered` when it answered as it should; `down` when it gave no
+ * answer that we understand.
  */
 const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
   retried(coordinator.poll, Date.now() + 30_000, "poll", isOldNode).pipe(
     // No ticket is live, so no open result can be resumed. An unanswered poll proves nothing.
     Effect.tap((a) => Effect.sync(() => a === null && discardOthers(config.home, null))),
-    Effect.map((assignment) => ({ assignment, lockedOut: false, answered: true })),
+    Effect.map((assignment) => ({ assignment, lockedOut: false, answered: true, down: false })),
     Effect.catch((e) =>
       Effect.gen(function* () {
         yield* Effect.logWarning(
@@ -294,7 +295,8 @@ const pollOnce = (config: WorkerConfig, coordinator: Coordinator) =>
         )
         const lockedOut =
           e._tag === "RequestRefused" && ["revoked-key", "unknown-key"].includes(e.reason)
-        return { assignment: null, lockedOut, answered: false }
+        const down = e._tag !== "RequestRefused" && !isOldNode(e)
+        return { assignment: null, lockedOut, answered: false, down }
       }),
     ),
   )
@@ -368,35 +370,56 @@ const watchModels = (config: WorkerConfig, runtime: Runtime["Service"]) => {
 /**
  * Between jobs, looks for an update when it is time to, whatever the node says to our polls. True if
  * this worker should end, so that the command that started it installs one or reads new settings.
+ * `down` is what the last poll found.
  */
 const watchUpdates = (config: WorkerConfig, coordinator: Coordinator) => {
   const { home, updates } = config
-  const automatic = updates.mode === "automatic"
   const everyMs = config.updateSeconds * 1000
   // In automatic mode the command has just asked, and ending again at once could go on for ever.
-  let askAt = automatic ? Date.now() + everyMs : 0
+  const mayEndAt = Date.now() + everyMs
+  let askAt = 0
   let said: string | null = null
-  return Effect.gen(function* () {
+  let failed = false
+  let failureSaid = false
+  return Effect.fnUntraced(function* (down: boolean) {
     if (restartAsked(home, config.restartSeen)) return true
-    if (Date.now() < askAt) return false
-    askAt = Date.now() + everyMs
-    const offer = yield* Effect.tryPromise(() =>
-      askForUpdate(config.fetch, config.coordinatorUrl, updates),
-    ).pipe(
-      Effect.timeout("15 seconds"),
-      Effect.orElseSucceed(() => null),
+    const now = Date.now()
+    if (now < askAt) return false
+    const asked = yield* Effect.tryPromise({
+      try: () => askForUpdate(config.fetch, config.coordinatorUrl, updates),
+      catch: (e) => (e instanceof Error ? e.message : String(e)),
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: "15 seconds",
+        orElse: () => Effect.fail("no answer in 15 seconds"),
+      }),
+      Effect.result,
     )
-    // The poll says that the node does not answer.
-    if (offer === null) return false
+    if (asked._tag === "Failure") {
+      // Twice, and the poll in between got through: the node is not simply down, which the poll says.
+      if (failed && !down && !failureSaid) {
+        failureSaid = true
+        yield* Effect.logWarning(
+          `could not ask the node for an update: ${asked.failure}. Trying again at every poll.`,
+        )
+      }
+      failed = true
+      return false
+    }
+    failed = failureSaid = false
+    askAt = now + everyMs
+    const offer = asked.success
     yield* coordinator.updateStatus({
       commit: updates.commit,
       mode: updates.mode,
       state: reportedState(offer),
     })
+    const installs = installsItself(offer, updates)
+    if (installs && now < mayEndAt) return false
     const text = describeOffer(offer, updates)
     if (text !== null && text !== said) yield* Effect.logWarning(text)
     said = text
-    return installsItself(offer, updates)
+    return installs
   })
 }
 
@@ -422,10 +445,12 @@ export const runForever = (config: WorkerConfig) =>
     }).pipe(Effect.forkScoped)
     const tellIdle = watchModels(config, runtime)
     const updateDue = watchUpdates(config, coordinator)
+    let nodeDown = false
     let downloads: Fiber.Fiber<never> | undefined
     while (true) {
-      if (!config.trial && (yield* updateDue)) return "update" as const
-      const { assignment, lockedOut, answered } = yield* pollOnce(config, coordinator)
+      if (!config.trial && (yield* updateDue(nodeDown))) return "update" as const
+      const { assignment, lockedOut, answered, down } = yield* pollOnce(config, coordinator)
+      nodeDown = down
       if (config.trial) {
         if (answered) return "trial-passed" as const
         yield* Effect.sleep(1000 * config.pollSeconds)

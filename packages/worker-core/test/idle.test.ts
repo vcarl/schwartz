@@ -122,9 +122,10 @@ const captured = () => {
 it("the daemon says it when it changes, not on every poll, and takes over new sources", async () => {
   const { logs, layer } = captured()
   const held: Array<string> = []
-  // The download it starts never gets anywhere.
-  const fetch = ((_: URL, { signal }: { signal: AbortSignal }) =>
-    new Promise((_resolve, reject) => {
+  // The download it starts never gets anywhere. The node offers no update.
+  const fetch = ((url: URL, { signal }: { signal: AbortSignal }) =>
+    new Promise((resolve, reject) => {
+      if (String(url).includes("/updates/")) resolve(new Response(null, { status: 404 }))
       signal.addEventListener("abort", () => reject(signal.reason))
     })) as unknown as typeof globalThis.fetch
   const stub = makeStub({
