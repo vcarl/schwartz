@@ -160,6 +160,14 @@ describe("the owner's tool", () => {
     const from = (url: string) => line.replace(`${s.coordinatorUrl}/schwartz.git`, url)
     expect(await paste("named", from(bare))).toMatchObject({ code: 0, ran: true, evil: false })
 
+    // Nor for someone whose line was cut, and who goes on with its last part.
+    const hostile = from(bare)
+    const [start, end] = [hostile.indexOf("git reset"), hostile.indexOf(" && sh ")]
+    for (let at = start; at <= end; at += 5) {
+      const pasted = `${hostile.slice(0, at)}\n${hostile.slice(end + " && ".length)}`
+      expect(await paste(`cut-${at}`, pasted), hostile.slice(0, at)).toMatchObject({ evil: false })
+    }
+
     // Nor with the other hash, where the id is no id, but still a name that a branch can have.
     const fork = await repository("line-fork", "sha256")
     const forkBare = join(s.dir, "line-fork.git")

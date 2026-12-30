@@ -103,7 +103,8 @@ const offeredBy = async (url: string) =>
  * nothing out before the id is known. A node can make `clone` create a branch that is named like the
  * id: `git checkout <id>` would prefer it, hence `reset`. In a repository with the other hash the id is
  * no id, and any command would take the branch, hence `rev-parse`, which prints the commit behind it. For
- * a name it does not know it prints that and fails, unseen, but then `reset` fails too. `./`: a person's
+ * a name it does not know it prints that and fails, unseen, but then `reset` fails too. The id before `--hard`:
+ * without it, `reset` would take the node's own files. `./`: a person's
  * CDPATH could lead `cd` to another clone. The key comes last: a line that is cut before it runs nothing,
  * or an installation that says that it got no key.
  */
@@ -112,7 +113,7 @@ const installLine = (address: string, commit: string, releaseKey: string): strin
   url.username = ""
   url.password = ""
   const plain = /^[\w.:/~%-]+$/.test(url.href) ? url.href : `'${url.href.replaceAll("'", "%27")}'`
-  return `git clone -n ${plain} schwartz && cd ./schwartz && test $(git rev-parse ${commit}) = ${commit} && git reset -q --hard ${commit} && sh apps/worker/install.sh --release-key=${releaseKey}`
+  return `git clone -n ${plain} schwartz && cd ./schwartz && test $(git rev-parse ${commit}) = ${commit} && git reset -q ${commit} --hard && sh apps/worker/install.sh --release-key=${releaseKey}`
 }
 
 const showLine = (address: string, commit: string, releaseKey: string) => {
