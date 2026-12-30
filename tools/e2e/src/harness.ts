@@ -1,6 +1,6 @@
 /**
  * The M0 harness: compose stack on its own project and ports, then the real coordinator,
- * verifier and worker as separate processes, driven through the CLI contract only.
+ * and worker as separate processes, driven through the CLI contract only.
  */
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -244,7 +244,6 @@ export interface Scenario {
   readonly releaseKey: { readonly file: string; readonly releaseKey: string }
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
-  startVerifier(): Proc
 }
 
 /** A fresh database, bucket and coordinator key, with a coordinator serving on a free port. */
@@ -501,12 +500,6 @@ export const startScenario = async (
         )
         if (!response.ok) throw new Error(`reading result ${resultDigest}: ${response.status}`)
         return new Uint8Array(await response.arrayBuffer())
-      },
-      startVerifier: () => {
-        const proc = spawnProc("services/verifier/src/main.ts", ["run"], env)
-        procs.push(proc)
-        named.push(["verifier", proc])
-        return proc
       },
     }
     return { scenario, close }

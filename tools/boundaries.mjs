@@ -13,8 +13,6 @@ const section = (key) => yaml.split(/^(?=\w)/m).find((part) => part.startsWith(`
 const LAYOUT = ["apps", "services", "packages", "tools"]
 /** What code that ships to others must never reach, even through another package. */
 const FORBIDDEN = {
-  // Workers have no scorer code and no expected answers (SPEC §3.5, §7.2).
-  "@schwartz/scorers": ["apps/worker", "packages/worker-core"],
   // Postgres is the coordinator's, and only services hold store credentials (SPEC §5.1, §5.2, §9.3).
   "@schwartz/db-schema": ["apps/worker", "packages/worker-core", "apps/site", "apps/console"],
   "@schwartz/artifact-store": ["apps/worker", "packages/worker-core", "apps/site", "apps/console"],
@@ -79,13 +77,14 @@ const plant = (dir, dep, range = "workspace:*") =>
   projects.map((p) => (p.dir === dir ? { ...p, deps: { ...p.deps, [dep]: range } } : p))
 /** The check itself, on every run: each of these must be found, or a rule above has stopped working. */
 const PLANTED = [
-  ["worker must never reach", plant("packages/contracts", "@schwartz/scorers")],
+  ["worker must never reach", plant("packages/contracts", "@schwartz/db-schema")],
+  ["worker must never reach", plant("packages/contracts", "@schwartz/artifact-store")],
   ["console must never reach", plant("packages/contracts", "@schwartz/db-schema")],
   ["console must never reach", plant("packages/contracts", "@schwartz/artifact-store")],
   ["site must never reach", plant("apps/site", "@schwartz/db-schema")],
   ["site must never reach", plant("apps/site", "@schwartz/artifact-store")],
-  ["in packages/", plant("services/verifier", "@schwartz/coordinator")],
-  ["in packages/", plant("packages/scorers", "@schwartz/contracts", "^0.0.0")],
+  ["in packages/", plant("packages/db-schema", "@schwartz/coordinator")],
+  ["in packages/", plant("packages/db-schema", "@schwartz/contracts", "^0.0.0")],
   ["Effect 4", plant("packages/contracts", "effect", "^4.2.1")],
   ["Effect 4", plant("packages/contracts", "@effect/platform", "catalog:")],
   ["Effect 4", projects, catalog.replace(/^ {2}effect: .*$/m, "  effect: ^3.19.0")],

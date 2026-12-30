@@ -1,6 +1,6 @@
 /**
  * What the console shows. Every query names its columns: an operator never sees a job's purpose,
- * scorers, a supplier account or a usage record (SPEC §3.10, §6.7).
+ * a supplier account or a usage record (SPEC §3.10, §6.7).
  */
 import { PgClient } from "@effect/sql-pg"
 import {

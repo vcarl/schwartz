@@ -70,7 +70,7 @@ export const SourcedModel = Schema.Struct({
 )
 export type SourcedModel = typeof SourcedModel.Type
 
-/** Stored at its digest. Holds only what the model sees; scorers live in the job file. */
+/** Stored at its digest. Holds only what the model sees. */
 export const InputBlob = Schema.Struct({
   kind: Schema.Literal("input"),
   messages: Schema.Array(

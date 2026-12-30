@@ -1,6 +1,6 @@
 /**
  * The first real run (M1): one job of three items x two samples on a real llama.cpp build and GGUF,
- * through real coordinator, worker and verifier processes. The worker is crashed after two
+ * through real coordinator and worker processes. The worker is crashed after two
  * executions and restarted; the same ticket must finish it. A wrong answer is not a failure.
  * Nothing here starts a model unless `SCHWARTZ_ALLOW_MODEL_RUN=1`, nor beside another model unless the owner agreed.
  */
@@ -13,7 +13,7 @@ import type { JobFile } from "@schwartz/contracts/job-file"
 import { Effect } from "effect"
 import { SqlClient } from "effect/sql"
 import { ROOT, type RuntimeKit, startScenario, waitFor } from "./harness.ts"
-import { gradeDetails, jobState, only, receipts, tickets, usage } from "./queries.ts"
+import { jobState, only, receipts, tickets, usage } from "./queries.ts"
 import { processesMatching } from "./runtime.ts"
 
 const run = promisify(execFile)
@@ -47,16 +47,9 @@ const ask = (content: string): InputBlob => ({
   messages: [{ role: "user", content }],
 })
 
-/** The predecessor's two_sum item and its test file (39ace54e: releases/0/challenges/). */
+/** The predecessor's two_sum item (39ace54e: releases/0/challenges/). */
 const TWO_SUM_PROMPT =
   "Write a Python function `two_sum(nums: list[int], target: int) -> list[int]` that returns the indices of two numbers that add up to target. Each input has exactly one solution."
-const TWO_SUM_TESTS = `result = two_sum([2, 7, 11, 15], 9)
-assert sorted(result) == [0, 1]
-result = two_sum([3, 2, 4], 6)
-assert sorted(result) == [1, 2]
-result = two_sum([3, 3], 6)
-assert sorted(result) == [0, 1]
-`
 
 export const smokeJob = (modelSpecDigest: string): JobFile => ({
   ...fakeJobFile,
@@ -68,17 +61,14 @@ export const smokeJob = (modelSpecDigest: string): JobFile => ({
     {
       key: "smoke/multiply",
       input: ask("What is 47 * 89? Reply with just the number."),
-      scorer: { kind: "exact-match", expected: "4183", extract: "(-?\\d[\\d,]*)(?:\\.0+(?!\\d))?" },
     },
     {
       key: "smoke/two-sum",
       input: ask(TWO_SUM_PROMPT),
-      scorer: { kind: "code-exec", language: "python", testCode: TWO_SUM_TESTS },
     },
     {
       key: "smoke/capital",
       input: ask("What is the capital of France? Reply with just the city name."),
-      scorer: { kind: "exact-match", expected: "Paris", ignoreCase: true },
     },
   ],
 })
@@ -152,7 +142,6 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
   try {
     const worker = await s.addWorker("smoke")
     const jobId = await s.addJob("smoke-1", smokeJob(""))
-    s.startVerifier()
 
     // A worker that hands its ticket back waits minutes before it tries again; stop at once instead.
     const stillAlive = async () => {
@@ -175,21 +164,19 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
     if (crashed !== "SIGABRT") problems.push(`the first run exited ${crashed}, not by SIGABRT`)
 
     const resumed = worker.start()
-    const done = await waitFor(
-      "the job to be accepted and graded",
+    await waitFor(
+      "the job to be accepted",
       async () => {
         const rows = await tickets(s)
         if (rows.length > 1)
           throw new Error("the resume did not keep the ticket: a second one was issued")
         await stillAlive()
-        const grades = await gradeDetails(s)
-        return (await jobState(s, jobId)).state === "accepted" && grades.length >= 6 && grades
+        return (await jobState(s, jobId)).state === "accepted"
       },
       seconds * 4,
     ).catch((e) => {
       problems.push(e instanceof Error ? e.message : String(e))
       print("second run", { stderrTail: resumed.stderr().slice(-3_000) })
-      return undefined
     })
 
     const rows = await tickets(s)
@@ -209,7 +196,6 @@ export const runSmoke = async (o: SmokeOptions): Promise<Array<string>> => {
 
     const [receipt] = await receipts(s)
     print("receipt", receipt)
-    print("grades", done ?? (await gradeDetails(s)))
     const records = await usage(s, jobId).catch(() => [])
     print("usage", records)
 

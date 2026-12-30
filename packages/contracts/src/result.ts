@@ -184,7 +184,7 @@ const decodeExecution = decodeCanonical(Execution, LIMITS.resultBytes)
 /** For a reader without the ticket: what any ticket could allow. */
 export const ANY_TICKET: ResultBounds = { executions: LIMITS.executions, maxTokens: LIMITS.tokens }
 
-/** One decoded line. `digest` is the replay index and grade key (SPEC §4.6). */
+/** One decoded line. `digest` is the replay index (SPEC §4.6). */
 export interface ReadExecution {
   readonly execution: Execution
   readonly digest: string

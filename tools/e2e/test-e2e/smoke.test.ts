@@ -53,7 +53,7 @@ describe("the script, on the stand-in", () => {
       },
     })
     expect(problems).toEqual([])
-    for (const title of ["tickets", "receipt", "grades", "usage", "timing", "completionTokens"])
+    for (const title of ["tickets", "receipt", "usage", "timing", "completionTokens"])
       expect(output).toContain(title)
     expect(output).toContain('"attempt": 1')
     expect(output).toContain('"runtimeProcessesLeft": 0')

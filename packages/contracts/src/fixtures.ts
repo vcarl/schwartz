@@ -34,8 +34,8 @@ const ask = (content: string): InputBlob => ({
 })
 
 /**
- * Two items, two samples each. The fake runtime gets `fake/repeat` right and `fake/sum` wrong,
- * so a correct verifier grades two executions 1 and two 0.
+ * Two items, two samples each. The fake runtime answers `fake/repeat` with the word and
+ * `fake/sum` with "I do not know".
  */
 export const fakeJobFile: JobFile = {
   requester: "owner",
@@ -52,12 +52,10 @@ export const fakeJobFile: JobFile = {
     {
       key: "fake/repeat",
       input: ask("Repeat this word: tangerine"),
-      scorer: { kind: "exact-match", expected: "tangerine" },
     },
     {
       key: "fake/sum",
       input: ask("What is 2 + 2?"),
-      scorer: { kind: "exact-match", expected: "4" },
     },
   ],
 }
@@ -101,26 +99,4 @@ export const fakeCompletion = (request: Uint8Array): FakeCompletion => {
       reasoningTokens: 0,
     },
   }
-}
-
-/**
- * One code item and one exact-match item, one sample each. The fake runtime answers neither
- * with code, so a correct verifier grades the code item 0 and the repeat item 1.
- */
-export const fakeCodeJobFile: JobFile = {
-  ...fakeJobFile,
-  requesterReference: "fake-code-job-1",
-  samples: 1,
-  items: [
-    {
-      key: "fake-code/add",
-      input: ask("Write a Python function add(a, b) that returns their sum."),
-      scorer: { kind: "code-exec", language: "python", testCode: "assert add(2, 3) == 5\n" },
-    },
-    {
-      key: "fake-code/repeat",
-      input: ask("Repeat this word: tangerine"),
-      scorer: { kind: "exact-match", expected: "tangerine" },
-    },
-  ],
 }

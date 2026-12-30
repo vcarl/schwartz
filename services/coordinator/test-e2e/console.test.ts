@@ -772,8 +772,6 @@ describe("workers and work", () => {
       "purpose",
       "canary",
       reference,
-      "scorer",
-      "expected",
       "tangerine",
       "supplier",
       "Counts",

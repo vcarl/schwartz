@@ -512,7 +512,6 @@ layer(Live)("tickets and intake", (it) => {
         state: "accepted",
         attempts: 1,
         receipts: [receipt],
-        grades: [],
       })
       const tokens = honest.executions.reduce((n, e) => n + e.tokens.ids.length, 0)
       const [record, ...more] = yield* usageOf(jobId)

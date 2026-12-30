@@ -96,7 +96,6 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
     items: fakeJobFile.items.map((item, i) => ({
       ...item,
       key: `pool/hidden-key-${i}`,
-      scorer: { kind: "exact-match", expected: `hidden-answer-${i}` },
     })),
   })
   const { jobId } = await cli<{ jobId: string }>("job", "add", file(job))
@@ -148,25 +147,31 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
     attempts: 1,
     reason: null,
     receipts: [finalized.body],
-    grades: [],
   })
   const usage = await cli<Array<UsageRecord>>("usage", jobId)
   expect(usage).toMatchObject([
     { outcome: "accepted", purpose: "canary", requesterReference: reference },
   ])
 
-  // Refusals quote nothing either (SPEC §3.5, §6.7).
+  // Refusals quote nothing either (SPEC §6.7).
   const everything = sent.join("\n")
-  for (const secret of [
-    "purpose",
-    "canary",
-    "scorer",
-    "expected",
-    "exact-match",
-    "hidden",
-    "alice",
-  ])
+  for (const secret of ["purpose", "canary", "hidden", "alice"])
     expect(everything).not.toContain(secret)
+})
+
+it("refuses a job file from before the node stopped grading, and repeats no answer (SPEC §3.5)", async () => {
+  const model = newModel()
+  await cli("model", "add", file(model))
+  const job = jobFor(model)
+  const scorer = { kind: "exact-match", expected: "the-right-answer" }
+  const old = file({ ...job, items: job.items.map((item) => ({ ...item, scorer })) })
+  const { stdout, stderr } = await execCli(env, "job", "add", old).catch((e) => e)
+  expect(stdout).toBe("")
+  expect(stderr).toContain("take `scorer` out of every item")
+  expect(stderr).not.toContain("the-right-answer")
+  // Any other key that a job file does not have is refused as well.
+  const typo = file({ ...job, items: job.items.map((item) => ({ ...item, answer: "x" })) })
+  await expect(cli("job", "add", typo)).rejects.toThrow(/\["answer"\]/)
 })
 
 it("`job add` warns when full-length answers would not fit in a result, and queues the job", async () => {
@@ -262,6 +267,7 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
     "model-spec-added",
     "runtime-build-added",
     "receipt",
+    "model-spec-added",
     "model-spec-added",
     "model-spec-added",
     "worker-enrolled",
