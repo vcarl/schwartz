@@ -305,7 +305,7 @@ describe("schwartz-worker service", () => {
 
 describe("schwartz-worker uninstall", () => {
   const images = {
-    docker: `case "$*" in "images -q "*) [ -e "$HOME/gone" ] || echo 0123456789ab ;; "ps -q "*) cat "$HOME/running" 2> /dev/null || true ;; "image rm "*) touch "$HOME/gone" ;; esac`,
+    docker: `case "$*" in "images "*) [ -e "$HOME/gone" ] || echo schwartz-worker:latest; echo mine:latest; echo my/schwartz-worker:1 ;; "ps -q "*) cat "$HOME/running" 2> /dev/null || true ;; "image rm "*) touch "$HOME/gone" ;; esac`,
     systemctl: "exit 0",
     "systemd-run": "exit 0",
     loginctl: "echo yes",
@@ -328,7 +328,10 @@ describe("schwartz-worker uninstall", () => {
     expect(existsSync(join(it.home, ".config/systemd/user/schwartz-worker.service"))).toBe(false)
     // The pin goes with the identity: the machine that comes back trusts whom it trusted.
     expect(await readdir(it.data)).toEqual(["update"])
-    expect(await it.calls()).toMatch(/image rm .*0123456789ab/)
+    // By our own names: an operator may have named the same image, or one built on it.
+    const removed = (await it.calls()).split("\n").filter((c) => c.startsWith("docker image rm"))
+    expect(removed).toContain("docker image rm schwartz-worker:latest")
+    expect(removed.join("\n")).not.toMatch(/mine|my\/| -f|--force/)
     expect(await it.calls()).not.toContain("volume rm")
     // It did not make the checkout, and does not delete it.
     expect(existsSync(it.root)).toBe(true)

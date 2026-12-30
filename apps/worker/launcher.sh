@@ -721,6 +721,11 @@ service() {
   esac
 }
 
+# The names that installing gave to images: Podman puts a host before them.
+our_images() {
+  "$engine" images --format '{{.Repository}}:{{.Tag}}' | grep -E '^(localhost/)?schwartz-worker:' || true
+}
+
 # Deletes what installing made. The machine's identity, its pinned key and its models go only on a yes.
 uninstall() {
   service_remove
@@ -736,15 +741,13 @@ uninstall() {
   if [ -n "$engine" ]; then
     bases=$(cat "$root/apps/worker/Dockerfile" "$versions"/*/src/apps/worker/Dockerfile 2> /dev/null |
       sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\).*/\1/p' | sort -u)
-    for each in $("$engine" images -q schwartz-worker); do
-      "$engine" image rm -f "$each" > /dev/null 2>&1 || true
-    done
+    for each in $(our_images); do "$engine" image rm "$each" > /dev/null || true; done
     # What the steps of the build left behind, untagged. The label alone would also find an image that
     # someone built on top of ours and named.
     "$engine" image prune --force --filter label=schwartz-worker > /dev/null 2>&1 || true
     # What they were built on, unless something else uses it.
     for each in $bases; do "$engine" image rm "$each" > /dev/null 2>&1 || true; done
-    [ -z "$("$engine" images -q schwartz-worker)" ] || fail "Some images could not be deleted: $engine images schwartz-worker"
+    [ -z "$(our_images)" ] || fail "Some images could not be deleted; the lines above say why. Then run this again."
   fi
   rm -rf "${versions:?}" "${data:?}/runtimes"
   case $answer in
