@@ -538,8 +538,9 @@ end_on_signals() {
 guide() {
   trap drain EXIT
   end_on_signals
-  # A container would take what was typed ahead.
-  call '' rw doctor --joining < /dev/null || fail "
+  # Without the terminal: a container would take what was typed ahead. In a subshell: this one ends with
+  # its input as it is then, and `drain` needs the terminal.
+  (call '' rw doctor --joining) < /dev/null || fail "
 This machine cannot join yet. Do what is said above, then run this again."
   say "This machine can run the worker."
   printf '\nOpen your node in a browser, press "Add machine", and paste the command it shows here:\n> ' >&2
@@ -557,7 +558,7 @@ This machine cannot join yet. Do what is said above, then run this again."
   # shellcheck disable=SC2086 # only the characters above, split at spaces
   set -- ${line#schwartz-worker }
   set +f
-  join "$@" < /dev/null
+  (join "$@") < /dev/null
   drain
   call '' rw model choose || true
   case $(service_state) in
@@ -740,8 +741,7 @@ uninstall() {
   else
     # The lock that the worker holds on its data. A Mac has this program.
     runs=''
-    [ ! -d "$data/home" ] ||
-      case $(sqlite3 "$data/home/lock" 'BEGIN EXCLUSIVE' 2>&1) in *locked*) runs=yes ;; esac
+    [ ! -d "$data/home" ] || sqlite3 "$data/home/lock" 'BEGIN EXCLUSIVE' > /dev/null 2>&1 || runs=yes
   fi
   [ -z "$runs" ] || fail "The worker still runs, so nothing more was deleted. Stop it, then run this again."
   if [ -z "$engine" ]; then place="$data/home"; else place="the $engine volume schwartz-worker"; fi

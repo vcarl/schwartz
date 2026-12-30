@@ -200,7 +200,19 @@ describe("schwartz-worker join", () => {
   // The person's own shell, in a terminal, with `join` started from it. What `join` leaves in the
   // terminal's input when it ends, however it ends, that shell would run.
   const HARMFUL = "touch pwned\n"
-  it.each([
+  /** The node, or a check, takes its time over `what`, and then ends like this. */
+  const slow = (what: string, code: number) => ({
+    docker: `[ -t 0 ] || cat > /dev/null; case "$*" in *"${what}"*) sleep 2; exit ${code} ;; esac`,
+  })
+  it.each<
+    [
+      what: string,
+      pasted: string,
+      late?: string,
+      programs?: Record<string, string>,
+      during?: string,
+    ]
+  >([
     ["a second line", `${COMMAND}\n${HARMFUL}`],
     ["Ctrl-C", `\x03\n${HARMFUL}`],
     ["Ctrl-C twice", `\x03\x03\n${HARMFUL}`],
@@ -209,13 +221,13 @@ describe("schwartz-worker join", () => {
     ["Ctrl-\\", `\x1c\n${HARMFUL}`],
     ["the command, then Ctrl-C", `${COMMAND}\n\x03\n${HARMFUL}`],
     ["a line that comes late", `\x03\n`, HARMFUL],
-    ["a paste during a check that fails", HARMFUL],
-  ])("leaves nothing of a paste for the shell: %s", async (what, pasted, late = "") => {
-    const failing = what.includes("fails")
-    const it = await machine(
-      "Linux",
-      failing ? { docker: `case "$*" in "run "*) sleep 1; exit 1 ;; esac` } : docker,
-    )
+    ["a second line, and the node refuses", `${COMMAND}\n${HARMFUL}`, "", slow(" enroll ", 1)],
+    ["a paste during a check that fails", HARMFUL, "", slow("--joining", 1), "--joining"],
+    ["Ctrl-C during the check", `\x03\n${HARMFUL}`, "", slow("--joining", 0), "--joining"],
+    ["Ctrl-C while the page is awaited", `${COMMAND}\n`, `\x03\n${HARMFUL}`, slow(" enroll ", 0)],
+  ])("leaves nothing of a paste for the shell: %s", async (...row) => {
+    const [, pasted, late = "", programs = docker, during] = row
+    const it = await machine("Linux", programs)
     await it.install()
     const shell = "/bin/bash --norc --noprofile -i"
     // `cat`: on a Mac `script` takes no socket, which is what Node.js would give it.
@@ -238,11 +250,13 @@ describe("schwartz-worker join", () => {
       await shows(() => /bash-[\d.]+[$#] $/.test(out))
       child.stdin.write(`'${it.command}' join; echo it-"ended"\n`)
       await shows(async () =>
-        failing ? (await it.calls()).includes("doctor --joining") : out.includes("\r\n> "),
+        during === undefined ? out.includes("\r\n> ") : (await it.calls()).includes(during),
       )
       child.stdin.write(pasted)
       // Longer than the pauses that a terminal's paste has by itself.
       if (late !== "") await new Promise((r) => setTimeout(r, 500))
+      if (programs !== docker && late !== "")
+        await shows(async () => (await it.calls()).includes(" enroll "))
       child.stdin.write(late)
       await shows(() => out.includes("it-ended") || existsSync(join(it.dir, "pwned")))
       // The shell reads on now, and runs what is left. This comes after it.
