@@ -860,7 +860,7 @@ join() {
   done
   pinned=$key
   if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
-    fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message. Perhaps they changed the key: then run \`schwartz-worker update trust <key>\` with the one they give you, and this command again. Perhaps the code you installed belongs to another node, or is a fork that kept the key of the project it came from: then they have to send you a new line to install with. If neither is so, the node may have been taken over."
+    fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message. Perhaps they changed the key: then run \`schwartz-worker update trust <key>\` with the one they give you, and this command again. Perhaps the line you installed with belongs to another node: then they have to send you theirs. If neither is so, the node may have been taken over."
   fi
   only=$(private_node "$url")
   if [ -z "$only" ]; then

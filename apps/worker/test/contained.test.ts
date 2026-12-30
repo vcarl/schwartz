@@ -84,7 +84,6 @@ const machine = async () => {
     await mkdir(each, { recursive: true })
   for (const file of ["install.sh", "launcher.sh", "Dockerfile", "host", "image/runtimes.txt"])
     await copyFile(join(WORKER, file), join(root, "apps/worker", file))
-  await writeFile(join(root, "apps/worker/release.pub"), `${key}\n`)
   const programs = {
     docker: DOCKER,
     uname: `#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n`,
@@ -127,7 +126,10 @@ const machine = async () => {
       )
     ).stdout.trim()
   const install = (more: NodeJS.ProcessEnv = {}) =>
-    start("/bin/sh", [join(root, "apps/worker/install.sh")], { SCHWARTZ_COMMIT: first, ...more })
+    start("/bin/sh", [join(root, "apps/worker/install.sh"), `--release-key=${key}`], {
+      SCHWARTZ_COMMIT: first,
+      ...more,
+    })
   const commit = async (files: Readonly<Record<string, string | null>>) => {
     for (const [file, text] of Object.entries(files)) {
       await mkdir(join(code, file, ".."), { recursive: true })

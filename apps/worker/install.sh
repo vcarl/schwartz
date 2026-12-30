@@ -1,8 +1,9 @@
 #!/bin/sh
 # Installs the worker for this user, from a checkout of this repository: docs/JOIN.md.
 #
-#   sh apps/worker/install.sh [variant]
+#   sh apps/worker/install.sh [--release-key=<key>] [variant]
 #
+# The key is the one that signs the node's updates. It comes from the owner, with the commit id.
 # Linux: builds a container image. macOS: downloads a llama.cpp build and uses this checkout, which
 # must stay where it is. Either way it ends with a `schwartz-worker` command in ~/.local/bin.
 # The variants are in image/runtimes.txt; without one, this picks the right one. Safe to run again.
@@ -19,6 +20,32 @@ fail() {
   exit 1
 }
 
+# What the owner's line ends with. A line may arrive cut off, wrapped or changed, so whatever is not
+# exactly a key or the name of a build stops here, before anything is done.
+key='' asked=''
+damaged() {
+  fail "Nothing was installed. \"$1\" is neither a complete release key nor the name of a build in image/runtimes.txt. If it came with the owner's line, that is not complete or was changed on the way: it has to be one line that ends with --release-key= and 122 letters, digits, - and _. Copy it again, or ask the node's owner for it, by phone or message. Then paste its last part here, from \"sh apps/worker/install.sh\" on."
+}
+for each in "$@"; do
+  case $each in
+    --release-key=*)
+      [ -z "$key" ] || damaged "$each"
+      key=${each#*=}
+      # What every P-256 public key starts with, and may end with.
+      case $key in
+        *[!A-Za-z0-9_-]*) damaged "$each" ;;
+        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE*[AQgw]) [ ${#key} -eq 122 ] || damaged "$each" ;;
+        *) damaged "$each" ;;
+      esac
+      ;;
+    *)
+      [ -z "$asked" ] && awk -v v="$each" '$1 !~ /^(#|base$|build$)/ && $1 == v { found = 1 } END { exit !found }' "$table" ||
+        damaged "$each"
+      asked=$each
+      ;;
+  esac
+done
+
 # Something is missing. The line that brought the operator here made this directory, and would stop at it.
 missing() { # <what> <what to type>
   echo "$1
@@ -27,7 +54,7 @@ $2
 
 Then go on with:
 
-  sh $(quote "$root/apps/worker/install.sh")" >&2
+  sh $(quote "$root/apps/worker/install.sh")${key:+ --release-key=$key}${asked:+ $asked}" >&2
   exit 1
 }
 # A new group counts for the terminal, and for services of this user, only from the next start on.
@@ -196,14 +223,10 @@ export WORKER_HOME="\${WORKER_HOME:-\$data/home}"
 END
 }
 
-# The key that signs the node's updates comes with the code, so the commit id that the owner sent covers
-# it too (SPEC §4.16). Never over an existing pin, and never by an update.
+# The key that signs the node's updates comes in the owner's line, beside the commit id (SPEC §4.16).
+# Never over an existing pin, and never by an update.
 pin() {
-  file="$root/apps/worker/release.pub"
-  [ -z "${SCHWARTZ_COMMAND:-}" ] && [ -e "$file" ] || return 0
-  key=$(tr -d '[:space:]' < "$file")
-  case $key in *[!A-Za-z0-9_-]*) key='' ;; esac
-  [ ${#key} -eq 122 ] || fail "$file holds no release key, so this is no code to install. Tell the node's owner."
+  [ -z "${SCHWARTZ_COMMAND:-}" ] && [ -n "$key" ] || return 0
   mkdir -p "$data/update"
   # In one step that never replaces.
   printf '%s\n' "$key" > "$data/update/key.new"
@@ -213,7 +236,6 @@ pin() {
   [ "$pinned" = "$key" ] || other_key=$key
 }
 
-asked=${1:-}
 variant=$asked
 # When the version before installs this one as an update, it sets these (SPEC §5.8).
 command=${SCHWARTZ_COMMAND:-$bin/schwartz-worker}
@@ -246,13 +268,17 @@ echo >&2
 echo "Installed $bin/schwartz-worker." >&2
 if [ -n "$other_key" ]; then
   echo "
-STOP. This machine already trusts a release key, and it is not the one in this code. One of the two is wrong, unless the node's owner changed their key.
+STOP. This machine already trusts a release key, and it is not the one in the owner's line. One of the two is wrong, unless the node's owner changed their key.
 
   It trusts:  $(cat "$data/update/key")
-  The code:   $other_key
+  The line:   $other_key
 
 Do not join, start the worker or approve an update before the owner has told you, by phone or message, which one is theirs. Whoever holds the other could choose what this machine runs. This machine still trusts the one it had. What to do then is in docs/JOIN-REFERENCE.md, under Updates, \"Another key\"." >&2
   exit 1
+fi
+if [ ! -e "$data/update/key" ]; then
+  echo "
+The line held no key for updates. If the owner's line goes on after install.sh, it was cut off: run its last part again. If it does not, \`join\` will show twelve words. Compare them with the owner, by phone or message." >&2
 fi
 name=schwartz-worker
 case ":$PATH:" in
