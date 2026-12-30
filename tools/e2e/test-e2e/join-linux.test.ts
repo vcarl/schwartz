@@ -120,12 +120,13 @@ afterAll(async () => {
   await closeScenario?.()
   https?.server.close()
   const quiet = (...args: Array<string>) => docker(...args).catch(() => "")
-  await quiet("rm", "-f", MACHINE)
+  // The guard by its name: it runs from the image that was there before the stand-in was laid over it.
+  await quiet("rm", "-f", MACHINE, "schwartz-worker-guard", "schwartz-worker-joining")
   const made = await images().catch(() => [])
   for (const image of made)
     for (const id of (await quiet("ps", "-aq", "--filter", `ancestor=${image}`)).split("\n"))
       if (id !== "") await quiet("rm", "-f", id)
-  await quiet("network", "rm", NETWORK)
+  await quiet("network", "rm", NETWORK, "schwartz-worker")
   await quiet("volume", "rm", "schwartz-worker")
   for (const image of made) await quiet("image", "rm", image)
   await rm(scratch, { recursive: true, force: true })
@@ -236,6 +237,10 @@ describe("Linux on CPU", () => {
     await ok(await logged("Join", join_, proc))
     expect(proc.stderr()).toMatch(/1\) .* stand-in/)
     expect(proc.stderr()).toContain("Chosen: stand-in")
+    // The node here is at a private address, which nobody had to type (SPEC §5.6).
+    expect(proc.stderr()).toContain(
+      `The node is at ${await containerHostIp()}, in your own network`,
+    )
     // The code held the key.
     expect(proc.stderr()).not.toContain("twelve words")
     const workerId = (await workerRows(s))[0]?.id ?? ""
@@ -357,8 +362,9 @@ describe("Linux on CPU", () => {
     const [leave = ""] = await guideBlock("Pause, stop, leave")
     const leaving = `echo yes | ${leave}`
     const left = await ok(await logged("Leave", leaving, inMachine(leaving)))
-    // The version it ran from is gone, so it names the directory of the first installation.
-    expect(left.stderr()).toContain("The directory `schwartz`")
+    expect(left.stderr()).toContain("/root/schwartz")
+    expect(await exists("ps", "-aq", "--filter", "name=schwartz-worker")).toBe(false)
+    expect(await exists("network", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
     expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
     expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
   }, 1_500_000)

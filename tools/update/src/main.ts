@@ -132,6 +132,35 @@ const showLine = (address: string, commit: string) => {
   return line
 }
 
+/** What a Linux worker keeps from its installation by hand, whatever is released (SPEC §5.8). */
+const BY_HAND = ["Dockerfile", "launcher.sh", "install.sh", "image/pnpm", "image/fetch-runtime.mjs"]
+const HOST_FILE = "apps/worker/host"
+/** The number of the command that a commit needs, or null. */
+const hostOf = async (commit: string, cwd = process.cwd()) => {
+  const text = await git(["cat-file", "blob", `${commit}:${HOST_FILE}`], { cwd }).catch(() => "")
+  return /^\d{1,6}$/.test(text) ? Number(text) : null
+}
+
+/** Tells the owner what this release does not bring to Linux workers, compared with the last one. */
+const sayWhatStays = async (bare: string, commit: string, offered: string) => {
+  // Only the node's word, and only for this message.
+  const before = /"commit":"([0-9a-f]{40,64})"/.exec(offered)?.[1]
+  if (before === undefined) return
+  const paths = BY_HAND.map((f) => `apps/worker/${f}`)
+  const changed = await git(["diff", "--name-only", before, commit, "--", ...paths], {
+    cwd: bare,
+  }).catch(() => "")
+  const [was, is] = [await hostOf(before, bare), await hostOf(commit, bare)]
+  if (is !== null && is > (was ?? 0))
+    process.stderr.write(
+      `Linux workers do not install this release as an update: ${HOST_FILE} went from ${was ?? "nothing"} to ${is}. Each of their operators has to install it by hand. Send them the line below.\n`,
+    )
+  else if (changed !== "")
+    process.stderr.write(
+      `Since the last release these files changed, which reach a Linux worker only by an installation by hand:\n  ${changed.replaceAll("\n", "\n  ")}\nIf the worker's program now needs one of these changes, raise the number in ${HOST_FILE} and release again: until then workers install this release without them.\n`,
+    )
+}
+
 const describe = (publicKey: string) => ({
   releaseKey: publicKey,
   words: releaseKeyWordsOf(keyIdOf(publicKey)).join(" "),
@@ -161,6 +190,10 @@ const release = async (remote: string, keyFile: string, name: string) => {
   if (held !== pair.publicKey)
     throw new Error(
       `Nothing was released. ${KEY_FILE} in commit ${commit.slice(0, 12)} ${held === null ? "is missing" : "holds another key than the one you sign with"}. A worker that is installed from this commit trusts the key in that file, and would refuse your updates. If this is a fork, its first release needs your own key there; so does the first one after you changed the key. In your copy, on the branch you release from:\n\n${putKey(pair.publicKey)}\nThen release again. If you wanted to go back to an earlier commit, undo what came after it with \`git revert\`, and release that.`,
+    )
+  if ((await hostOf(commit)) === null)
+    throw new Error(
+      `Nothing was released. ${HOST_FILE} in commit ${commit.slice(0, 12)} is missing or holds no number, so no Linux worker would install it.`,
     )
   const odd = (await git(["ls-tree", "-r", "--full-tree", commit]))
     .split("\n")
@@ -222,6 +255,7 @@ const release = async (remote: string, keyFile: string, name: string) => {
       process.stderr.write(
         `The node's main holds ${others} commit${others === "1" ? "" : "s"} that this release does not. That is right if you go back to an earlier version. If you did not push them, someone else has the push token: run \`repository token\` on the node.\n`,
       )
+    await sayWhatStays(bare, commit, await offeredBy(url).catch(() => ""))
     const code = missing === "" ? [] : [`${commit}:refs/heads/main`]
     await git(["push", "--quiet", "--atomic", url, ...code, `+${tree}:${RELEASE_REF}`], {
       cwd: bare,

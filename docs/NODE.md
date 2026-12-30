@@ -98,6 +98,8 @@ s3.example.org {
 
 Any other proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. For pushes to the node's repository it must allow a request of up to 512 MiB, or as large as your history is (nginx stops at 1 MB unless `client_max_body_size` says more).
 
+**Workers reach all ports of a node at a private address.** Their guard lets them through to that address, whichever service is behind it. So run the node on a machine, or with an address, that has nothing else open: no SSH with passwords, file shares or databases. A database that listens on `127.0.0.1` alone is not reachable from other machines.
+
 **On a private network,** [Tailscale](https://tailscale.com/kb/1242/tailscale-serve) gives you HTTPS without opening anything to the internet. Every worker and every browser must be on the same tailnet, with HTTPS certificates enabled for it. Then `ORIGIN` is `https://<machine>.<tailnet>.ts.net` and `S3_PUBLIC_ENDPOINT` the same with `:8443`.
 
 ```sh
@@ -149,7 +151,8 @@ That is for 1Password. With another password manager, copy the note and put `pbp
 It asks for the push token, pushes the commit to `main` if it is not there yet, and fails if the node does not offer the result. Then:
 
 - It prints the line that [installs a worker](#what-to-tell-operators).
-- Workers ask every 10 minutes. Operators read each update with `update show`, which puts first what can run on their machine, and approve it there; the Machines page shows which ones wait, or undid one. On your own machines, `schwartz-worker update mode automatic` takes them unasked.
+- Workers ask every 10 minutes. Operators read each update with `update show`, which puts first what their worker runs, and approve it there; the Machines page shows which ones wait, or undid one. On your own Linux machines, `schwartz-worker update mode automatic` takes them unasked. A Mac always asks.
+- On Linux an update changes only what is inside the worker's container. Changes to `apps/worker/launcher.sh`, `install.sh` and `Dockerfile` reach a machine only when its operator installs by hand; `release` names them. If the worker's program needs such a change, raise the number in `apps/worker/host`. Workers then do not install the release as an update, and tell their operators to ask you for the line that `release` prints.
 - If it brings other runtime builds, run `runtime add-supported` on the updated node.
 
 **In your copy, never pull from the node** or run what others may have pushed there. Whatever you fetch, from anywhere, compare its full commit id with one you learned elsewhere, or read what changed, before you run anything, `pnpm install` included.

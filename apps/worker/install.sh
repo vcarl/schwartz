@@ -6,7 +6,7 @@
 # Linux: builds a container image. macOS: downloads a llama.cpp build and uses this checkout, which
 # must stay where it is. Either way it ends with a `schwartz-worker` command in ~/.local/bin.
 # The variants are in image/runtimes.txt; without one, this picks the right one. Safe to run again.
-# The worker's data is left alone.
+# The worker's data is left alone, and so are its pinned key and its other settings.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -83,6 +83,7 @@ write_command() {
     echo "data=$(quote "$data")"
     echo "root=$(quote "$root")"
     echo "commit='$commit'"
+    echo "host='$(cat "$root/apps/worker/host")'"
     echo "update='${SCHWARTZ_UPDATE:-}'"
     echo "repo=$(quote "$repo")"
     echo "variant=$(quote "$asked")"
@@ -95,6 +96,10 @@ write_command() {
 }
 
 install_linux() {
+  # A command from before SPEC §5.8 runs this for an update. It would put a command made from the update
+  # in its own place, which nothing may do any more.
+  [ -z "${SCHWARTZ_COMMAND:-}" ] ||
+    fail "This version has to be installed by hand. Ask the node's owner, by phone or message, for the line that does it. This machine keeps its identity, settings and models."
   case $(uname -m) in
     x86_64 | amd64) arch=x64 ;;
     aarch64 | arm64) arch=arm64 ;;
@@ -132,8 +137,7 @@ install_linux() {
   [ -n "$list" ] || fail "There is no variant $variant in $table."
 
   echo "Building the worker image ($variant)..." >&2
-  # An update must not replace the image of the version before it (SPEC §5.8).
-  image="schwartz-worker${SCHWARTZ_UPDATE:+:$(printf %.12s "$SCHWARTZ_UPDATE")}"
+  image=schwartz-worker
   $engine build --file "$root/apps/worker/Dockerfile" --build-arg "RUNTIME_ARCHIVES=$list" \
     --tag "$image" "$root"
   # shellcheck disable=SC2086 # it is a list
@@ -148,6 +152,7 @@ This then has to work: $engine run --rm $gpus ubuntu nvidia-smi"
 engine='$engine'
 gpus='$gpus'
 image='$image'
+variant='$variant'
 node=''
 END
 }
@@ -232,6 +237,11 @@ case $(uname -s) in
 esac
 
 [ -z "${SCHWARTZ_COMMAND:-}" ] || exit 0
+# An update that ran until now gives way to what was just installed, and so does all that was noted about
+# updates: a bad version may be the reason for this installation (SPEC §5.8). The pinned key, the mode and
+# the allowed addresses are the operator's. "trial" stays too, as data may still have to be put back.
+rm -f "$data/update/version"
+for each in newest held failed approved shown; do rm -f "$data/update/"*"/$each"; done
 echo >&2
 echo "Installed $bin/schwartz-worker." >&2
 if [ -n "$other_key" ]; then

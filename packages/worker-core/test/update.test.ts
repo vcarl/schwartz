@@ -7,8 +7,11 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
+  rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs"
 import { createServer } from "node:net"
@@ -19,6 +22,8 @@ import { digestBytes, generateKeyPair, signObject, updateIdOf } from "@schwartz/
 import { Effect, Fiber, Logger } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { fakeRuntimeLayer, maxBodySize, runForever, type WorkerConfig } from "../src/index.ts"
+import { lockHome } from "../src/lock.ts"
+import { readNode } from "../src/settings.ts"
 import {
   askForUpdate,
   askRestart,
@@ -95,7 +100,7 @@ describe("whether an update may be taken (SPEC §4.16)", () => {
     }
     expect(text(null)).toContain("installed after the current job")
     expect(text(null, "approve")).toContain("waits for your approval")
-    expect(text(updateIdOf(update))).toContain("waits for your approval")
+    expect(text(updateIdOf(update))).toContain("does not install by itself")
     expect(text(updateIdOf(update))).toContain("automatic mode")
   })
 
@@ -168,22 +173,31 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
 
   it("comes back as it was, but for weights, which stay where they are", () => {
     const dir = home()
+    writeFileSync(join(dir, "weights/grown"), "short")
     const { ino } = statSync(join(dir, "weights/big"))
     saveHome(dir)
     // They may be on another disk, where no link or copy is possible.
-    expect(readdirSync(join(dir, "before-update")).sort()).toEqual(["machine-key.pem", "models"])
+    expect(readdirSync(join(dir, "before-update")).sort()).toEqual([
+      "before-update.weights",
+      "machine-key.pem",
+      "models",
+    ])
     // What an update may do to it.
     writeFileSync(join(dir, "machine-key.pem"), "other")
     chmodSync(join(dir, "machine-key.pem"), 0o644)
     writeFileSync(join(dir, "models/b.json"), "b")
     mkdirSync(join(dir, "new"))
     writeFileSync(join(dir, "weights/added"), "")
+    mkdirSync(join(dir, "weights/more/deep"), { recursive: true })
+    writeFileSync(join(dir, "weights/grown"), "longer than it was")
+    writeFileSync(join(dir, "lock-junk"), "junk")
+    writeFileSync(join(dir, "before-update.junk"), "junk")
     restoreHome(dir)
     expect(readdirSync(dir).sort()).toEqual(["lock", "machine-key.pem", "models", "weights"])
     expect(readFileSync(join(dir, "machine-key.pem"), "utf8")).toBe("key")
     expect(statSync(join(dir, "machine-key.pem")).mode & 0o777).toBe(0o600)
     expect(readdirSync(join(dir, "models"))).toEqual(["a.json"])
-    expect(readdirSync(join(dir, "weights")).sort()).toEqual(["added", "big", "linked"])
+    expect(readdirSync(join(dir, "weights")).sort()).toEqual(["big", "linked"])
     expect(statSync(join(dir, "weights/big")).ino).toBe(ino)
     expect(readlinkSync(join(dir, "weights/linked"))).toBe("/elsewhere/model.gguf")
     // Nothing is saved now, so nothing changes.
@@ -203,6 +217,66 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     expect(readdirSync(join(dir, "models"))).toEqual(["a.json"])
   })
 
+  // What the version before finds, whatever the new one did in its trial, but for the copy.
+  it.each<[string, (dir: string) => void]>([
+    ["a garbled lock", (dir) => writeFileSync(join(dir, "lock"), "x".repeat(5000))],
+    [
+      "a directory as the lock",
+      (dir) => {
+        unlinkSync(join(dir, "lock"))
+        mkdirSync(join(dir, "lock/full"), { recursive: true })
+      },
+    ],
+    [
+      "directories that nobody may enter",
+      (dir) => {
+        mkdirSync(join(dir, "closed/deep"), { recursive: true })
+        chmodSync(join(dir, "closed/deep"), 0)
+        chmodSync(join(dir, "closed"), 0)
+        chmodSync(join(dir, "weights"), 0)
+        chmodSync(dir, 0)
+      },
+    ],
+    ...["weights", "lock", "models", "machine-key.pem", "before-update.returning"].map(
+      (name): [string, (dir: string) => void] => [
+        `a link to itself as ${name}`,
+        (dir) => {
+          rmSync(join(dir, name), { recursive: true, force: true })
+          symlinkSync(name, join(dir, name))
+        },
+      ],
+    ),
+    [
+      "a link to all of the data as the weights",
+      (dir) => {
+        rmSync(join(dir, "weights"), { recursive: true })
+        symlinkSync(".", join(dir, "weights"))
+      },
+    ],
+    [
+      "a file as the weights",
+      (dir) => {
+        renameSync(join(dir, "weights"), join(dir, "elsewhere"))
+        writeFileSync(join(dir, "weights"), "")
+      },
+    ],
+  ])("comes back over %s", async (_what, spoil) => {
+    const dir = home()
+    saveHome(dir)
+    writeFileSync(join(dir, "machine-key.pem"), "other")
+    spoil(dir)
+    await Effect.runPromise(
+      lockHome(dir).pipe(Effect.andThen(Effect.sync(() => restoreHome(dir))), Effect.scoped),
+    )
+    expect(readFileSync(join(dir, "machine-key.pem"), "utf8")).toBe("key")
+    expect(readdirSync(dir)).not.toContain("closed")
+    mkdirSync(join(dir, "weights/usable"), { recursive: true })
+    // And it is a lock again.
+    await expect(
+      Effect.runPromise(lockHome(dir).pipe(Effect.andThen(lockHome(dir)), Effect.scoped)),
+    ).rejects.toThrow("another worker")
+  })
+
   it("is never put back from a copy that is half deleted", () => {
     const dir = home()
     // What stopping while the copy is deleted leaves behind.
@@ -215,11 +289,60 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
   it("comes back even if restoring stopped half way", () => {
     const dir = home()
     saveHome(dir)
-    // As if it had stopped after deleting, and in the middle of copying.
-    writeFileSync(join(dir, "machine-key.pem"), "ke")
+    // As if it had stopped after deleting, and after some of it was in its place again.
+    rmSync(join(dir, "machine-key.pem"))
+    rmSync(join(dir, "models"), { recursive: true })
+    rmSync(join(dir, "before-update/before-update.weights"))
+    renameSync(join(dir, "before-update"), join(dir, "before-update.returning"))
+    renameSync(join(dir, "before-update.returning/models"), join(dir, "models"))
     restoreHome(dir)
     expect(readFileSync(join(dir, "machine-key.pem"), "utf8")).toBe("key")
+    expect(readdirSync(join(dir, "models"))).toEqual(["a.json"])
+    expect(readdirSync(dir).sort()).toEqual(["lock", "machine-key.pem", "models", "weights"])
   })
+
+  it("takes its place again without a copy, so that a full disk does not matter", () => {
+    const dir = home()
+    chmodSync(join(dir, "models"), 0o500)
+    saveHome(dir)
+    const inode = (path: string) => statSync(join(dir, path)).ino
+    const [key, models] = [inode("before-update/machine-key.pem"), inode("before-update/models")]
+    restoreHome(dir)
+    expect([inode("machine-key.pem"), inode("models")]).toEqual([key, models])
+    expect(statSync(join(dir, "models")).mode & 0o777).toBe(0o500)
+    chmodSync(join(dir, "models"), 0o700)
+  })
+
+  it("comes back with a link in place of the weights, if there was one", () => {
+    const dir = home()
+    const disk = mkdtempSync(join(tmpdir(), "schwartz-disk-"))
+    rmSync(join(dir, "weights"), { recursive: true })
+    symlinkSync(disk, join(dir, "weights"))
+    writeFileSync(join(disk, "big"), "weights")
+    saveHome(dir)
+    rmSync(join(dir, "weights"))
+    mkdirSync(join(dir, "weights"))
+    restoreHome(dir)
+    expect(readlinkSync(join(dir, "weights"))).toBe(disk)
+    expect(readdirSync(disk)).toEqual(["big"])
+  })
+})
+
+it("waits for no pipe that an update put in the data (SPEC §5.2)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "schwartz-home-"))
+  execFileSync("mkfifo", [join(dir, "restart"), join(dir, "node.json")])
+  askRestart(dir, "mark")
+  expect(readFileSync(join(dir, "restart"), "utf8")).toBe("mark")
+  const node = {
+    coordinatorUrl: "https://node.example.org",
+    coordinatorPublicKey: owner.publicKey,
+  }
+  expect(
+    readNode(dir, {
+      COORDINATOR_URL: node.coordinatorUrl,
+      COORDINATOR_PUBLIC_KEY: node.coordinatorPublicKey,
+    }),
+  ).toEqual(node)
 })
 
 it("a restart counts once, and only if the command did not know of it", () => {

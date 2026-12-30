@@ -2,15 +2,20 @@
 #
 # It runs on the host and starts the worker's program, on Linux in a container. It also updates the
 # worker, because the program cannot: its container has no access to the host, and what decides about
-# updates is kept in $data/update, out of its reach. Nothing that the program says is believed there
-# but for one thing: `offer` and `bundle`, which run in a container that can write nothing, check the
-# node's update against the pinned release key.
+# updates is kept in $data/update, out of its reach. Nothing that a version says is believed there, as an
+# update may lie: whatever this command acts on comes from the image that was installed by hand, and its
+# form is checked all the same (SPEC §5.2).
+#
+# On Linux an update never changes this command, and nothing of it runs or is checked out on the host
+# (SPEC §5.8). $image and $commit above are those of the installation by hand.
 set -eu
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_EXTERNAL_DIFF GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 
 settings="${data:?}/update"
 versions="${data:?}/versions"
 trial_name=schwartz-worker-trial
+build_name=schwartz-worker-build
+guard=schwartz-worker-guard
 
 say() { echo "$1" >&2; }
 fail() {
@@ -42,9 +47,103 @@ RESTART_SEEN=$(get restart)
 # Read once, so that what begins under one key or mode does not end under another (SPEC §4.16).
 key=$(get key)
 mode=$(get mode)
+no_automatic="A Mac has no automatic mode, since no container confines an update there. Updates wait for your approval."
+[ -n "$engine" ] || [ "$mode" != automatic ] || mode=approve
 
-# call <exec or nothing> <rw or ro: the worker's data> <arguments of the program>...
-# shellcheck disable=SC2086 # some are lists, or nothing
+# --- Containers (SPEC §5.6) ---
+
+tag() { echo "schwartz-worker:$(short "$1")"; } # <id>
+# Where the image that was installed by hand has the program and llama.cpp. That of an update is made
+# from it, and has its own in /version.
+base=$image
+app=/app
+runtime=/opt/runtime
+use() { # <id> <commit>
+  update=$1 commit=$2 repo="$versions/$1/repo.git"
+  image=$(tag "$1") app=/version/app runtime=/version/runtime
+}
+if [ -n "$engine" ]; then
+  now=$(get version)
+  [ -z "$now" ] || use "${now%% *}" "${now#* }"
+fi
+
+# For every container that has code of a version in it, whatever its image says. No memory limit: it
+# would stop large models.
+limits="--pull=never --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --log-driver none"
+# As Podman has it by default. Without cgroups v2 its users could not start with a limit of ours.
+[ "$engine" = podman ] || limits="$limits --pids-limit 2048"
+# The program in it. The worker writes only to its volume.
+program() { # <its directory> <that of llama.cpp>
+  echo "--read-only --tmpfs /tmp --workdir $1 --entrypoint node --env NODE_ENV=production" \
+    "--env HOME=/home/node --env RUNTIME=llamacpp --env RUNTIME_DIR=$2 --env WORKER_HOME=/data" \
+    "--env COPY_WEIGHTS=1 --env GUARDED=1"
+}
+
+# This machine's own addresses: whoever connects to one from a container reaches its services, also if
+# the address is public. From the kernel, which every Linux lets every user read.
+own_addresses() {
+  awk '$1 == "|--" { a = $2 } /\/32 host LOCAL/ && !seen[a]++ { printf "%s ", a }' /proc/net/fib_trie 2> /dev/null || true
+}
+# Runs in the guard, as root with NET_ADMIN and nothing else: <only or all> <addresses> <name servers>
+# <this machine's own addresses>.
+# A filter, and no routing rules: for a socket bound to an interface Linux goes on without a route.
+# Docker writes the servers that it asks from within this network into a comment, "ExtServers".
+# shellcheck disable=SC2016 # for the shell in the guard
+rules='set -eu
+servers=$(grep -E "^nameserver|ExtServers" /etc/resolv.conf | grep -oE "[0-9]+([.][0-9]+){3}" || true)
+{
+  echo "table inet guard
+    delete table inet guard
+    table inet guard { chain out { type filter hook output priority 0; policy drop; oifname lo accept"
+  for each in $2; do echo "ip daddr $each accept"; done
+  for each in $3 $servers; do echo "ip daddr $each meta l4proto { tcp, udp } th dport 53 accept"; done
+  for each in $4; do echo "ip daddr $each reject with icmpx admin-prohibited"; done
+  [ "$1" = only ] || echo "ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+    169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } accept"
+  echo "reject with icmpx admin-prohibited; }; }"
+} | nft -f -'
+# Whether they hold, seen from the worker: <address allowed>... Its nearest forbidden neighbor is the
+# gateway, which is this machine. A refusal by the filter comes at once and has this code.
+# shellcheck disable=SC2016 # for Node.js
+probe='const { readFileSync } = require("node:fs")
+const route = readFileSync("/proc/net/route", "utf8").split("\n").map((l) => l.split("\t")).find((r) => r[1] === "00000000")
+const gateway = route[2].match(/../g).map((x) => parseInt(x, 16)).reverse().join(".")
+const host = process.argv.includes(gateway) ? "198.18.0.1" : gateway
+const socket = require("node:net").connect({ host, port: 9 }, () => process.exit(1))
+socket.on("error", (e) => process.exit(e.code === "EHOSTUNREACH" ? 0 : 1))
+setTimeout(() => process.exit(1), 1500)'
+
+# The only address that $guard lets through, if set.
+only=''
+# Makes sure that the guard runs and that its rules hold, before each container that uses its network:
+# they go with it when it ends, as when the machine or Docker starts again.
+# shellcheck disable=SC2086 # a list
+guard() {
+  allowed=$(get network | tr '\n' ' ')
+  policy=all
+  [ -z "$only" ] || allowed=$only policy=only
+  # Older versions of Docker do not name those they ask from within the network. They have them from here.
+  servers=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ { printf "%s ", $2 }' /etc/resolv.conf \
+    /run/systemd/resolve/resolv.conf 2> /dev/null) || true
+  if ! "$engine" network inspect schwartz-worker > /dev/null 2>&1; then
+    "$engine" network create schwartz-worker > /dev/null || true
+  fi
+  if [ "$("$engine" container inspect --format '{{.State.Running}}' "$guard" 2> /dev/null)" != true ]; then
+    # Without -f: another command may have started it just now.
+    "$engine" rm "$guard" > /dev/null 2>&1 || true
+    "$engine" run --detach --rm --init --name "$guard" --pull=never --network schwartz-worker \
+      --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --read-only \
+      --log-driver none --entrypoint sleep "$base" infinity > /dev/null || true
+  fi
+  "$engine" exec "$guard" sh -c "$rules" rules "$policy" "$allowed" "$servers" "$(own_addresses)" &&
+    # As a user of its own, whom the worker in the same process namespace can neither end nor trace.
+    "$engine" exec --user 1001:1001 "$guard" node -e "$probe" $allowed && return
+  say "The guard that keeps the worker out of your home network does not work; if there are lines above, they say why. Without it the worker does not start."
+  return 1
+}
+
+# call <exec or nothing> <rw or none: the worker's data> <arguments of the program>...
+# shellcheck disable=SC2046,SC2086 # some are lists, or nothing
 call() {
   how=$1
   access=$2
@@ -57,26 +156,44 @@ call() {
   # Another version may have what this one lacked.
   case $UPDATE_HELD in *" $commit") UPDATE_HELD=${UPDATE_HELD%% *} ;; *) UPDATE_HELD='' ;; esac
   WORKER_COMMIT=$commit
+  # What was kept at `join` comes before what the worker's data says, which an update can change.
+  address=$(get node)
+  if [ -n "$engine" ] && [ -n "$address" ]; then
+    COORDINATOR_URL=${address% *} COORDINATOR_PUBLIC_KEY=${address##* }
+    export COORDINATOR_URL COORDINATOR_PUBLIC_KEY
+  fi
   export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED UPDATE_HELD WORKER_COMMIT
   if [ -z "$engine" ]; then
     $how "$node" "$root/apps/worker/src/main.ts" "$@"
     return
   fi
-  # No terminal is attached, so that JSON on stdout and messages on stderr stay apart. The worker
-  # writes only to its volume.
-  extra=$gpus
-  [ "$access" = rw ] || extra=''
-  # As Podman has it by default. Without cgroups v2 its users could not start with a limit of ours.
-  # No memory limit: it would stop large models (SPEC §5.6).
-  [ "$engine" = podman ] || extra="$extra --pids-limit 2048"
-  [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name"
-  $how "$engine" run --rm --init --interactive $extra \
+  extra='' from=$image dir=$app llama=$runtime
+  [ "$access" != rw ] || extra="$gpus --volume schwartz-worker:/data"
+  # Whatever this command acts on, by what it prints or how it ends, never comes from an update.
+  case "$1 ${2:-}" in
+    'offer '* | 'bundle '* | 'release-key '* | 'home '* | 'restart '* | 'enroll '* | 'doctor --joining')
+      from=$base dir=/app llama=/opt/runtime
+      ;;
+  esac
+  case $1 in
+    # Putting the data back must not depend on the guard.
+    home | restart | release-key) extra="$extra --init --network none" ;;
+    *)
+      guard || exit 1
+      extra="$extra --network container:$guard"
+      # In the guard's process namespace the kernel ends the worker when the guard ends. Otherwise it would
+      # go on without a network. Not for the others: they must be out of the worker's reach.
+      if [ "$1" = run ]; then extra="$extra --pid container:$guard"; else extra="$extra --init"; fi
+      ;;
+  esac
+  # The new version cannot reach the copy of the data that undoing it needs (SPEC §5.8).
+  [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name --tmpfs /data/before-update:ro"
+  # No terminal is attached, so that JSON on stdout and messages on stderr stay apart.
+  $how "$engine" run --rm --interactive $limits $(program "$dir" "$llama") $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
     --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env UPDATE_HELD \
-    --env WORKER_COMMIT \
-    --volume "schwartz-worker:/data:$access" --read-only --tmpfs /tmp \
-    --cap-drop ALL --security-opt no-new-privileges --log-driver none \
-    "$image" "$@"
+    --env WORKER_COMMIT --env COORDINATOR_URL --env COORDINATOR_PUBLIC_KEY \
+    "$from" "$dir/apps/worker/src/main.ts" "$@"
 }
 
 # The commands that take a file, on Linux: that file is mounted under /host, read-only. The container
@@ -102,11 +219,10 @@ with_file() { # <file> <command>...
     done
   fi
   # label=disable: without it, SELinux hides the mounted file from the container.
-  # shellcheck disable=SC2086 # the command is one or two plain words
-  exec "$engine" run --rm --init "$@" \
-    --volume schwartz-worker:/data --read-only --tmpfs /tmp --network none \
-    --cap-drop ALL --security-opt no-new-privileges --security-opt label=disable --log-driver none \
-    "$image" $command "/host/$name"
+  # shellcheck disable=SC2046,SC2086 # lists
+  exec "$engine" run --rm --init "$@" $limits $(program "$app" "$runtime") \
+    --volume schwartz-worker:/data --network none --security-opt label=disable \
+    "$image" "$app/apps/worker/src/main.ts" $command "/host/$name"
 }
 
 # --- Updates ---
@@ -119,9 +235,40 @@ git_() {
     -c protocol.allow=never -c protocol.file.allow=always "$@"
 }
 
-describe() { # <state> <id> <signed at> <commit> <bundle> <size>
-  state=$1 id=${2:-} at=${3:-} next_commit=${4:-} bundle=${5:-} size=${6:-}
-  next="$versions/${id:-none}"
+hex() { # <text> <length>
+  case $1 in *[!0123456789abcdef]*) return 1 ;; esac
+  [ ${#1} -eq "$2" ]
+}
+# Whether that time is past, or a day ahead at most, as a clock may be off. The second way is a Mac's.
+past() { # <time>
+  case $1 in
+    [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-6][0-9].[0-9][0-9][0-9]Z) ;;
+    *) return 1 ;;
+  esac
+  limit=$(($(date +%s) + 86400))
+  limit=$(date -u -d "@$limit" +%Y-%m-%dT%H:%M:%S 2> /dev/null || date -u -r "$limit" +%Y-%m-%dT%H:%M:%S) || return 1
+  [ "$(printf '%s\n' "$1" "$limit" | LC_ALL=C sort | tail -n 1)" = "$limit" ]
+}
+
+# Takes in what is known of an update: "<state>", or "<state> <id> <signed at> <commit> <bundle> <size>".
+# Of anything else it takes nothing: paths are made of this.
+describe() { # <line>
+  id='' at='' next_commit='' bundle='' size='' next=''
+  set -f
+  # shellcheck disable=SC2086 # it is a list
+  set -- $1
+  set +f
+  state=${1:-}
+  case "$# $state" in
+    '1 nothing' | '1 refused' | '1 no-key') return ;;
+    '6 current' | '6 waiting' | '6 failed' | '6 approved') ;;
+    *) return 1 ;;
+  esac
+  hex "$2" 64 && past "$3" && { hex "$4" 40 || hex "$4" 64; } && hex "$5" 64 || return 1
+  # At most what the node takes of a push (SPEC §5.9): 512 MiB.
+  case $6 in '' | 0* | *[!0123456789]* | ??????????*) return 1 ;; esac
+  [ "$6" -le 536870912 ] || return 1
+  id=$2 at=$3 next_commit=$4 bundle=$5 size=$6 next="$versions/$2"
 }
 
 # Remembers the update's time, unless a later one is known already.
@@ -132,26 +279,39 @@ accept() {
 
 # What the node offers, checked. Fails if the node does not answer; says itself what is wrong.
 ask() {
-  line=$(call '' ro offer) || return 1
-  # shellcheck disable=SC2086 # it is a list
-  describe $line
+  # Never from the worker's data: an update could name another node there, or a pipe that never ends.
+  [ -z "$engine" ] || [ -n "$(get node)" ] || {
+    say "This machine has not joined a node since its schwartz-worker command was installed, so it asks for no updates. To join, also again: schwartz-worker join"
+    return 1
+  }
+  line=$(call '' none offer) || return 1
+  describe "$line" || {
+    say "What is offered as an update has an odd form, so it is left alone. Tell the node's owner."
+    return 1
+  }
   [ "$state" != current ] || accept
 }
 
 unpack() { # <directory>
   format=sha1
   [ ${#next_commit} -eq 40 ] || format=sha256
-  call '' ro bundle "$bundle" "$size" > "$1/bundle" &&
+  call '' none bundle "$bundle" "$size" > "$1/bundle" &&
     git_ init --quiet --bare --template= --object-format=$format "$1/repo.git" &&
     mkdir -p "$1/repo.git/info" &&
-    # Over the update's own .gitattributes, so that git changes nothing on the way to the disk; `build`
-    # checks that. `diff` comes first because the last one wins, and the update could define a macro
+    # Over the update's own .gitattributes, so that git changes or leaves out nothing on the way to the
+    # disk or into an archive. `diff` comes first because the last one wins, and the update could define a macro
     # of that name.
-    echo '* diff -text -eol -crlf -ident -filter -working-tree-encoding' > "$1/repo.git/info/attributes" &&
+    echo '* diff -text -eol -crlf -ident -filter -working-tree-encoding -export-ignore -export-subst' > "$1/repo.git/info/attributes" &&
     git_ --git-dir="$1/repo.git" -c transfer.fsckObjects=true \
       fetch --quiet --no-tags "$1/bundle" '+refs/heads/update:refs/heads/update' &&
-    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] &&
-    git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files" || return 1
+    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] || return 1
+  # A few bytes can name files without end, or hold huge ones. 128 MiB, or 256 where the shell's blocks count
+  # double.
+  if ! (ulimit -f 262144 && git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files"); then
+    say "The update holds too many files."
+    put failed "$id" || true
+    return 1
+  fi
   # Links and submodules would bring in what no diff shows.
   if grep -qv '^100[67][45][45] blob ' "$1/repo.git/files"; then
     say "The update holds something other than plain files."
@@ -161,9 +321,67 @@ unpack() { # <directory>
   fi
 }
 
+# Runs in a container, from the image that was installed by hand: <variant>. Its input is the commit.
+# Scripts and hooks are off, but what is relied on is the container: it has the worker's limits and
+# network, and none of its data.
+# ponytail: each update downloads a llama.cpp build that is not the installed one, until the next
+# installation by hand; share it between versions if that matters.
+# shellcheck disable=SC2016 # for the shell in there
+recipe='set -euf
+cd /version
+mkdir app
+tar -xf - -C app
+rows() { awk -v v="$1" "\$1 == \"base\" { base = \$2 } \$1 == v { printf \"%s/%s %s \", base, \$2, \$3 }" "$2"; }
+wanted=$(rows "$1" app/apps/worker/image/runtimes.txt)
+[ -n "$wanted" ] || { echo "It names no llama.cpp build for $1." >&2; exit 1; }
+if [ "$wanted" = "$(rows "$1" /opt/runtimes.txt)" ]; then
+  ln -s /opt/runtime runtime
+else
+  node /opt/fetch-runtime.mjs /version/runtime $wanted
+fi
+cd app
+CI=true HOME=/tmp /pnpm/node_modules/.bin/pnpm install --prod --frozen-lockfile --store-dir /tmp/store \
+  --ignore-scripts --ignore-pnpmfile --pm-on-fail=ignore --runtime-on-fail=ignore --filter "@schwartz/worker..."
+test -f apps/worker/src/main.ts'
+
+# Whether the update is built.
+built() {
+  if [ -n "$engine" ]; then
+    "$engine" image inspect "$(tag "$id")" > /dev/null 2>&1
+  else
+    [ -x "$next/schwartz-worker" ]
+  fi
+}
+
+build() {
+  if [ -z "$engine" ]; then
+    build_mac
+    return
+  fi
+  if ! guard || ! (ulimit -f 262144 && git_ --git-dir="$next/repo.git" archive --format=tar --output="$next/tar" update); then
+    rm -f "${next:?}/tar"
+    return 1
+  fi
+  "$engine" rm --force "$build_name" > /dev/null 2>&1 || true
+  # The image exists only once all of it is there.
+  made=0
+  # Two hours: with CUDA there may be 840 MB to download.
+  limited 7200 build_inside &&
+    "$engine" commit "$build_name" "$(tag "$id")" > /dev/null || made=1
+  "$engine" rm --force "$build_name" > /dev/null 2>&1 || true
+  rm -f "${next:?}/tar"
+  return $made
+}
+
+# shellcheck disable=SC2086 # a list
+build_inside() {
+  exec "$engine" run --interactive --init --name "$build_name" $limits --network "container:$guard" --tmpfs /tmp \
+    --workdir / --entrypoint sh "$base" -c "$recipe" recipe "$variant" < "$next/tar"
+}
+
 # Checks the update out beside this version and installs it there. What is on the disk must be, byte
 # for byte, what the commit holds and `show` printed.
-build() {
+build_mac() {
   rm -rf "${next:?}/src" "${next:?}/schwartz-worker" && mkdir "$next/src" &&
     git_ --git-dir="$next/repo.git" --work-tree="$next/src" checkout --quiet --force update -- . &&
     sed 's/^[^ ]* blob \([0-9a-f]*\).*/\1/' "$next/repo.git/files" > "$next/wanted" &&
@@ -171,8 +389,9 @@ build() {
       git_ --git-dir="$next/repo.git" hash-object --no-filters --stdin-paths) > "$next/found" &&
     cmp "$next/wanted" "$next/found" || return 1
   # shellcheck disable=SC2086 # the variant is one word or none
-  PATH="$path" SCHWARTZ_COMMAND="$new" SCHWARTZ_COMMIT="$next_commit" SCHWARTZ_UPDATE="$id" \
-    SCHWARTZ_REPO="$next/repo.git" sh "$next/src/apps/worker/install.sh" $variant < /dev/null
+  PATH="$path" SCHWARTZ_COMMAND="$next/schwartz-worker" SCHWARTZ_COMMIT="$next_commit" \
+    SCHWARTZ_UPDATE="$id" SCHWARTZ_REPO="$next/repo.git" \
+    sh "$next/src/apps/worker/install.sh" $variant < /dev/null
 }
 
 # Gets the update into a repository of its own. Runs nothing of it.
@@ -200,6 +419,15 @@ forward() {
     git_ --git-dir="$next/repo.git" merge-base --is-ancestor "$commit" update 2> /dev/null
 }
 not_forward="The update does not contain what this machine runs: it goes back, or comes from a fork."
+
+# Whether this command can install and run it (SPEC §5.8). On a Mac the update brings its own.
+command_will_do() {
+  [ -n "$engine" ] || return 0
+  needs=$(git_ --git-dir="$next/repo.git" show update:apps/worker/host 2> /dev/null | head -c 9) || return 1
+  case $needs in '' | *[!0-9]* | ???????*) return 1 ;; esac
+  [ "$needs" -le "$host" ]
+}
+by_hand="Update by hand this time: this one needs a newer schwartz-worker command than you have, and no update can change that command. Ask the node's owner, by phone or message, for the line that installs it. This machine keeps its identity, settings and models, and until then the version it has."
 
 # Whether what allowed this installation still stands.
 allowed() {
@@ -245,6 +473,13 @@ ended() { # <seconds>
   done
 }
 
+# The new version, for a trial. Only in a subshell.
+try() {
+  [ -n "$engine" ] || exec "$next/schwartz-worker" run --trial
+  use "$id" "$next_commit"
+  call exec rw run --trial
+}
+
 # Runs a command for at most so many seconds, then ends it.
 limited() { # <seconds> <command>...
   limit=$1
@@ -270,8 +505,7 @@ limited() { # <seconds> <command>...
 # trial interrupted and undo it; if it ever matters, lock $settings.
 install_update() {
   fetch || return 0
-  new="$next/schwartz-worker"
-  if [ ! -x "$new" ]; then
+  if ! built; then
     say "Installing update $(short "$id"), commit $next_commit..."
     build >&2 || {
       mark_failed "$id"
@@ -297,15 +531,15 @@ install_update() {
   # Flushed: a power cut must not keep what the trial did and lose the mark that undoes it.
   put trial "$id" && sync || return 0
   say "Trying update $(short "$id")..."
-  if limited "${TRIAL_SECONDS:-300}" "$new" run --trial; then
-    cp "$new" "$self.tmp"
+  if limited "${TRIAL_SECONDS:-300}" try; then
+    [ -n "$engine" ] || cp "$next/schwartz-worker" "$self.tmp"
     sync
     if ! allowed; then
       rm -f "${self:?}.tmp"
       undo "$id"
       give_up
     fi
-    mv "$self.tmp" "$self"
+    if [ -n "$engine" ]; then put version "$id $next_commit"; else mv "$self.tmp" "$self"; fi
     say "Updated to commit $next_commit."
     clean
     exec "$self" run
@@ -328,16 +562,15 @@ clean() {
     case $old in
       "$id" | "${update:-none}" | "${last_shown%% *}") continue ;;
     esac
-    [ -z "$engine" ] || "$engine" image rm "schwartz-worker:$(short "$old")" > /dev/null 2>&1 || true
+    [ -z "$engine" ] || "$engine" image rm "$(tag "$old")" > /dev/null 2>&1 || true
     rm -rf "${versions:?}/${old:?}"
   done
   [ -n "$engine" ] || return 0
-  # The first version has no directory. Podman puts localhost/ before the name.
+  # What was installed by hand stays: every version is made from it. Podman puts localhost/ before the name.
   "$engine" image ls --filter label=schwartz-worker --format '{{.Repository}}:{{.Tag}}' |
     while read -r each; do
       case ${each#localhost/} in
-        "$image" | "$image:latest" | "schwartz-worker:$(short "$id")") ;;
-        "schwartz-worker:$(short "${last_shown:-none}")") ;;
+        "$base" | "$base:latest" | "$image" | "$(tag "$id")" | "$(tag "${last_shown:-none}")") ;;
         schwartz-worker:*) "$engine" image rm "$each" > /dev/null 2>&1 || true ;;
       esac
     done
@@ -362,24 +595,32 @@ settle() {
 due() {
   approved=$(get approved)
   if [ -n "$approved" ]; then
-    # shellcheck disable=SC2086 # it is a list
-    describe approved $approved
+    describe "approved $approved"
     return
   fi
   [ "$mode" = automatic ] && ask && [ "$state" = waiting ] &&
     [ "$(get held)" != "$id $commit" ] && fetch || return 1
-  forward && return
+  if ! command_will_do; then
+    why=$by_hand
+  elif forward; then
+    return
+  else
+    why="$not_forward So it waits for your approval, in automatic mode too: schwartz-worker update show"
+  fi
   put held "$id $commit" || true
-  say "$not_forward So it waits for your approval, in automatic mode too: schwartz-worker update show"
+  say "$why"
   return 1
 }
 
 run() {
   # Approvals from now on are for the next start.
   export RESTART_SEEN
+  [ "$(get mode)" = "$mode" ] || [ -n "$engine" ] || say "$no_automatic"
+  # What a build that was stopped left behind. Without --force one that runs stays.
+  [ -z "$engine" ] || "$engine" rm "$build_name" > /dev/null 2>&1 || true
   settle
   if due; then install_update; fi
-  call exec rw run
+  call exec rw run < /dev/null
 }
 
 page() {
@@ -401,7 +642,12 @@ difference() { # <option or path>...
 
 # What can run here, then the rest. Every change is in one of the three.
 in_order() {
-  echo "==== WHAT CAN RUN ON THIS MACHINE ===="
+  if [ -n "$engine" ]; then
+    echo "==== WHAT CAN RUN IN THE WORKER'S CONTAINER ===="
+    echo "Nothing of this update runs outside it. install.sh, launcher.sh and Dockerfile in apps/worker count only if you install by hand."
+  else
+    echo "==== WHAT CAN RUN ON THIS MACHINE ===="
+  fi
   echo
   set -- .
   for each in $elsewhere; do set -- "$@" ":(exclude)$each"; done
@@ -472,6 +718,8 @@ show() {
   }
   rm -f "${next:?}/changes.raw"
   page < "$next/changes"
+  command_will_do || fail "
+$by_hand"
   put shown "$id $at $next_commit $bundle $size"
   say ""
   say "If you agree with all of it: schwartz-worker update approve $(short "$id")"
@@ -492,12 +740,12 @@ approve() { # <id>
     "$1"*) ;;
     *) fail "That is not the update you were shown last. Read it first: schwartz-worker update show" ;;
   esac
-  # shellcheck disable=SC2086 # it is a list
-  describe approved $shown
+  describe "approved $shown" || fail "Read it again: schwartz-worker update show"
   [ -d "$next/repo.git" ] || fail "Its files are gone. Read it again: schwartz-worker update show"
   if [ "$(get failed)" = "$id" ]; then
     drop failed
     rm -rf "${next:?}/src" "${next:?}/schwartz-worker"
+    [ -z "$engine" ] || "$engine" image rm "$(tag "$id")" > /dev/null 2>&1 || true
   fi
   put approved "$shown"
   restart
@@ -507,7 +755,10 @@ approve() { # <id>
 set_mode() { # <mode>
   case $1 in
     approve) text="Updates wait for your approval." ;;
-    automatic) text="From now on this machine installs every update signed with its release key, without asking. Whoever holds that key can run anything here with your rights." ;;
+    automatic)
+      [ -n "$engine" ] || fail "$no_automatic"
+      text="From now on this machine installs every update signed with its release key, without asking. Whoever holds that key can run anything in the worker's container, and nothing outside it."
+      ;;
     *) fail "The mode is approve or automatic." ;;
   esac
   put mode "$1"
@@ -517,7 +768,8 @@ set_mode() { # <mode>
 }
 
 trust() { # <key>
-  call '' ro release-key "$1" || exit 1
+  case $1 in '' | *[!A-Za-z0-9_-]*) fail "That is not a release key. It is one word of 122 letters, digits, - and _." ;; esac
+  call '' none release-key "$1" || exit 1
   if [ "$key" = "$1" ]; then
     # Repeated, perhaps because it was stopped before it told the running worker.
     restart
@@ -534,6 +786,7 @@ trust() { # <key>
 
 status() {
   say "This machine runs ${commit:-a version of an unknown commit}."
+  [ "$(get mode)" = "$mode" ] || [ -n "$engine" ] || say "$no_automatic"
   if [ "$mode" = automatic ]; then
     say "Updates are installed without asking, if they contain the version this machine runs."
   else
@@ -541,7 +794,7 @@ status() {
   fi
   if [ -n "$key" ]; then
     say "It takes updates signed with the release key that has these words:"
-    call '' ro release-key "$key"
+    call '' none release-key "$key"
   fi
   ask || exit 1
   case $state in
@@ -550,16 +803,81 @@ status() {
   esac
 }
 
+# --- The addresses in the home network that the worker may reach (SPEC §5.6) ---
+
+allow() { # <address>
+  put network "$({ get network && echo "$1"; } | grep . | sort -u)"
+}
+
+network() {
+  [ -n "$engine" ] || fail "On a Mac nothing keeps the worker out of your network, so there is nothing to allow."
+  case ${2:-} in
+    *[!0-9.]*) valid='' ;;
+    *) valid=$(echo "${2:-}" | awk -F. 'NF == 4 && $1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 && !/(^|[.])(0[0-9]|[.]|$)/') ;;
+  esac
+  [ -z "$1" ] || [ -n "$valid" ] || fail "Give one IPv4 address, such as 192.168.1.20."
+  case $1 in
+    '')
+      say "The worker reaches the internet. In private networks it reaches only these addresses:"
+      get network >&2
+      return
+      ;;
+    allow) allow "$2" ;;
+    forbid) put network "$(get network | grep -vxF "$2")" ;;
+    *) fail "usage: schwartz-worker network [allow <address> | forbid <address>]" ;;
+  esac
+  # At once, for a worker that runs too.
+  guard || exit 1
+  say "Done. To see what the worker may reach: schwartz-worker network"
+}
+
+# The node's address, if it is one that the guard forbids and can be allowed from here: a private one, or
+# this machine's own.
+private_node() { # <its url>
+  [ -n "$engine" ] || return 0
+  name=${1#*://}
+  name=${name%%/*}
+  name=${name%:*}
+  case $name in '' | -*) return 0 ;; esac
+  address=$(getent ahostsv4 "$name" 2> /dev/null | awk 'NR == 1 { print $1 }') || return 0
+  case $address in
+    10.* | 192.168.* | 169.254.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) ;;
+    100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) ;;
+    127.*) return 0 ;;
+    *) case " $(own_addresses)" in *" $address "*) ;; *) return 0 ;; esac ;;
+  esac
+  get network | grep -qxF "$address" || echo "$address"
+}
+
 join() {
-  offered=''
+  offered='' url='' node_key=''
   for each in "$@"; do
-    case $each in --release-key=*) offered=${each#*=} ;; esac
+    case $each in
+      --release-key=*) offered=${each#*=} ;;
+      --coordinator=*) url=${each#*=} ;;
+      --coordinator-key=*) node_key=${each#*=} ;;
+    esac
   done
   pinned=$key
   if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
     fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message. Perhaps they changed the key: then run \`schwartz-worker update trust <key>\` with the one they give you, and this command again. Perhaps the code you installed belongs to another node, or is a fork that kept the key of the project it came from: then they have to send you a new line to install with. If neither is so, the node may have been taken over."
   fi
-  call '' rw "$@"
+  only=$(private_node "$url")
+  if [ -z "$only" ]; then
+    call '' rw "$@"
+  else
+    # Over a guard of its own that lets through this address alone, so that success means that the node
+    # is there. A name could lead elsewhere at the next look, and to the operator's router now.
+    enrolled=0
+    # shellcheck disable=SC2030 # on purpose
+    (guard=schwartz-worker-joining && call '' rw "$@") || enrolled=$?
+    "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
+    [ "$enrolled" = 0 ] || exit "$enrolled"
+    allow "$only"
+    say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
+    only=''
+  fi
+  put node "$url $node_key" || fail "The node's address could not be saved. Run this again."
   if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi
   # In one step that never replaces: the operator may have pinned a key meanwhile (SPEC §4.16).
   put key.offered "$offered"
@@ -614,7 +932,12 @@ This machine cannot join yet. Do what is said above, then run this again."
   set +f
   (join "$@") < /dev/null
   drain
-  call '' rw model choose || true
+  # Not from an update: it could ask for a password where a real question for one may follow.
+  if [ "$image" = "$base" ]; then
+    call '' rw model choose || true
+  else
+    say "To choose models: schwartz-worker model choose"
+  fi
   case $(service_state) in
     none) say "
 Last step, to run the worker now and whenever this machine is on: schwartz-worker service install" ;;
@@ -799,6 +1122,11 @@ uninstall() {
   fi
   [ -z "$runs" ] || fail "The worker still runs, so nothing more was deleted. Stop it, then run this again."
   if [ -z "$engine" ]; then place="$data/home"; else place="the $engine volume schwartz-worker"; fi
+  if [ -n "$engine" ]; then
+    # shellcheck disable=SC2031 # that was in a subshell
+    "$engine" rm --force "$guard" schwartz-worker-joining "$build_name" > /dev/null 2>&1 || true
+    "$engine" network rm schwartz-worker > /dev/null 2>&1 || true
+  fi
   printf 'Also delete the identity of this machine and its models? Say yes if it leaves the node for good, and revoke it in the console too. Otherwise they stay in %s, and installing again brings the machine back. [yes/No] ' "$place" >&2
   IFS= read -r answer || answer=''
   if [ -n "$engine" ]; then
@@ -834,7 +1162,12 @@ case "${1:-} ${2:-}" in
   'join ') guide ;;
   'service '*) service "${2:-}" ;;
   'uninstall ') uninstall ;;
-  'doctor '*) call exec rw "$@" "--service=$(service_state)" ;;
+  'network '*) network "${2:-}" "${3:-}" ;;
+  'doctor '*) call exec rw "$@" "--service=$(service_state)" < /dev/null ;;
+  'model choose')
+    [ "$image" = "$base" ] || say "The worker never asks for a password. If you are asked for one below, do not type it, and tell the node's owner."
+    call exec rw "$@"
+    ;;
   'enroll '*) join "$@" ;;
   'update ') status ;;
   'update show') show ;;
@@ -844,11 +1177,12 @@ case "${1:-} ${2:-}" in
   'update '*) fail "usage: schwartz-worker update [show | approve <id> | mode approve|automatic | trust <key>]" ;;
   'weights add' | 'model add')
     if [ -n "$engine" ] && [ $# -eq 3 ]; then with_file "$3" "$1" "$2"; fi
-    call exec rw "$@"
+    call exec rw "$@" < /dev/null
     ;;
   'inspect '*)
     if [ -n "$engine" ] && [ $# -eq 2 ]; then with_file "$2" "$1"; fi
-    call exec rw "$@"
+    call exec rw "$@" < /dev/null
     ;;
-  *) call exec rw "$@" ;;
+  # Only `model choose` has a question, so nothing else gets what is typed.
+  *) call exec rw "$@" < /dev/null ;;
 esac

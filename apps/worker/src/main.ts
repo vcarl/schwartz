@@ -79,6 +79,7 @@ const USAGE = `usage: schwartz-worker <command>
   weights pull [<name or digest>...]                           download chosen models now
   weights add <file> | model add <modelspec.json>              use files already on this machine
   inspect <file.gguf | runtime directory>                      print digests for a model spec
+  network [allow <address> | forbid <address>]                 the private addresses it may reach (Linux)
   update [show | approve <id> | mode approve|automatic | trust <key>]
                                                                what the node offers, and what to do with it
 doctor, enroll, model and weights pull print JSON with --json.`
@@ -90,7 +91,18 @@ const args = process.argv.slice(2).filter((a) => a !== "--json")
 const json = args.length < process.argv.length - 2
 const command = args[0] === "enroll" || args[0] === "doctor" ? args[0] : args.join(" ")
 /** Everything this program connects to goes through here (SPEC §5.2). */
-const network = makeNetwork({ allowHttp: process.env["ALLOW_HTTP"] === "1" })
+const network = makeNetwork({
+  allowHttp: process.env["ALLOW_HTTP"] === "1",
+  // launcher.sh sets it for a container that has a guard.
+  ...(process.env["GUARDED"] === "1"
+    ? {
+        blocked: (host: string, address: string) =>
+          say(
+            `${host} is at ${address}, a private address, and this machine does not let the worker into private networks. If you know that ${address} is the node or its storage, and no other device of yours: schwartz-worker network allow ${address}`,
+          ),
+      }
+    : {}),
+})
 
 /** For the person at the terminal; stdout is JSON. */
 const say = (text: string) => void process.stderr.write(`${text}\n`)

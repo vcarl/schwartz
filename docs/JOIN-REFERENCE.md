@@ -106,17 +106,47 @@ schwartz-worker update approve <id>     # install it after the current job
 
 - **You are told** in the worker's log and in the console, beside the machine. None of the update's code runs before you approve it: `show` only fetches it, checks it and prints it.
 - **If you wait,** the machine keeps the version it has and keeps getting jobs. If the node one day stops accepting that version, the machine gets no work until you approve. Nothing is ever installed for that reason alone.
-- **Installing** builds the new version beside the old one, then tries it. If it does not come up within 5 minutes, or its build fails, everything goes back to how it was, the worker's settings and key included, and `schwartz-worker update` says so. Stopping the worker or the machine while it tries an update also undoes it and marks it as failed: approve it again. The service starts the worker again; without one, start `schwartz-worker run` again yourself.
-- **Your own machines:** if you run the node too, `schwartz-worker update mode automatic` installs signed updates without asking, between two jobs. It still asks about one that does not contain what the machine runs, because it goes back or comes from a fork. Then whoever holds the release key can run anything on the machine with your rights. `update mode approve` goes back, and gives up an update that is just being installed. The node cannot change this setting.
+- **Installing** builds the new version beside the old one, on Linux in a container, then tries it. If it does not come up within 5 minutes, or its build fails, everything goes back to how it was, the worker's settings and key included, and `schwartz-worker update` says so. Stopping the worker or the machine while it tries an update also undoes it and marks it as failed: approve it again. The service starts the worker again; without one, start `schwartz-worker run` again yourself.
+- **Your own machines:** if you run the node too, `schwartz-worker update mode automatic` installs signed updates without asking, between two jobs. It still asks about one that does not contain what the machine runs, because it goes back or comes from a fork. Then whoever holds the release key can run anything in the worker's container, and nothing outside it. A Mac has no container and so no automatic mode. `update mode approve` goes back, and gives up an update that is just being installed. The node cannot change this setting.
 - **Another key:** if the owner changes the release key, they send you the new one. Run `schwartz-worker update trust <key>`, and compare the words it shows. An update that is just being installed under the old key is given up. Take a key only from the owner, by phone or message, **never from the console**: whoever takes over the node can write anything there. A machine that joined before the node offered updates needs this once too.
 
-What to look for in `show`: it starts with what can run on your machine; the rest, such as the node and the documents, comes after. `apps/worker/install.sh`, `apps/worker/launcher.sh` and `apps/worker/Dockerfile` run on your machine while it installs. `pnpm-lock.yaml`, `apps/worker/image/` and the `FROM` line name, by hash, what they download. A change that removes a hash deserves a question.
+- **"Update by hand this time":** the update needs a newer `schwartz-worker` command, or a newer image under it, and no update can change those on Linux. Ask the owner for their line, and [update by hand](#pause-stop-leave).
+
+What to look for in `show`: it starts with what the worker runs; the rest, such as the node and the documents, comes after.
+
+- **On Linux** none of it runs outside the worker's container, neither while it installs nor later. `apps/worker/install.sh`, `launcher.sh` and `Dockerfile` do nothing in an update. They count when you install by hand.
+- **On a Mac** it has your user's rights, and `apps/worker/install.sh` and `launcher.sh` run while it installs.
+- `pnpm-lock.yaml` and `apps/worker/image/` name, by hash, what is downloaded. A change that removes a hash deserves a question.
+
+## Your home network
+
+On Linux the worker reaches the internet and nothing in your own network, but for the addresses you allow. If the node is at a private address, as with Tailscale or on your own network, `join` allows that one and says so.
+
+```sh
+schwartz-worker network                     # the private addresses it may reach
+schwartz-worker network allow 192.168.1.20  # one more, with all of its ports
+schwartz-worker network forbid 192.168.1.20
+```
+
+- **You need this** if the node's storage is at another private address, or if the node moves to one. The worker's log then names the address that it was refused. Allow it only if you know that it is the node or its storage: a hacked node could name your router.
+- **How it works:** a small container, `schwartz-worker-guard`, owns the worker's network and filters what leaves it. Your firewall is not touched. The worker does not start without it, and ends with it.
+- **After you join another node,** the old node's private address stays allowed until you run `schwartz-worker network forbid <address>`.
+- **All ports** of an allowed address are open to the worker. If the node runs on a machine with other services, protect those with a password or that machine's firewall.
+- **It does not cover** your router under your home's public address, nor devices that have a public IPv4 address of their own. Set a good password on the router. The worker uses no IPv6.
+- **On a Mac** there is no such guard.
 
 ## Pause, stop, leave
 
 - **Pause:** press **Drain** for the machine in the console. It finishes its job and gets no new one until you resume it.
 - **Stop:** `schwartz-worker service remove`. A job in progress goes to another machine, so drain first if you can wait.
-- **Update by hand:** only a worker from before [updates](#updates) needs this. Use the [owner's line](#the-owners-line) in a new directory, then run `schwartz-worker service install`. If the installer says that this machine trusts another release key, stop, and ask the owner by phone or message which key is theirs.
+- **Go back from a version that does not work:** one that fails its trial is undone by itself. If one was kept and works badly, ask the owner for a line that installs another version, and update by hand as below. The machine stays the same machine.
+- **Go back from a version that you do not trust:** it could copy the key that signs this machine's results, so installing over it is not enough.
+  1. Press **Revoke** for the machine in the console.
+  2. `schwartz-worker uninstall`, and answer `yes`. That deletes the key, the models and all that the version could have left.
+  3. Install with a line from an owner you trust, by phone or message, and [join](JOIN.md) again. If their release key may be stolen, the code must hold a new one.
+
+  Until then, type no password that a worker command asks for: the worker never needs one. Only `service install` may ask for yours, through `sudo`.
+- **Update by hand:** when `update show` or the log says so, and once for a Linux worker whose updates still replaced the `schwartz-worker` command. Use the [owner's line](#the-owners-line) in a new directory, then run `schwartz-worker service install`. The machine keeps its identity, its settings and its models. If your node is at a private address and the machine joined before the [guard](#your-home-network) existed, allow that address too: `schwartz-worker network allow <address>`. If the installer says that this machine trusts another release key, stop, and ask the owner by phone or message which key is theirs.
   If `doctor` or the worker then says that a model was chosen in an older format, choose it again with `schwartz-worker model choose`. Its files stay, so nothing is downloaded again. If it says that the node does not know this version of the worker, the node has to be updated first; tell its owner.
 - **Changed hardware:** a machine whose processor, memory or GPUs changed must join again, with `schwartz-worker join`. Its models stay.
 - **Leave:** press **Revoke** for the machine in the console, then:
@@ -130,15 +160,15 @@ It removes the service, the program and all its versions. It asks whether to del
 ## What the worker can and cannot do
 
 - **It runs models, not other people's code.** A job is text for a model. What the model writes is sent back and never run on your machine.
-- **What it touches:** on Linux, a container without privileges that can write only to its own volume, and sees a file of yours only when you name it to `weights add`, `model add` or `inspect`. On a Mac it is an ordinary program of your user, so it could read what you can; it reads its own checkout and data directory.
-- **Model files are the main risk.** The node's owner chooses which model files are offered, and llama.cpp, a large C++ program, reads them. A malicious file could exploit a bug in it. The digest proves only that you got the file the owner chose. On Linux an attack would start inside the container, which has no privileges but does have your GPUs, the machine's key and a network connection, from which it could try the devices in your home network. On a Mac it would run with your user's rights and could read your files. Join only a node whose owner you trust that far, or give the worker a machine or a user account of its own.
-- **Where it connects:** to the node, to the node's storage and to the sources of your models, over HTTPS. If the node is on the internet, the worker refuses addresses inside your own network.
+- **What it touches:** on Linux, a container without privileges that can write only to its own volume, reaches nothing in your [home network](#your-home-network) that you did not allow, and sees a file of yours only when you name it to `weights add`, `model add` or `inspect`. On a Mac it is an ordinary program of your user, so it could read what you can; it reads its own checkout and data directory.
+- **Model files are the main risk.** The node's owner chooses which model files are offered, and llama.cpp, a large C++ program, reads them. A malicious file could exploit a bug in it. The digest proves only that you got the file the owner chose. On Linux an attack would start inside the container, which has no privileges but does have your GPUs, the machine's key and a connection to the internet. On a Mac it would run with your user's rights and could read your files. Join only a node whose owner you trust that far, or give the worker a machine or a user account of its own.
+- **Where it connects:** to the node, to the node's storage and to the sources of your models, over HTTPS. If the node is on the internet, the worker refuses addresses inside your own network, and on Linux a filter outside its reach does too.
 - **What it downloads:** only models you chose, over HTTPS, each checked against the digest the node published. The node's owner picks which models are offered.
 - **What the node learns:** your IP address, the machine's processor, memory, GPUs and system version, which models it holds, how fast it is, and every answer it gives. Never your host name, user name or files: the worker refuses to send a result that contains them.
 - **What may become public:** nothing is published yet. Later, the node will publish its log of machines: your handle, and for each machine a short id and its hardware. Someone could recognize you from those together.
 - **What you can see:** every prompt and answer that passes through. The node does not grade: whoever asked for the job judges the answers, elsewhere. Do not change them: every result is signed by your machine and tied to your account, and later the node may run samples again elsewhere.
 - **What the node cannot do:** log in to your machine, run commands on it, read its files or change its code, as long as the line you installed with came from the owner and not from the node, and you gave the console's command to `join` and not to the terminal. It can offer an update that the owner signed, and it can stop giving the machine work.
-- **What the node's owner can do:** write the next version of the worker. It installs with your user's rights, and on Linux as someone who may use Docker, which is as good as root. That is why you read an update before you approve it. A stolen release key is as good as the owner.
+- **What the node's owner can do:** write the next version of the worker. On Linux that stays inside the worker's container. On a Mac it has your user's rights, and so has any version that you install by hand, which on Linux with Docker is as good as root. That is why you read an update before you approve it. A stolen release key is as good as the owner.
 
 ## When something is wrong
 
@@ -155,4 +185,9 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | `update ... was not installed on this machine` | The log above it says why. If it was stopped, or did not build or start, `update show` and `update approve <id>` try it again. If the worker's data could not be copied, the log says how to begin again. If the update holds links or submodules, only the owner can help: tell them. |
 | `signed with another release key`, `signature is wrong` or `older than` | The node offers something this machine will not take, and it keeps the version it has. Ask the owner, by phone or message, what happened. |
 | `The node gives this machine no jobs for ...` | The last jobs for that model all failed here, so the node waits, longer each time. The worker's log says how each ended. Once the cause is fixed, press **Resume** in the console. Other models go on. |
+| `What is offered as an update has an odd form` | It is not used. Tell the owner. |
+| An update that you no longer trust runs | Go back from [a version that you do not trust](#pause-stop-leave). |
+| `This machine has not joined a node since its schwartz-worker command was installed` | Run `schwartz-worker join` with a new command from the console. It stays the same machine. |
+| `The guard that keeps the worker out of your home network does not work` | The lines above it say why. Restarting Docker, or the machine, often helps. If `nft` complains, the system's kernel may lack nftables; tell the owner. |
+| `..., a private address, and this machine does not let the worker into private networks` | See [Your home network](#your-home-network). |
 | No jobs for a long time | Run `doctor`: it names every chosen model that cannot get work here, and why. In the console the machine should be `online`; it turns `offline` when the node has not heard from it for 90 seconds. If both are fine, there is no work for your models right now. |

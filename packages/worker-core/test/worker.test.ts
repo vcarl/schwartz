@@ -279,8 +279,10 @@ it("asks for a new upload URL when the old one is refused", async () => {
 })
 
 it("does not cancel a finalize in flight when the lease is reported ended (SPEC §6.8)", async () => {
-  const { program } = run({ leaseMs: 300, loseLeaseAt: 2, finalizeDelayMs: 600 })
+  const { stub, program } = run({ leaseMs: 300, loseLeaseAt: "finalize", finalizeDelayMs: 600 })
   expect(await Effect.runPromise(program)).toMatchObject({ outcome: "receipt" })
+  // It did hear that the lease had ended, while the finalize was under way.
+  expect(stub.kinds().lastIndexOf("heartbeat")).toBeGreaterThan(stub.kinds().indexOf("finalize"))
 })
 
 it("keeps the work going when heartbeats cannot get through past the lease end (SPEC §5.5)", async () => {

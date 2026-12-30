@@ -4,6 +4,10 @@
 #
 # RUNTIME_ARCHIVES names one llama.cpp build: its archive and, for CUDA, the CUDA libraries' archive.
 # image/runtimes.txt lists them; apps/worker/install.sh picks one and fills this in.
+#
+# Only an installation by hand builds this. The installed command makes the image of every update from
+# this one, in a container, and runs the guard from it (SPEC §5.6, §5.8): pnpm, nftables and /version are
+# for that. When an update needs a change in here, raise the number in apps/worker/host.
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS base
 # On every image that the build leaves behind, as every stage inherits it: `update` and `uninstall` find
@@ -34,7 +38,7 @@ COPY apps/worker/image/fetch-runtime.mjs /
 RUN node /fetch-runtime.mjs /opt/runtime $RUNTIME_ARCHIVES
 
 FROM base
-# What the llama.cpp builds link against, from Debian as it was on one day. Then out go the package
+# What the llama.cpp builds link against, and the guard's filter, from Debian as it was on one day. Then out go the package
 # managers, which have no use here, and the logs, which differ with every build.
 ARG DEBIAN_SNAPSHOT=20261218T000000Z
 RUN rm -f /etc/apt/sources.list.d/* \
@@ -43,15 +47,17 @@ RUN rm -f /etc/apt/sources.list.d/* \
        echo "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.pgp] http://snapshot.debian.org/archive/$1/$DEBIAN_SNAPSHOT $2 main"; \
      done > /etc/apt/sources.list \
   && apt-get -o Acquire::Retries=5 update \
-  && apt-get -o Acquire::Retries=5 install --yes --no-install-recommends libgomp1 libssl3t64 \
+  && apt-get -o Acquire::Retries=5 install --yes --no-install-recommends libgomp1 libssl3t64 nftables \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/cache/ldconfig/aux-cache /var/log/* \
     /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /opt/yarn-* \
-  && install -d -o node -g node -m 700 /data
+  && install -d -o node -g node -m 700 /data \
+  && install -d -o node -g node /version
 COPY --from=runtime /opt/runtime /opt/runtime
 COPY --from=app /app /app
+COPY --from=app /pnpm /pnpm
+COPY apps/worker/image/fetch-runtime.mjs apps/worker/image/runtimes.txt /opt/
 # COPY_WEIGHTS: a link to a file mounted from the host would outlive the mount.
 ENV NODE_ENV=production RUNTIME=llamacpp RUNTIME_DIR=/opt/runtime WORKER_HOME=/data COPY_WEIGHTS=1
-VOLUME /data
 USER node
 WORKDIR /app
 ENTRYPOINT ["node", "/app/apps/worker/src/main.ts"]

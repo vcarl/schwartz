@@ -31,8 +31,8 @@ import { HttpApiBuilder } from "effect/http-api"
 import { loadMachine, type WorkerConfig } from "../src/index.ts"
 
 export interface Options {
-  /** Heartbeat number (1 = the first) from which the stub says the lease is gone. */
-  readonly loseLeaseAt?: number
+  /** Heartbeat number (1 = the first) from which the stub says the lease is gone, or once a finalize came. */
+  readonly loseLeaseAt?: number | "finalize"
   readonly leaseMs?: number
   /** Called on the ticket before it is signed, to make a bad one. */
   readonly tamper?: (ticket: Record<string, unknown>) => Record<string, unknown>
@@ -182,7 +182,12 @@ export const makeStub = (options: Options = {}) => {
       .handle("heartbeat", ({ payload }) => {
         requests.push({ kind: "heartbeat", body: payload })
         heartbeats += 1
-        return heartbeats >= (options.loseLeaseAt ?? Number.POSITIVE_INFINITY)
+        const { loseLeaseAt = Number.POSITIVE_INFINITY } = options
+        const lost =
+          loseLeaseAt === "finalize"
+            ? requests.some((r) => r.kind === "finalize")
+            : heartbeats >= loseLeaseAt
+        return lost
           ? Effect.fail(new TicketNotLive({ reason: "ended" }))
           : Effect.succeed({ leaseExpiresAt: iso(leaseMs) })
       })

@@ -4,16 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { waitFor } from "../src/harness.ts"
-import {
-  accepted,
-  automatic,
-  INSTALL,
-  newKey,
-  publish,
-  repository,
-  s,
-  snapshot,
-} from "./update-support.ts"
+import { accepted, automatic, newKey, publish, repository, s, snapshot } from "./update-support.ts"
 
 describe("automatic mode", () => {
   it.each([
@@ -29,7 +20,7 @@ describe("automatic mode", () => {
     await repo.commit(
       "broken",
       end === null
-        ? { "apps/worker/install.sh": "echo broken >&2; exit 1\n" }
+        ? { "build.sh": "echo broken >&2; exit 1\n" }
         : {
             "flavor.sh": `if [ "$*" = "run --trial" ]; then
   echo changed > "$WORKER_HOME/machine-key.pem"; echo new > "$WORKER_HOME/added"
@@ -53,7 +44,7 @@ fi
     }
 
     // The owner's next one is taken.
-    await repo.commit("repaired", { "flavor.sh": "", "apps/worker/install.sh": INSTALL })
+    await repo.commit("repaired", { "flavor.sh": "", "build.sh": "" })
     const repaired = await publish(repo, dave.key)
     await dave.reaches("current", repaired.commit)
   })
@@ -73,7 +64,7 @@ fi
       await repo.commit(
         "second",
         when === "build"
-          ? { "apps/worker/install.sh": `${INSTALL}${wait}` }
+          ? { "build.sh": wait }
           : { "flavor.sh": `if [ "$*" = "run --trial" ]; then\n${wait}fi\n` },
       )
       const service = wendy.service()
