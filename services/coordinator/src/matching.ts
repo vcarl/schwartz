@@ -52,9 +52,9 @@ const currentPauses = Effect.fnUntraced(function* (workerId: string | null) {
       WHERE ${workerId === null ? sql`true` : sql`t.worker_id = ${workerId}`}
         AND t.issued_at > ${iso(at - COUNTED_MS)}
         AND t.state NOT IN ('live', 'cancelled')
-        AND NOT (t.state = 'released' AND EXISTS (
-          SELECT 1 FROM usage_records u WHERE u.ticket_id = t.id AND u.corrects IS NULL
-            AND u.record->>'reason' IN ${sql.in(Object.values(BLAMELESS))}))
+        AND NOT (t.state = 'released' AND coalesce((
+          SELECT u.record->>'reason' FROM usage_records u
+          WHERE u.ticket_id = t.id AND u.corrects IS NULL), '') IN ${sql.in(Object.values(BLAMELESS))})
     ) counted
     WHERE accepted = 0
       AND ended_at > coalesce((${resumed}::jsonb ->> worker_id)::timestamptz, '-infinity')
