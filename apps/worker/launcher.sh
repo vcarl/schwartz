@@ -818,9 +818,9 @@ network() {
 }
 
 # The node's address, if it is one that the guard forbids and can be allowed from here: a private one, or
-# this machine's own. Only while the version that was installed by hand runs.
+# this machine's own.
 private_node() { # <its url>
-  [ -n "$engine" ] && [ "$image" = "$base" ] || return 0
+  [ -n "$engine" ] || return 0
   name=${1#*://}
   name=${name%%/*}
   name=${name%:*}

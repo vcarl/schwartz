@@ -676,14 +676,18 @@ Local:
     },
   )
 
-  it("does not take the word of an update for where the node is", async () => {
+  it("lets the node through under an update too, as the installed image enrolls", async () => {
     const it = await installed()
     await it.offers(ID, { "a.txt": "a" })
     await approve(it, ID)
     await it.worker("run")
-    await it.set("dns-node.example.org", "192.168.1.1 STREAM\n")
+    await it.set("dns-node.example.org", "100.64.0.9 STREAM\n")
+    await it.forget()
     expect((await it.worker("enroll", ...enroll)).code).toBe(0)
-    expect(await it.state("network")).toBe(null)
+    expect(await it.state("network")).toBe("100.64.0.9")
+    const [enrolling] = await it.programs()
+    expect(enrolling).toContain("schwartz-worker")
+    expect(enrolling).not.toContain(image(ID))
   })
 
   it("takes other addresses from the operator, one at a time", async () => {
