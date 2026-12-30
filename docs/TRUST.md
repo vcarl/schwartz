@@ -7,11 +7,12 @@ For anyone deciding whether to join a node. It covers only what the code does to
 - **Which key signed a result,** that it answers a job given to that key, on time, and only once.
 - **That a result is complete:** every question, asked with the node's own settings. A machine that builds its requests wrongly is caught; a dishonest one is not.
 - **Model files.** The worker loads only files that match the digest the node named.
-- **Updates.** The worker installs only what the owner's release key signed, and by default only what you approved.
+- **Updates.** The worker installs only what the owner's release key signed, and by default only what you approved. On Linux nothing of an update runs outside the worker's container, not even while it is installed.
+- **Your home network,** on Linux: a filter that the worker cannot change keeps its container away from private addresses, but for those you allowed. It is tested before each start.
 
 The node stores the answers and does not grade them. Whoever asks the questions does that, elsewhere. Neither the node nor your machine runs code that a model wrote.
 
-Shown by: `services/coordinator/test-e2e/tickets.test.ts`, `packages/worker-core/src/llamacpp.ts`, `packages/contracts/src/job-file.ts`, which has no place for a right answer, `tools/e2e/test-e2e/update.test.ts`.
+Shown by: `services/coordinator/test-e2e/tickets.test.ts`, `packages/worker-core/src/llamacpp.ts`, `packages/contracts/src/job-file.ts`, which has no place for a right answer, `tools/e2e/test-e2e/update.test.ts`, `tools/e2e/test-e2e/update-docker.test.ts`, `apps/worker/test/contained.test.ts`.
 
 ## Not checked
 
@@ -24,12 +25,15 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 ## What a bad owner can do
 
-- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, which can write only to its own volume. But that container has a network connection, from which it can try the devices in your home network. It also has your GPUs, the key that signs this machine's results, and no limit on memory. You pick from the models on offer.
-- **Write the next version of your worker.** If you approve it, it installs with your rights. On Linux with Docker that is as good as root. In automatic mode it needs no approval.
+- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, which can write only to its own volume. That container reaches the internet, and in your home network only the addresses you allowed: the node's own, if that is private, and any you named. It also has your GPUs, the key that signs this machine's results, and no limit on memory. You pick from the models on offer.
+- **Write the next version of your worker.** On Linux it runs in the same container, with the same limits, which an update cannot change. In automatic mode it needs no approval. On a Mac, if you approve it, it has your user's rights; there is no automatic mode.
+- **Write the version that you install by hand.** That one runs with your rights, which on Linux with Docker is as good as root. A later version can need a new installation by hand. It comes with a line from the owner, as the first one did.
 - **See** your IP address, your hardware, and every answer.
 - **Shut you out.**
 
-Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update.test.ts`, `tools/e2e/test-e2e/update-automatic.test.ts`.
+Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update-docker.test.ts`, `tools/e2e/test-e2e/update-automatic.test.ts`.
+
+What the container does not hold back: a bug in the Linux kernel or in Docker, a device at home that has a public address, and questions to your name server.
 
 ## What a hacked node can do
 

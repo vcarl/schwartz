@@ -149,7 +149,8 @@ That is for 1Password. With another password manager, copy the note and put `pbp
 It asks for the push token, pushes the commit to `main` if it is not there yet, and fails if the node does not offer the result. Then:
 
 - It prints the line that [installs a worker](#what-to-tell-operators).
-- Workers ask every 10 minutes. Operators read each update with `update show`, which puts first what can run on their machine, and approve it there; the Machines page shows which ones wait, or undid one. On your own machines, `schwartz-worker update mode automatic` takes them unasked.
+- Workers ask every 10 minutes. Operators read each update with `update show`, which puts first what their worker runs, and approve it there; the Machines page shows which ones wait, or undid one. On your own Linux machines, `schwartz-worker update mode automatic` takes them unasked. A Mac always asks.
+- On Linux an update changes only what is inside the worker's container. Changes to `apps/worker/launcher.sh`, `install.sh` and `Dockerfile` reach a machine only when its operator installs by hand; `release` names them. If the worker's program needs such a change, raise the number in `apps/worker/host`. Workers then do not install the release as an update, and tell their operators to ask you for the line that `release` prints.
 - If it brings other runtime builds, run `runtime add-supported` on the updated node.
 
 **In your copy, never pull from the node** or run what others may have pushed there. Whatever you fetch, from anywhere, compare its full commit id with one you learned elsewhere, or read what changed, before you run anything, `pnpm install` included.
