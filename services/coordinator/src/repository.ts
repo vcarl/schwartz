@@ -65,7 +65,10 @@ const SETTINGS = Object.entries({
   "maintenance.autoDetach": "false",
 }).flatMap(([name, value]) => ["-c", `${name}=${value}`])
 
-class GitFailed extends Data.TaggedError("GitFailed")<{ readonly message: string }> {}
+class GitFailed extends Data.TaggedError("GitFailed")<{
+  readonly message: string
+  readonly exitCode: number
+}> {}
 
 /** What a git command prints. `env` defaults to one that knows nothing of this host. */
 const git = Effect.fnUntraced(function* (
@@ -82,7 +85,8 @@ const git = Effect.fnUntraced(function* (
   const [out, err] = yield* Effect.all([text(child.stdout), text(child.stderr)], {
     concurrency: 2,
   })
-  if ((yield* child.exitCode) !== 0) return yield* new GitFailed({ message: err.trim() })
+  const exitCode = yield* child.exitCode
+  if (exitCode !== 0) return yield* new GitFailed({ message: err.trim(), exitCode })
   return out.trim()
 }, Effect.scoped)
 
@@ -212,10 +216,27 @@ export const mainContains = Effect.fnUntraced(function* (commit: string) {
   )
 })
 
-/** Makes a plain clone check out this commit. */
-export const checkOutForClones = Effect.fnUntraced(function* (commit: string) {
-  yield* git([`--git-dir=${yield* repositoryDir}`, "update-ref", "--no-deref", "HEAD", commit])
+/**
+ * A git command that writes `HEAD`. One that was killed can leave its lock, which we do not delete:
+ * nothing shows that no git still runs that owns it (SPEC §5.9).
+ */
+const writeHead = Effect.fnUntraced(function* (...args: ReadonlyArray<string>) {
+  const dir = resolve(yield* repositoryDir)
+  yield* git([`--git-dir=${dir}`, ...args]).pipe(
+    Effect.mapError((e) =>
+      e._tag === "GitFailed" && e.message.includes("HEAD.lock': File exists")
+        ? new GitFailed({
+            exitCode: e.exitCode,
+            message: `a git that was killed has probably left its lock. Make sure that no git uses the repository, then delete ${join(dir, "HEAD.lock")} (${e.message})`,
+          })
+        : e,
+    ),
+  )
 })
+
+/** Makes a plain clone check out this commit. */
+export const checkOutForClones = (commit: string) =>
+  writeHead("update-ref", "--no-deref", "HEAD", commit)
 
 /** No push can write it. */
 const NOTHING = "refs/schwartz/nothing"
@@ -225,12 +246,22 @@ const NOTHING = "refs/schwartz/nothing"
  * What this program runs from is the owner's choice.
  */
 const stopFollowingMain = Effect.fnUntraced(function* (dir: string) {
-  const orEmpty = (...args: Array<string>) =>
-    git(args).pipe(Effect.catchTag("GitFailed", () => Effect.succeed("")))
-  if ((yield* orEmpty(`--git-dir=${dir}`, "symbolic-ref", "--quiet", "HEAD")) === "") return
-  const here = yield* orEmpty("-C", import.meta.dirname, "rev-parse", "--verify", "HEAD")
+  // It may be made while this program runs, and then follows none.
+  if (!(yield* (yield* FileSystem.FileSystem).exists(join(dir, "HEAD")))) return
+  const follows = yield* git([`--git-dir=${dir}`, "symbolic-ref", "--quiet", "HEAD"]).pipe(
+    Effect.as(true),
+    // Only this code says that it follows none.
+    Effect.catchIf(
+      (e) => e._tag === "GitFailed" && e.exitCode === 1,
+      () => Effect.succeed(false),
+    ),
+  )
+  if (!follows) return
+  const here = yield* git(["-C", import.meta.dirname, "rev-parse", "--verify", "HEAD"]).pipe(
+    Effect.catchTag("GitFailed", () => Effect.succeed("")),
+  )
   if (here !== "" && (yield* mainContains(here))) return yield* checkOutForClones(here)
-  yield* git([`--git-dir=${dir}`, "symbolic-ref", "HEAD", NOTHING])
+  yield* writeHead("symbolic-ref", "HEAD", NOTHING)
   yield* Effect.logWarning(
     "a plain clone of the node's repository checks out nothing until the first release, because `main` does not contain the commit that this node runs (README, Worker updates)",
   )
