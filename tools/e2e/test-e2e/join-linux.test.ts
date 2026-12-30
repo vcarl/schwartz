@@ -238,7 +238,9 @@ describe("Linux on CPU", () => {
     expect(proc.stderr()).toMatch(/1\) .* stand-in/)
     expect(proc.stderr()).toContain("Chosen: stand-in")
     // The node here is at a private address, which nobody had to type (SPEC §5.6).
-    expect(proc.stderr()).toContain(`The node is at ${await containerHostIp()}, in your own network`)
+    expect(proc.stderr()).toContain(
+      `The node is at ${await containerHostIp()}, in your own network`,
+    )
     // The code held the key.
     expect(proc.stderr()).not.toContain("twelve words")
     const workerId = (await workerRows(s))[0]?.id ?? ""
