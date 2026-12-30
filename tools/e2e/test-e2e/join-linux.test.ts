@@ -120,7 +120,8 @@ afterAll(async () => {
   await closeScenario?.()
   https?.server.close()
   const quiet = (...args: Array<string>) => docker(...args).catch(() => "")
-  await quiet("rm", "-f", MACHINE)
+  // The guard by its name: it runs from the image that was there before the stand-in was laid over it.
+  await quiet("rm", "-f", MACHINE, "schwartz-worker-guard", "schwartz-worker-joining")
   const made = await images().catch(() => [])
   for (const image of made)
     for (const id of (await quiet("ps", "-aq", "--filter", `ancestor=${image}`)).split("\n"))
