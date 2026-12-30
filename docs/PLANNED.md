@@ -1,6 +1,6 @@
 # schwartz: what is planned
 
-Nothing in this document exists yet, unless a line here says so. These sections belong to the [specification](SPEC.md) and keep their numbers there, so `SPEC §4.10` means the section 4.10 below. When one of them is built, it moves back into SPEC.md in the same pull request.
+Nothing in this document exists yet, though much of it is written in the present tense. These sections belong to the [specification](SPEC.md) and keep their numbers there, so `SPEC §4.10` means the section 4.10 below. When one of them is built, it moves back into SPEC.md in the same pull request.
 
 ## Guarantees
 
@@ -13,7 +13,7 @@ Nothing in this document exists yet, unless a line here says so. These sections 
 ### 3.6 Results are checked for substituted models and fabricated outputs
 
 - **Mechanism.** Canary items (§4.8), a sampled cross-operator logprob recheck (§4.9–4.10), throughput plausibility per hardware class (§4.11), and the enforcement ladder (§4.13).
-- **Proves.** Nothing yet about substitution. The checks run and are recorded, but the recheck has been measured only once, on a small sample (§4.9), and no detection rate is claimed. Once a tolerance is calibrated, the claim will be probabilistic: a cheat that one recheck catches with probability *d*, used on a fraction *f* of jobs, escapes over *n* jobs with probability about (1 − r·f·d)ⁿ, where *r* is the worker's current recheck rate.
+- **Proves.** Nothing yet about substitution. None of these checks is built, the recheck has been measured only once, on a small sample (§4.9), and no detection rate is claimed. Once a tolerance is calibrated, the claim will be probabilistic: a cheat that one recheck catches with probability *d*, used on a fraction *f* of jobs, escapes over *n* jobs with probability about (1 − r·f·d)ⁿ, where *r* is the worker's current recheck rate.
 - **Doesn't prove.** Any single result. That the claimed quantization ran, when the rechecker uses a different runtime. That the claimed model ran at all, against an operator who serves a smaller model and reports logprobs computed with the claimed one: the recheck mostly misses this.
 
 ### 3.9 Releases and snapshots are reproducible
@@ -54,7 +54,7 @@ Nothing in this document exists yet, unless a line here says so. These sections 
   | Q8 served, rechecked across MLX and llama.cpp | 8–23% |
   | Smaller model served, logprobs computed with the claimed model | 0–10% (mean logprob difference) |
 
-- **No tolerance is set.** Until a wider calibration sets one, no recheck outcome drives enforcement or standing, and nothing public may claim that rechecks catch substitution. Rechecks run and are recorded.
+- **No tolerance is set.** Until a wider calibration sets one, no recheck outcome drives enforcement or standing, and nothing public may claim that rechecks catch substitution. No rechecks run yet.
 - **If calibration confirms that a cross-runtime tolerance is unusable** (honest runs on different runtime classes overlap with substituted runs, as the Q8 result suggests), the fallback is **same-runtime-class replicas only**: a recheck must run on a worker of the original's runtime class. A model spec with no second operator in a runtime class is rechecked on the owner's reference worker for that class; if none exists, its results publish marked `unrechecked` and the class is listed on the trust page as uncovered.
 - The tolerance is versioned. Each version is logged with its calibration data digest.
 

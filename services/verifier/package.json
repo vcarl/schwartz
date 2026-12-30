@@ -2,7 +2,7 @@
   "name": "@schwartz/verifier",
   "private": true,
   "license": "AGPL-3.0-only",
-  "description": "Grading, rechecks, canaries, plausibility, snapshots (SPEC \u00a75.1).",
+  "description": "Grades accepted results, running code in a sandbox (SPEC \u00a75.1).",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
