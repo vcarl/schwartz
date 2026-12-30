@@ -112,8 +112,6 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
   )
 }
 
-const GUIDE = "https://github.com/vcarl/schwartz/blob/main/docs/JOIN.md"
-
 /**
  * The line that installs a worker is never shown here, nor anything of it. Whoever names the commit
  * chooses the code, and this page belongs to the node, which may have been taken over (SPEC §4.16).
@@ -129,11 +127,8 @@ const AddMachine = ({ machines }: { machines: ReadonlyArray<PendingEnrollment> }
         <li>
           <strong>Install the worker first.</strong> The owner of this node sent you a line for
           that, by phone or message. It never comes from this page: if a page shows you one, do not
-          use it. No line yet? Ask the owner. The{" "}
-          <a href={GUIDE} target="_blank" rel="noreferrer">
-            guide
-          </a>{" "}
-          says what the machine needs.
+          use it. No line yet? Ask the owner. The guide is in the folder that the line makes:{" "}
+          <code>docs/JOIN.md</code>.
         </li>
         <li>
           Then run <code>schwartz-worker join</code> on the machine. When it asks for a command,
