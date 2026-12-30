@@ -849,27 +849,39 @@ private_address() { # <its url>
   echo "$address"
 }
 
-# Runs a command of the program that succeeds only if the node is at <url>, and then lets the worker
-# reach that address, if it is a private one.
-reach() { # <url> <arguments of the program>...
-  url=$1
-  shift
+# Runs a command of the program that succeeds only if the node is at <url>, and then keeps that address.
+# If it is a private one, the worker may reach it from then on, and no longer the one allowed for the node
+# before. That is written down: its name may lead elsewhere by now. What the operator allowed stays.
+reach() { # <url> <the node's key> <arguments of the program>...
+  url=$1 node_key=$2
+  shift 2
+  was=$(get address)
   only=$(private_address "$url")
+  now=$only
   if [ -z "$only" ] || get network | grep -qxF "$only"; then
+    [ "$now" = "$was" ] || now=''
     only=''
     call '' rw "$@"
-    return
+  else
+    # Over a guard of its own that lets through this address alone, so that success means that the node
+    # is there. A name could lead elsewhere at the next look, and to the operator's router now.
+    reached=0
+    # shellcheck disable=SC2030 # on purpose
+    (guard=schwartz-worker-joining && call '' rw "$@") || reached=$?
+    "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
+    [ "$reached" = 0 ] || exit "$reached"
+    allow "$only"
+    say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
+    only=''
   fi
-  # Over a guard of its own that lets through this address alone, so that success means that the node is
-  # there. A name could lead elsewhere at the next look, and to the operator's router now.
-  reached=0
-  # shellcheck disable=SC2030 # on purpose
-  (guard=schwartz-worker-joining && call '' rw "$@") || reached=$?
-  "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
-  [ "$reached" = 0 ] || exit "$reached"
-  allow "$only"
-  say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
-  only=''
+  # On a Mac a machine that joined long ago has no key here, and needs none: its data holds the address.
+  [ -z "$node_key" ] || put node "$url $node_key" || fail "The node's address could not be saved. Run this again."
+  [ "$now" != "$was" ] || return 0
+  put address "$now"
+  [ -z "$was" ] || {
+    put network "$(get network | grep -vxF "$was")"
+    say "The old address, $was, is forbidden again. If something of the node is still there: schwartz-worker network allow $was"
+  }
 }
 
 # The node that this machine belongs to has another address (SPEC §4.3).
@@ -883,13 +895,7 @@ move() { # <address, or nothing to see it>
   }
   to=${1%/}
   case $to in *[!A-Za-z0-9.:/-]*) fail "Give an address such as https://node.example.org. Nothing was changed." ;; esac
-  before=$(private_address "${known% *}")
-  reach "$to" node "$to"
-  [ -z "$known" ] || put node "$to ${known##* }" || fail "The address could not be saved. Run this again."
-  if [ -n "$before" ] && [ "$before" != "$(private_address "$to")" ]; then
-    put network "$(get network | grep -vxF "$before")"
-    say "The old address, $before, is forbidden again. If something of the node is still there: schwartz-worker network allow $before"
-  fi
+  reach "$to" "${known##* }" node "$to"
   restart
   say "The node is at $to now. A running worker finishes its job first, then goes on there."
 }
@@ -907,8 +913,7 @@ join() {
   if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
     fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message. Perhaps they changed the key: then run \`schwartz-worker update trust <key>\` with the one they give you, and this command again. Perhaps the line you installed with belongs to another node: then they have to send you theirs. If neither is so, the node may have been taken over."
   fi
-  reach "$url" "$@"
-  put node "$url $node_key" || fail "The node's address could not be saved. Run this again."
+  reach "$url" "$node_key" "$@"
   if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi
   # In one step that never replaces: the operator may have pinned a key meanwhile (SPEC §4.16).
   put key.offered "$offered"

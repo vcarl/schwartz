@@ -778,6 +778,34 @@ Local:
       expect((await it.worker("node")).out).toContain("https://new.example.org")
     })
 
+    it("no longer reaches the old address, wherever the old name leads by then", async () => {
+      // The same name at another address, as after a move at home.
+      const same = await joinedAt("100.64.0.9")
+      await same.set("dns-node.example.org", "10.0.0.7 STREAM\n")
+      expect((await same.worker("node", "https://node.example.org:8443")).code).toBe(0)
+      expect(await same.state("network")).toBe("10.0.0.7\n192.168.1.20")
+      // And again, once the old name is gone.
+      await same.unset("dns-node.example.org")
+      await same.set("dns-new.example.org", "10.0.0.8 STREAM\n")
+      expect((await same.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await same.state("network")).toBe("10.0.0.8\n192.168.1.20")
+
+      // Whoever has the old name cannot take away what the operator allowed.
+      const lured = await joinedAt("100.64.0.9")
+      await lured.set("dns-node.example.org", "192.168.1.20 STREAM\n")
+      await lured.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      expect((await lured.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await lured.state("network")).toBe("10.0.0.7\n192.168.1.20")
+
+      // Nor does joining another node leave it open. What the operator allowed before stays theirs.
+      await lured.set("dns-node.example.org", "192.168.1.20 STREAM\n")
+      expect((await lured.worker("enroll", ...enroll)).code).toBe(0)
+      expect(await lured.state("network")).toBe("192.168.1.20")
+      await lured.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      expect((await lured.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await lured.state("network")).toBe("10.0.0.7\n192.168.1.20")
+    })
+
     it("changes nothing if the node does not answer there", async () => {
       const it = await joinedAt("100.64.0.9")
       await it.set("dns-new.example.org", "10.0.0.7 STREAM\n")
