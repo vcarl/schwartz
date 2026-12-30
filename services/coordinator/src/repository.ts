@@ -246,6 +246,8 @@ const NOTHING = "refs/schwartz/nothing"
  * What this program runs from is the owner's choice.
  */
 const stopFollowingMain = Effect.fnUntraced(function* (dir: string) {
+  // It may be made while this program runs, and then follows none.
+  if (!(yield* (yield* FileSystem.FileSystem).exists(join(dir, "HEAD")))) return
   const follows = yield* git([`--git-dir=${dir}`, "symbolic-ref", "--quiet", "HEAD"]).pipe(
     Effect.as(true),
     // Only this code says that it follows none.
