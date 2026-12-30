@@ -712,7 +712,6 @@ v1 has no sync engine, no client-side database and no optimistic replication. Pu
 apps/
   site/            public read-only site
   console/         operator and owner console
-  mac/             Swift Mac app; bundles worker + signed runtimes
   worker/          worker daemon entrypoint and Linux image
 services/
   coordinator/     HttpApi, queue, leases, intake, standing, log, git repository
@@ -723,10 +722,9 @@ packages/
   scorers/         scorers, rules version, golden corpus
   db-schema/       tables, migrations, row codecs
   artifact-store/  S3/R2 client and presigned URLs; used by services only
-content/
-  generators/      item generators
-  releases/        release candidates and frozen releases (input blobs in R2)
 ```
+
+Two places come with their code: `apps/mac` (the Swift Mac app, which bundles the worker and signed runtimes) and `content/` (item generators, release candidates and frozen releases; input blobs are in R2).
 
 The **worker daemon lives in `apps/`**, not `services/`. `services/` holds what the owner deploys and operates; `apps/` holds what ships to someone else's machine and runs under their control. The daemon is distributed to operators, runs on hardware the network does not own, and is versioned and signed like the Mac app that bundles it. Its logic lives in `packages/worker-core`, so `apps/worker` is a thin entrypoint and image definition.
 
@@ -739,10 +737,10 @@ These components are copied from the predecessor project (`testbench/llms`) and 
 | Runtime supervisor (scoped spawn, health gate, SIGTERM → SIGKILL, PID safety net), llama.cpp and MLX launch, chat-template verification, OpenAI-compatible client, reasoning split, loop detector, hardware probe | `main`: `src/llm/`, `src/orchestration/` (run loop, hardware) | `packages/worker-core` |
 | Content-addressed result idea: canonical JSON, sealed JSONL with header, verifying reader, open-then-seal resume | `main`: `src/store/` | `packages/worker-core`, `packages/contracts` (format redesigned per §6.2) |
 | Scorers, scoring rules version, golden corpus, sandbox runner | `main`: `src/scoring/` | `packages/scorers`, `services/verifier` |
-| Challenge-authoring generators | `main`: `scripts/author/` | `content/generators` |
+| Challenge-authoring generators | `main`: `scripts/author/` | `content/generators` (not copied yet) |
 | Hostile-input checks (size and entry limits, strict decoding, per-result all-or-nothing checks, host-path refusal, replay index) | `main`: `src/contribute/`; `community-curated`: `server/src/ingest/` | `services/coordinator` |
 | Coordinator seed: passkeys, sessions, nonces, presigned uploads, ingest queue with retry, allowlist, App Attest verifier, HttpApi with OpenAPI, R2 store, migrations | `community-curated`: `server/` | `services/coordinator`, `packages/db-schema` |
-| Mac app: Secure Enclave key, App Attest attest/assert, Swift hardware probe, signing script | `community-curated`: `app/macos/` | `apps/mac` |
+| Mac app: Secure Enclave key, App Attest attest/assert, Swift hardware probe, signing script | `community-curated`: `app/macos/` | `apps/mac` (not copied yet) |
 
 Nothing else is imported: no data, formats, digests or URLs.
 
