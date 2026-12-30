@@ -98,6 +98,8 @@ s3.example.org {
 
 Any other proxy must put the client's address last in `X-Forwarded-For`, pass on the `Host` header, which signed storage addresses depend on, and not buffer `/v1/console/events`. For pushes to the node's repository it must allow a request of up to 512 MiB, or as large as your history is (nginx stops at 1 MB unless `client_max_body_size` says more).
 
+**Workers reach all ports of a node at a private address.** Their guard lets them through to that address, whichever service is behind it. So run the node on a machine, or with an address, that has nothing else open: no SSH with passwords, file shares or databases. A database that listens on `127.0.0.1` alone is not reachable from other machines.
+
 **On a private network,** [Tailscale](https://tailscale.com/kb/1242/tailscale-serve) gives you HTTPS without opening anything to the internet. Every worker and every browser must be on the same tailnet, with HTTPS certificates enabled for it. Then `ORIGIN` is `https://<machine>.<tailnet>.ts.net` and `S3_PUBLIC_ENDPOINT` the same with `:8443`.
 
 ```sh

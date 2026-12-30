@@ -25,7 +25,7 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 ## What a bad owner can do
 
-- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, which can write only to its own volume. That container reaches the internet, and in your home network only the addresses you allowed: the node's own, if that is private, and any you named. It also has your GPUs, the key that signs this machine's results, and no limit on memory. You pick from the models on offer.
+- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, which can write only to its own volume. That container reaches the internet, and in your home network only the addresses you allowed, each with all of its ports: the node's own, if that is private, and any you named. If the node runs on a machine with other services, such as SSH, file shares or a database, the worker reaches those too. It also has your GPUs, the key that signs this machine's results, and no limit on memory. You pick from the models on offer.
 - **Write the next version of your worker.** On Linux it runs in the same container, with the same limits, which an update cannot change. In automatic mode it needs no approval. On a Mac, if you approve it, it has your user's rights; there is no automatic mode.
 - **Write the version that you install by hand.** That one runs with your rights, which on Linux with Docker is as good as root. A later version can need a new installation by hand. It comes with a line from the owner, as the first one did.
 - **See** your IP address, your hardware, and every answer.
@@ -33,7 +33,14 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update-docker.test.ts`, `tools/e2e/test-e2e/update-automatic.test.ts`.
 
-What the container does not hold back: a bug in the Linux kernel or in Docker, a device at home that has a public address, and questions to your name server.
+What the container does not hold back:
+
+- a bug in the Linux kernel or in Docker,
+- your router, if it answers under your home's public address, as many do, and any device at home that has a public address of its own,
+- questions to your name server, which is often the router,
+- the disk: it can fill the space that Docker has.
+
+**A bad version can say that it works.** It is then kept, and nothing goes back by itself. The way back is an installation by hand, with a line from an owner you trust ([how](JOIN-REFERENCE.md#pause-stop-leave)).
 
 ## What a hacked node can do
 
