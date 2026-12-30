@@ -7,6 +7,7 @@ import {
   inviteFromHash,
   isUnauthorized,
   msUntilNextExpiry,
+  pausesNow,
   remaining,
   ticketsByOutcome,
   updateNotice,
@@ -69,10 +70,35 @@ describe("logic", () => {
   })
   it("an operator cannot resume what the owner drained", () => {
     const op = { handle: "ada", role: "operator" } as const
-    expect(canResume({ drainedBy: "owner" }, op)).toBe(false)
-    expect(canResume({ drainedBy: "ada" }, op)).toBe(true)
-    expect(canResume({ drainedBy: "ada" }, { handle: "owner", role: "owner" })).toBe(true)
+    const by = (drainedBy: string) => ({
+      ...{ drainedAt: "2026-12-27T11:00:00.000Z", drainedBy, revokedAt: null, pauses: [] },
+    })
+    expect(canResume(by("owner"), op, now)).toBe(false)
+    expect(canResume(by("ada"), op, now)).toBe(true)
+    expect(canResume(by("ada"), { handle: "owner", role: "owner" }, now)).toBe(true)
     expect(describeError({ _tag: "Forbidden", reason: "owner-only" })).toMatch(/owner/)
+  })
+  it("offers Resume to a machine that is paused for a model, until the pause ends", () => {
+    const op = { handle: "ada", role: "operator" } as const
+    const pause = (name: string, until: string) => ({
+      model: { digest: "0".repeat(64), name },
+      failures: 3,
+      until,
+    })
+    const paused = {
+      drainedAt: null,
+      drainedBy: null,
+      revokedAt: null,
+      pauses: [pause("one", "2026-12-27T12:10:00.000Z"), pause("two", "2026-12-27T11:59:00.000Z")],
+    }
+    // No event marks the end of one, so what the page loaded before may be over.
+    expect(pausesNow(paused, now).map((p) => p.model.name)).toEqual(["one"])
+    expect(canResume(paused, op, now)).toBe(true)
+    expect(canResume(paused, op, now + 600_000)).toBe(false)
+    // A drain by the owner stays theirs to end.
+    const drained = { ...paused, drainedAt: "2026-12-27T11:00:00.000Z", drainedBy: "owner" }
+    expect(canResume(drained, op, now)).toBe(false)
+    expect(pausesNow({ ...paused, revokedAt: "2026-12-27T11:00:00.000Z" }, now)).toEqual([])
   })
   it("an ended machine says what happened, and a reused token warns", () => {
     expect(describeError({ _tag: "Conflict", reason: "expired" })).toMatch(/in time/)

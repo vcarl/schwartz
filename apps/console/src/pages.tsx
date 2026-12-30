@@ -14,6 +14,7 @@ import {
   ENDED,
   inviteLink,
   msUntilNextExpiry,
+  pausesNow,
   remaining,
   ticketsByOutcome,
   updateNotice,
@@ -188,6 +189,7 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
   const t = w.currentTicket
   const id = w.workerId
   const notice = updateNotice(w)
+  const pauses = pausesNow(w, now)
   const post = (done: string, f: Parameters<typeof call<unknown, unknown>>[0]) =>
     run(done, () => call(f))
   return (
@@ -200,6 +202,21 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
           <p>
             <small>
               {notice.text} {notice.command !== null && <code>{notice.command}</code>}
+            </small>
+          </p>
+        )}
+        {pauses.length > 0 && (
+          <p>
+            <small>
+              {pauses.map((p) => (
+                <span key={p.model.digest}>
+                  Gets no job for {p.model.name} until {when(p.until)}: its last {p.failures}{" "}
+                  failed.
+                  <br />
+                </span>
+              ))}
+              {w.drainedAt === null && "It goes on with its other models. "}
+              Resume lets it try again now.
             </small>
           </p>
         )}
@@ -225,7 +242,7 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
       <td>
         {state !== "revoked" && (
           <>
-            {w.drainedAt === null ? (
+            {w.drainedAt === null && (
               <button
                 type="button"
                 disabled={busy}
@@ -237,9 +254,8 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
               >
                 Drain
               </button>
-            ) : !canResume(w, session) ? (
-              <span>The owner paused this machine; only the owner can resume it.</span>
-            ) : (
+            )}{" "}
+            {canResume(w, session, now) ? (
               <button
                 type="button"
                 disabled={busy}
@@ -250,6 +266,10 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
               >
                 Resume
               </button>
+            ) : (
+              w.drainedAt !== null && (
+                <span>The owner paused this machine; only the owner can resume it.</span>
+              )
             )}{" "}
             <Destructive
               label="Revoke"

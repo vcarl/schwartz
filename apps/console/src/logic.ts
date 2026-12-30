@@ -166,9 +166,25 @@ export const commandUsable = (
   return until > now && !machines.some((m) => Date.parse(m.requestedAt) >= until - PAIRING_MS)
 }
 
-/** An operator may not resume a worker that someone else, the owner, drained. */
-export const canResume = (w: Pick<WorkerSummary, "drainedBy">, session: Session): boolean =>
-  session.role === "owner" || w.drainedBy === session.handle
+/** The models for which a machine gets no job now, as it kept failing (SPEC §4.6). */
+export const pausesNow = (
+  w: Pick<WorkerSummary, "pauses" | "revokedAt">,
+  now: number,
+): WorkerSummary["pauses"] =>
+  w.revokedAt !== null ? [] : w.pauses.filter((p) => Date.parse(p.until) > now)
+
+/**
+ * Whether there is something to resume that this person may: a drain, but for an operator not one of
+ * the owner's, or else a pause.
+ */
+export const canResume = (
+  w: Pick<WorkerSummary, "drainedAt" | "drainedBy" | "pauses" | "revokedAt">,
+  session: Session,
+  now: number,
+): boolean =>
+  w.drainedAt === null
+    ? pausesNow(w, now).length > 0
+    : session.role === "owner" || w.drainedBy === session.handle
 
 /** Milliseconds until the nearest waiting machine expires, or null when none waits. */
 export const msUntilNextExpiry = (
