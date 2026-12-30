@@ -61,6 +61,29 @@ const commit = async (message: string) => {
   return git(source, "rev-parse", "HEAD")
 }
 const tip = async () => (await git(directory, "ls-remote", url(), "refs/heads/main")).split("\t")[0]
+/** Starts a node, asks it for `path`, and stops it. No status if it does not start. */
+const starts = async (its: Env, path = "/updates/update.json") => {
+  const node = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts"), "serve"], {
+    env: its,
+  })
+  let said = ""
+  node.stderr.on("data", (d: Buffer) => {
+    said += d
+  })
+  // By then all that it said is here.
+  const closed = new Promise<null>((resolve) => node.once("close", () => resolve(null)))
+  const listening = new Promise<string | null>((resolve) =>
+    node.stdout.on("data", (d: Buffer) =>
+      resolve(/"listening":"([^"]+)"/.exec(d.toString())?.[1] ?? null),
+    ),
+  )
+  const at = await Promise.race([listening, closed])
+  const status = at === null ? null : (await fetch(`${at}${path}`)).status
+  node.kill("SIGTERM")
+  await closed
+  return { status, said }
+}
+const REFS = "/schwartz.git/info/refs?service=git-upload-pack"
 /** What a plain clone checks out, or nothing. */
 const headOf = async (at: string) => (await git(directory, "ls-remote", at, "HEAD")).split("\t")[0]
 const wants = "application/x-git-upload-pack-request"
@@ -166,13 +189,21 @@ describe("reading", () => {
       await git(dir, "update-ref", "refs/heads/main", thiefs)
       // While that cannot be put right, the node runs, but nobody clones from it.
       writeFileSync(join(dir, "HEAD.lock"), "")
-      const stuck = await serve(old)
-      const refs = await fetch(`${stuck.base}/schwartz.git/info/refs?service=git-upload-pack`)
-      const gone = new Promise((resolve) => stuck.server.once("exit", resolve))
-      stuck.server.kill("SIGTERM")
-      await gone
-      expect(refs.status).toBe(404)
+      const stuck = await starts(old, REFS)
+      expect(stuck.status).toBe(404)
+      expect(stuck.said).toContain(`delete ${join(dir, "HEAD.lock")}`)
       rmSync(join(dir, "HEAD.lock"))
+      // Nor while git cannot say what `HEAD` follows.
+      const failing = join(directory, `${name}-bin`)
+      mkdirSync(failing)
+      const real = (await promisify(execFile)("sh", ["-c", "command -v git"])).stdout.trim()
+      writeFileSync(
+        join(failing, "git"),
+        `#!/bin/sh\ncase "$*" in *"symbolic-ref --quiet HEAD") exit 128 ;; esac\nexec '${real}' "$@"\n`,
+        { mode: 0o755 },
+      )
+      const unsure = { ...old, PATH: `${failing}:${process.env["PATH"]}` }
+      expect((await starts(unsure, REFS)).status).toBe(404)
       const node = await serve(old)
       try {
         const at = `${node.base}/schwartz.git`
@@ -450,6 +481,18 @@ describe("the offered release", () => {
     expect(await offered()).toBe("three")
   })
 
+  it("names the lock that a killed git left on HEAD, and what to do about it", async () => {
+    const lock = join(directory, "node.git/HEAD.lock")
+    writeFileSync(lock, "")
+    const stuck = await starts(env)
+    expect(stuck.status).toBe(404)
+    expect(stuck.said).toContain(`delete ${lock}`)
+    // It may belong to a git that still runs.
+    expect(existsSync(lock)).toBe(true)
+    rmSync(lock)
+    expect((await starts(env)).status).toBe(200)
+  })
+
   it("is the owner's, whatever the holder of the push token signs", async () => {
     await commit("the owner's")
     await release("four")
@@ -462,33 +505,13 @@ describe("the offered release", () => {
 })
 
 describe("the setting RELEASE_KEY", () => {
-  const starts = async (releaseKey: string | undefined) => {
-    const server = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts"), "serve"], {
-      env: { ...env, RELEASE_KEY: releaseKey },
-    })
-    let said = ""
-    server.stderr.on("data", (d: Buffer) => {
-      said += d
-    })
-    const base = await new Promise<string | null>((resolve) => {
-      server.stdout.on("data", (d: Buffer) =>
-        resolve(/"listening":"([^"]+)"/.exec(d.toString())?.[1] ?? null),
-      )
-      server.once("exit", () => resolve(null))
-    })
-    const status = base === null ? null : (await fetch(`${base}/updates/update.json`)).status
-    const stopped = new Promise((resolve) => server.once("exit", resolve))
-    if (server.exitCode === null && server.kill("SIGTERM")) await stopped
-    return { status, said }
-  }
-
   it("is needed to offer any release, and the node says so", async () => {
     await release("seven")
-    expect(await starts(key.publicKey)).toMatchObject({ status: 200 })
-    const without = await starts(undefined)
+    expect(await starts(env)).toMatchObject({ status: 200 })
+    const without = await starts({ ...env, RELEASE_KEY: undefined })
     expect(without.status).toBe(404)
     expect(without.said).toContain("RELEASE_KEY is not set")
-    const wrong = await starts("-----BEGIN PRIVATE KEY-----")
+    const wrong = await starts({ ...env, RELEASE_KEY: "-----BEGIN PRIVATE KEY-----" })
     expect(wrong.status).toBeNull()
     expect(wrong.said).toContain("RELEASE_KEY must be")
     expect(wrong.said).not.toContain("BEGIN PRIVATE")
