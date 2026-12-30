@@ -1,0 +1,209 @@
+/** Worker updates (SPEC §5.8, §5.9): the node's repository, and the owner's tool that releases to it. */
+import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import { mkdir, readdir, readFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import { connect, type Socket } from "node:net"
+import { join } from "node:path"
+import { importPrivateKey, signObject, type Update } from "@schwartz/contracts"
+import { describe, expect, it, onTestFinished } from "vitest"
+import { ROOT, waitFor } from "../src/harness.ts"
+import {
+  machine,
+  newKey,
+  offered,
+  offeredBundle,
+  publish,
+  push,
+  type Repository,
+  repository,
+  run,
+  s,
+  tool,
+} from "./update-support.ts"
+
+describe("the node's repository (SPEC §5.9)", () => {
+  /** What someone gets who installs a worker from this node: docs/JOIN.md. */
+  const cloned = async (repo: Repository) => {
+    const dir = join(s.dir, `clone-${crypto.randomUUID()}`)
+    await repo.git("clone", "--quiet", `${s.coordinatorUrl}/schwartz.git`, dir)
+    return (await run("git", ["rev-parse", "HEAD"], { cwd: dir })).stdout.trim()
+  }
+
+  it("gives code that is pushed but not released to nobody who did not ask for it", async () => {
+    const repo = await repository("unreleased")
+    const key = s.releaseKey
+    await publish(repo, key)
+    const rita = await machine("rita", repo)
+    await rita.ok("update", "trust", key.releaseKey)
+    await rita.ok("update", "mode", "automatic")
+    const service = rita.service()
+    await rita.reaches("current", repo.first)
+
+    const second = await repo.commit("second", { "flavor.sh": "# second\n" })
+    await repo.git("push", "--quiet", repo.node, "HEAD:refs/heads/main")
+    expect(await repo.git("ls-remote", repo.node, "refs/heads/main")).toContain(second)
+    expect((await offered())?.commit).toBe(repo.first)
+    expect(await cloned(repo)).toBe(repo.first)
+    await rita.asksAgain()
+    expect(await rita.status()).toMatchObject({ state: "current", commit: repo.first })
+    expect(service.log()).not.toContain("Installing update")
+
+    // One command releases it, and one goes back.
+    await publish(repo, key)
+    expect(await cloned(repo)).toBe(second)
+    await rita.reaches("current", second)
+    await publish(repo, key, repo.first)
+    expect(await cloned(repo)).toBe(repo.first)
+    expect(await repo.git("ls-remote", repo.node, "refs/heads/main")).toContain(second)
+  })
+
+  it("offers no release that is damaged, or whose code cannot be cloned", async () => {
+    const repo = await repository("damaged")
+    const key = s.releaseKey
+    await publish(repo, key)
+    const good = (await offered()) as Update
+    const bundle = await offeredBundle(good)
+    const second = await repo.commit("second", { "flavor.sh": "# second\n" })
+    await repo.git("push", "--quiet", repo.node, "HEAD:refs/heads/main")
+
+    await push(repo, { ...good, commit: second }, bundle)
+    expect(await offered()).toBeNull()
+    await push(repo, good, bundle)
+    expect(await offered()).toEqual(good)
+    await push(repo, good, bundle.with(100, (bundle[100] ?? 0) ^ 1))
+    expect(await offered()).toBeNull()
+    const elsewhere = signObject(importPrivateKey(await readFile(key.file, "utf8")), {
+      ...(({ signature: _, ...rest }) => rest)(good),
+      commit: "0".repeat(40),
+    })
+    await push(repo, elsewhere, bundle)
+    expect(await offered()).toBeNull()
+
+    // And none from someone without the push token, whatever they sign.
+    const outsider = { ...repo, node: `${s.coordinatorUrl}/schwartz.git` }
+    await expect(publish(outsider, key)).rejects.toThrow("could not read Username")
+    expect(await offered()).toBeNull()
+  })
+})
+
+describe("the owner's tool", () => {
+  it("offers nothing that another key signed, and warns of commits nobody expected", async () => {
+    const repo = await repository("stolen-token")
+    await publish(repo, s.releaseKey)
+    const thief = await newKey("stolen-token")
+    await repo.commit("the thief's", { "flavor.sh": "# thief\n" })
+    await expect(publish(repo, thief)).rejects.toThrow("RELEASE_KEY")
+    expect(await offered()).toBeNull()
+    const clone = join(s.dir, "stolen-token-clone")
+    await repo.git("clone", "--quiet", `${s.coordinatorUrl}/schwartz.git`, clone)
+    expect((await run("git", ["rev-parse", "HEAD"], { cwd: clone })).stdout.trim()).toBe(repo.first)
+
+    const main = join(ROOT, "tools/update/src/main.ts")
+    const args = [main, "release", repo.node, "--key", s.releaseKey.file, repo.first]
+    const { stderr } = await run(process.execPath, args, { cwd: repo.dir })
+    expect(stderr).toContain("holds 1 commit that this release does not")
+  })
+
+  it("releases while anonymous readers hold all their places", async () => {
+    const repo = await repository("crowded")
+    const key = s.releaseKey
+    const { port } = new URL(s.coordinatorUrl)
+    // Each asks again when it is turned away, so that the places stay taken whoever came first.
+    const sockets = new Set<Socket>()
+    let stopped = false
+    const read = () => {
+      if (stopped) return
+      const socket = connect(Number(port), "127.0.0.1").on("error", () => {})
+      sockets.add(socket)
+      socket.on("data", () => socket.destroy())
+      socket.on("close", () => {
+        if (sockets.delete(socket)) setTimeout(read, 100)
+      })
+      socket.write(
+        "POST /schwartz.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nx",
+      )
+    }
+    for (let i = 0; i < 12; i++) read()
+    onTestFinished(() => {
+      stopped = true
+      for (const socket of sockets) socket.destroy()
+    })
+    const refs = `${s.coordinatorUrl}/schwartz.git/info/refs?service=git-upload-pack`
+    const taken = () =>
+      waitFor("the places to be taken", async () => (await fetch(refs)).status === 503)
+    await taken()
+    const { commit } = await publish(repo, key)
+    await taken()
+    expect((await offered())?.commit).toBe(commit)
+  })
+
+  it("leaves nothing behind when it is interrupted", async () => {
+    const repo = await repository("interrupted")
+    const key = s.releaseKey
+    const temporary = join(s.dir, "owner-tmp")
+    await mkdir(temporary)
+    let asked = false
+    const silent = createServer(() => {
+      asked = true
+    })
+    await new Promise<void>((r) => silent.listen(0, "127.0.0.1", r))
+    onTestFinished(() => {
+      silent.closeAllConnections()
+      silent.close()
+    })
+    const { port } = silent.address() as { port: number }
+    const main = join(ROOT, "tools/update/src/main.ts")
+    const node = `http://owner:secret@127.0.0.1:${port}/schwartz.git`
+    const release = spawn(process.execPath, [main, "release", node, "--key", key.file], {
+      cwd: repo.dir,
+      env: { ...process.env, TMPDIR: temporary },
+      stdio: "ignore",
+    })
+    const ended = new Promise((resolve) => release.once("exit", resolve))
+    await waitFor("it to ask the node", async () => asked)
+    expect(await readdir(temporary)).toHaveLength(1)
+    release.kill("SIGINT")
+    await ended
+    expect(await readdir(temporary)).toEqual([])
+    // Nor a git that still waits for the node. A signal to git alone does not reach its helpers.
+    const processes = async () => (await run("ps", ["-A", "-o", "args"])).stdout.split("\n")
+    await expect
+      .poll(async () => (await processes()).filter((p) => p.includes(`127.0.0.1:${port}`)), {
+        timeout: 20_000,
+      })
+      .toEqual([])
+  })
+
+  it.each([
+    ["without its last newline", (pem: string) => pem.trimEnd()],
+    ["with the line endings of Windows", (pem: string) => pem.replaceAll("\n", "\r\n")],
+    ["with both", (pem: string) => pem.trimEnd().replaceAll("\n", "\r\n")],
+  ])("takes a key from stdin as a clipboard may hand it over: %s", async (how, change) => {
+    const repo = await repository(`pasted-${how.split(" ").at(-1)}`)
+    const key = s.releaseKey
+    const args = [join(ROOT, "tools/update/src/main.ts"), "release", repo.node, "--key", "-"]
+    const release = spawn(process.execPath, args, {
+      cwd: repo.dir,
+      stdio: ["pipe", "ignore", "pipe"],
+    })
+    let said = ""
+    release.stderr.on("data", (d: Buffer) => {
+      said += d
+    })
+    release.stdin.end(change(await readFile(key.file, "utf8")))
+    expect(await new Promise((resolve) => release.once("close", resolve)), said).toBe(0)
+    expect((await offered())?.releaseKey).toBe(key.releaseKey)
+  })
+
+  it("writes no key into a clone, and says when what it is given is none", async () => {
+    const repo = await repository("careless")
+    const inside = join(repo.dir, "release.key")
+    await expect(tool(repo.dir, "keygen", "release.key")).rejects.toThrow("inside a clone")
+    await expect(tool(s.dir, "keygen", inside)).rejects.toThrow("inside a clone")
+    expect(existsSync(inside)).toBe(false)
+    await expect(publish(repo, { file: join(repo.dir, "flavor.sh") })).rejects.toThrow(
+      "no release key",
+    )
+  })
+})

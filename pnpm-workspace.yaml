@@ -2,11 +2,10 @@ packages:
   - apps/*
   - services/*
   - packages/*
-  - content/generators
   - tools/*
 
 # One version of each shared dependency for the whole repo.
-# Every effect / @effect/* dependency must come from here (checked by tools/boundaries).
+# Every effect / @effect/* dependency must come from here (checked by tools/boundaries.mjs).
 catalog:
   effect: ^4.2.2
   "@effect/platform-node": ^4.2.1
@@ -24,7 +23,6 @@ catalog:
   vite: ^8.4.4
   typescript: ^7.1.2
   vitest: ^5.1.2
-  yaml: ^2.9.1
 
 catalogMode: strict
 strictPeerDependencies: true

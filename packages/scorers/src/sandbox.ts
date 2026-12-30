@@ -29,7 +29,7 @@ export class SandboxFailed extends Data.TaggedError("SandboxFailed")<{
 const STARTED = "__SANDBOX_STARTED__"
 /** Host-side backstop beyond the in-container timeout (container start, docker CLI hangs). */
 const HOST_GRACE_MS = 5_000
-/** From creating the container until the payload prints its marker: pulls and cold starts. */
+/** From creating the container until the payload prints its marker: a cold start. */
 const START_MS = 60_000
 /** The in-container timer starts just before our marker read; allow for that. */
 const LIMIT_SLACK_MS = 300
@@ -49,6 +49,9 @@ export const createArgs = (
   command: readonly string[],
 ): string[] => [
   "create",
+  // A pull takes as long as it takes, and is not part of a run: see `pullSandboxImage`.
+  "--pull",
+  "never",
   "-i",
   "--name",
   name,
@@ -85,12 +88,12 @@ export interface SandboxResult {
   readonly exitCode: number
 }
 
-const docker = (args: string[], timeoutMs: number) =>
+const docker = (args: string[], timeoutMs: number, signal?: AbortSignal) =>
   new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) =>
     execFile(
       "docker",
       args,
-      { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: OUTPUT_CAP_BYTES },
+      { signal, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: OUTPUT_CAP_BYTES },
       (error, stdout, stderr) => {
         if (error && (error as NodeJS.ErrnoException).code === "ENOENT") reject(error)
         else
@@ -168,6 +171,16 @@ const daemonUp = () =>
     (r) => r.code === 0,
     () => false,
   )
+
+/** Gets the sandbox's image if this machine lacks it, however long that takes. */
+export const pullSandboxImage = Effect.tryPromise({
+  try: async (signal) => {
+    if ((await docker(["image", "inspect", SANDBOX_IMAGE], 30_000, signal)).code === 0) return
+    const { code, stderr } = await docker(["pull", "--quiet", SANDBOX_IMAGE], 0, signal)
+    if (code !== 0) throw new Error(stderr.trim().split("\n").at(-1))
+  },
+  catch: (e) => new SandboxUnavailable({ reason: e instanceof Error ? e.message : String(e) }),
+})
 
 interface State {
   Status: string

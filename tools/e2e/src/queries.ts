@@ -71,11 +71,6 @@ export const grades = (s: Scenario): Promise<ReadonlyArray<GradeView>> =>
       })),
     )
 
-export const executionCount = (s: Scenario) =>
-  s
-    .query(sql.pipe(Effect.flatMap((q) => q`SELECT count(*)::int AS n FROM executions`)))
-    .then((rows) => rows[0]?.["n"] as number)
-
 export const jobState = (s: Scenario, jobId: string) =>
   s
     .query(sql.pipe(Effect.flatMap((q) => q`SELECT state, attempts FROM jobs WHERE id = ${jobId}`)))
@@ -148,25 +143,6 @@ export const workerRows = (s: Scenario) =>
         revokedAt: (r["revokedAt"] as Date | null) ?? null,
       })),
     )
-
-/** Waits until the coordinator has expired the newest ticket and put its job back. */
-export const waitForLeaseEnd = (s: Scenario) =>
-  waitFor(
-    "the lease to end",
-    async () => {
-      const rows = await s.query(
-        sql.pipe(
-          Effect.flatMap(
-            (q) =>
-              q`SELECT t.state = 'expired' AND j.state = 'queued' AS over
-            FROM tickets t JOIN jobs j ON j.id = t.job_id ORDER BY t.issued_at DESC LIMIT 1`,
-          ),
-        ),
-      )
-      return rows[0]?.["over"] === true
-    },
-    120,
-  )
 
 /** Waits until the worker has been seen `times` more times: a worker that was going to take a job has by then. */
 export const waitForPolls = async (s: Scenario, workerId: string, times = 2) => {

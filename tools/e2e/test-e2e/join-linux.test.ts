@@ -25,6 +25,7 @@ import {
 } from "../src/browser.ts"
 import {
   containerHostIp,
+  DOCKER_CLI,
   type Proc,
   ROOT,
   type Scenario,
@@ -149,7 +150,7 @@ describe("Linux on CPU", () => {
       "/var/run/docker.sock:/var/run/docker.sock",
       "--entrypoint",
       "sleep",
-      "docker:cli",
+      DOCKER_CLI,
       "infinity",
     )
 

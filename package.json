@@ -11,7 +11,7 @@
     "check": "pnpm run lint && pnpm run boundaries && nx run-many -t typecheck test",
     "lint": "biome check --error-on-warnings .",
     "fix": "biome check --write .",
-    "boundaries": "node tools/boundaries/src/main.ts",
+    "boundaries": "node tools/boundaries.mjs",
     "typecheck": "nx run-many -t typecheck",
     "test": "nx run-many -t test",
     "e2e": "nx run-many -t e2e --parallel=1",

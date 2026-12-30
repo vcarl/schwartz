@@ -74,6 +74,10 @@ const connect = (database: string) =>
     ),
   )
 
+/** What stands in for a machine with Docker in these tests: `docker:29.10.2-cli`. */
+export const DOCKER_CLI =
+  "docker@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439"
+
 /**
  * The address at which a container reaches this host: what Docker itself says `host-gateway` is,
  * which is the bridge's gateway on native Linux and the VM's host address on Docker Desktop. A name
@@ -83,7 +87,7 @@ let hostIp: Promise<string> | undefined
 export const containerHostIp = (): Promise<string> =>
   (hostIp ??= run("docker", [
     ...["run", "--rm", "--add-host", "probe.invalid:host-gateway", "--entrypoint", "grep"],
-    ...["docker:cli", "probe.invalid", "/etc/hosts"],
+    ...[DOCKER_CLI, "probe.invalid", "/etc/hosts"],
   ]).then(({ stdout }) => {
     const ip = stdout.trim().split(/\s+/)[0]
     if (ip === undefined || ip === "") throw new Error(`no host-gateway address in: ${stdout}`)
@@ -395,6 +399,7 @@ export const startScenario = async (
           // Relative, as an operator may well give it.
           WORKER_HOME: relative(ROOT, home),
           POLL_SECONDS: "1",
+          RUNTIME: "fake",
           ...kit?.env,
           ...extra,
         })
@@ -468,6 +473,7 @@ export const startScenario = async (
           PATH: `${bin}:${process.env["PATH"]}`,
           WORKER_HOME: home,
           POLL_SECONDS: "1",
+          RUNTIME: "fake",
           ...kit?.env,
           ...extra,
         })
