@@ -93,7 +93,7 @@ servers=$(grep -E "^nameserver|ExtServers" /etc/resolv.conf | grep -oE "[0-9]+([
   for each in $3 $servers; do echo "ip daddr $each meta l4proto { tcp, udp } th dport 53 accept"; done
   [ "$1" = only ] || echo "ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
     169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } accept"
-  echo "reject with icmpx admin-prohibited } }"
+  echo "reject with icmpx admin-prohibited; }; }"
 } | nft -f -'
 # Whether they hold, seen from the worker: <address allowed>... Its nearest forbidden neighbor is the
 # gateway, which is this machine. A refusal by the filter comes at once and has this code.
@@ -276,8 +276,8 @@ else
   node /opt/fetch-runtime.mjs /version/runtime $wanted
 fi
 cd app
-CI=true HOME=/tmp /pnpm/node_modules/.bin/pnpm install --prod --frozen-lockfile --ignore-scripts \
-  --ignore-pnpmfile --pm-on-fail=ignore --runtime-on-fail=ignore --filter "@schwartz/worker..."
+CI=true HOME=/tmp /pnpm/node_modules/.bin/pnpm install --prod --frozen-lockfile --store-dir /tmp/store \
+  --ignore-scripts --ignore-pnpmfile --pm-on-fail=ignore --runtime-on-fail=ignore --filter "@schwartz/worker..."
 test -f apps/worker/src/main.ts'
 
 # Whether the update is built.
