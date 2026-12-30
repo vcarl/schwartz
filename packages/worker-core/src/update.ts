@@ -16,7 +16,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
@@ -193,12 +192,20 @@ export const fetchBundle = async (
 }
 
 const SAVED = "before-update"
+/** The copy, once all else is gone and it only has to take its place again. */
+const RETURNING = `${SAVED}.returning`
+/** In the copy: what lay in the directory of weights, by name and size. */
+const WEIGHTS = `${SAVED}.weights`
+/** What locks are held through. They are empty (lock.ts). */
+const LOCKS = ["lock", "download-lock"]
 /**
- * Not copied, nor put back. Locks are held through their files. Weights may be large or on another
- * disk, and need no copy: each file is checked against the digest it is named by before every load.
+ * Not copied. Weights may be large, and need no copy: each file is checked against the digest it is
+ * named by before every load. A link in their place, to another disk, is data like any other.
  */
-const stays = (name: string) =>
-  name === "weights" || name.startsWith(SAVED) || /^(download-)?lock(-|$)/.test(name)
+const stays = (home: string, name: string) =>
+  name.startsWith(SAVED) ||
+  /^(download-)?lock(-|$)/.test(name) ||
+  (name === "weights" && !lstatSync(join(home, name)).isSymbolicLink())
 
 /** Nor is anything else than files, directories and links, which could make copying fail or hang. */
 const isData = (path: string) => {
@@ -206,16 +213,14 @@ const isData = (path: string) => {
   return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink()
 }
 
-const copyHome = (from: string, to: string) => {
-  mkdirSync(to, { recursive: true, mode: 0o700 })
-  for (const name of readdirSync(from))
-    if (!stays(name))
-      cpSync(join(from, name), join(to, name), {
-        recursive: true,
-        verbatimSymlinks: true,
-        filter: isData,
-        preserveTimestamps: true,
-      })
+/** The files among the weights. An empty list too if they have no directory. */
+const weightFiles = (home: string): Array<readonly [name: string, size: number]> => {
+  const dir = join(home, "weights")
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() !== true) return []
+  return readdirSync(dir).flatMap((name) => {
+    const stat = lstatSync(join(dir, name))
+    return stat.isDirectory() ? [] : [[name, stat.size] as const]
+  })
 }
 
 /** To the disk, before something that relies on the copies: a power cut could leave them empty. */
@@ -224,32 +229,80 @@ const flush = () => void execFileSync("sync")
 /** Keeps the worker's data as it is now, until `restoreHome` or `forgetHome` (SPEC §5.8). */
 export const saveHome = (home: string): void => {
   forgetHome(home)
-  copyHome(home, join(home, `${SAVED}.tmp`))
+  const to = join(home, `${SAVED}.tmp`)
+  mkdirSync(to, { mode: 0o700 })
+  for (const name of readdirSync(home))
+    if (!stays(home, name))
+      cpSync(join(home, name), join(to, name), {
+        recursive: true,
+        verbatimSymlinks: true,
+        filter: isData,
+        preserveTimestamps: true,
+      })
+  writeFileSync(join(to, WEIGHTS), JSON.stringify(weightFiles(home)))
   flush()
-  renameSync(join(home, `${SAVED}.tmp`), join(home, SAVED))
+  renameSync(to, join(home, SAVED))
 }
 
 export const forgetHome = (home: string): void => {
   // In one step, so that nothing is ever put back from a copy that is half deleted.
   remove(join(home, `${SAVED}.tmp`))
-  if (existsSync(join(home, SAVED))) renameSync(join(home, SAVED), join(home, `${SAVED}.tmp`))
+  if (lstatSync(join(home, SAVED), { throwIfNoEntry: false }) !== undefined)
+    renameSync(join(home, SAVED), join(home, `${SAVED}.tmp`))
   remove(join(home, `${SAVED}.tmp`))
+  remove(join(home, RETURNING))
 }
 
 /**
  * Puts it back, without what was added since. If it stops half way, running it again finishes it. The
- * version that was tried may have left anything here, except in the copy, which it cannot reach.
+ * version that was tried may have left anything here, except in the copy, which it cannot reach: links
+ * to themselves, say, or a full disk. So nothing is followed, and nothing needs room: what is foreign
+ * goes first, then the copy itself takes its place.
  */
 export const restoreHome = (home: string): void => {
-  const saved = join(home, SAVED)
+  const [saved, returning, weights] = [SAVED, RETURNING, "weights"].map((n) => join(home, n)) as [
+    string,
+    string,
+    string,
+  ]
   chmodSync(home, 0o700)
-  if (!existsSync(saved)) return
-  for (const name of readdirSync(home)) if (!stays(name)) remove(join(home, name))
-  const weights = join(home, "weights")
-  // A link to a directory may be the operator's own.
-  if (statSync(weights, { throwIfNoEntry: false })?.isDirectory() !== true) remove(weights)
-  else if (!lstatSync(weights).isSymbolicLink()) chmodSync(weights, 0o700)
-  copyHome(saved, home)
+  if (lstatSync(saved, { throwIfNoEntry: false }) !== undefined) {
+    for (const name of readdirSync(home)) {
+      const path = join(home, name)
+      const stat = lstatSync(path)
+      const kept =
+        name === SAVED ||
+        (name === "weights" && stat.isDirectory()) ||
+        (LOCKS.includes(name) && stat.isFile() && stat.size === 0)
+      if (!kept) remove(path)
+    }
+    const list = join(saved, WEIGHTS)
+    if (existsSync(list)) {
+      const before = new Map<string, number>(JSON.parse(readFileSync(list, "utf8")))
+      if (existsSync(weights)) {
+        chmodSync(weights, 0o700)
+        for (const name of readdirSync(weights)) {
+          const path = join(weights, name)
+          const stat = lstatSync(path)
+          if (stat.isDirectory() || before.get(name) !== stat.size) remove(path)
+        }
+      }
+      remove(list)
+    }
+    renameSync(saved, returning)
+    flush()
+  }
+  if (!existsSync(returning)) return
+  for (const name of readdirSync(returning)) {
+    // Only for a link in place of the weights is there anything still.
+    if (name === "weights") remove(weights)
+    const [from, to] = [join(returning, name), join(home, name)]
+    const stat = lstatSync(from)
+    // Moving a directory takes the right to write in it.
+    if (stat.isDirectory()) chmodSync(from, 0o700)
+    renameSync(from, to)
+    if (stat.isDirectory()) chmodSync(to, stat.mode & 0o777)
+  }
   flush()
   forgetHome(home)
 }
