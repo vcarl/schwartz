@@ -131,7 +131,8 @@ it("its first start takes a job to a receipt, and its backup brings the node bac
   const worker = [
     `export COORDINATOR_URL='${origin}' COORDINATOR_PUBLIC_KEY='${publicKey}' POLL_SECONDS=1`,
     `export RUNTIME=fake WORKER_HOME='${join(scratch, "worker")}'`,
-    "node apps/worker/src/main.ts",
+    // In place of the shell, which would not pass on the signal to stop.
+    "exec node apps/worker/src/main.ts",
   ].join("\n")
   const request = JSON.parse(await ok(`mkdir '${join(scratch, "worker")}'\n${worker} init`))
   await cli(`enroll ${await write("request.json", request)} --operator tester`)
