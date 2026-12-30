@@ -16,7 +16,7 @@ import {
   Timestamp,
 } from "./primitives.ts"
 import { Envelope } from "./result.ts"
-import { Receipt, Ticket } from "./ticket.ts"
+import { Pause, Receipt, Ticket } from "./ticket.ts"
 import { UpdateStatusRequest } from "./update.ts"
 
 /** The coordinator refuses a request signed further than this from its own clock. */
@@ -38,6 +38,9 @@ export type EnrollmentStatusRequest = typeof EnrollmentStatusRequest.Type
 /** Which model specs could this worker serve on these builds? For choosing what to download. */
 export const ModelsRequest = request("models", { runtimeBuilds: ListOf(Digest, 64) })
 export type ModelsRequest = typeof ModelsRequest.Type
+/** Does the node pause this worker? For a worker whose poll gave nothing. */
+export const PauseRequest = request("pause", {})
+export type PauseRequest = typeof PauseRequest.Type
 export const PollRequest = request("poll", { advertisement: Advertisement })
 export type PollRequest = typeof PollRequest.Type
 export const HeartbeatRequest = request("heartbeat", { ticketDigest: Digest, progress: Count })
@@ -124,6 +127,12 @@ export const WorkerGroup = HttpApiGroup.make("worker")
     HttpApiEndpoint.post("poll", "/poll", {
       payload: PollRequest,
       success: Schema.Struct({ assignment: Schema.NullOr(Assignment) }),
+      error: RequestRefused,
+    }),
+    /** Newer than the rest of this version: a node without it answers 404, and pauses nobody. */
+    HttpApiEndpoint.post("pause", "/pause", {
+      payload: PauseRequest,
+      success: Schema.Struct({ pause: Schema.NullOr(Pause) }),
       error: RequestRefused,
     }),
     HttpApiEndpoint.post("heartbeat", "/heartbeat", {

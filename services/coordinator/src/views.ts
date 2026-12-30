@@ -25,7 +25,7 @@ import { JobState, StoredTicket, TicketState } from "@schwartz/db-schema"
 import { type Cause, Context, Effect, Layer, Queue, Schedule, Schema, Stream } from "effect"
 import { SqlClient } from "effect/sql"
 import { liveSessions, sessionSha } from "./access.ts"
-import { reasonsFor } from "./matching.ts"
+import { pauseOf, reasonsFor } from "./matching.ts"
 import { iso, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -53,6 +53,8 @@ const WorkerView = Schema.Struct({
   ticket: Schema.NullOr(StoredTicket),
   progress: Schema.NullOr(Schema.Int),
   leaseExpiresAt: Schema.NullOr(Time),
+  failures: Schema.NullOr(Schema.Int),
+  until: Schema.NullOr(Time),
   accepted: Schema.Int,
   rejected: Schema.Int,
   expired: Schema.Int,
@@ -63,11 +65,12 @@ export const workers = Effect.gen(function* () {
   const rows = yield* rowsOf(WorkerView)(sql`
     SELECT o.handle AS operator_handle, w.enrollment, w.advertisement,
       w.last_seen_at, w.drained_at, d.handle AS drained_by, w.revoked_at,
-      w.update_status, t.ticket, t.progress, t.lease_expires_at, ended.*
+      w.update_status, t.ticket, t.progress, t.lease_expires_at, p.*, ended.*
     FROM workers w
     JOIN operators o ON o.id = w.operator_id
     LEFT JOIN operators d ON d.id = w.drained_by
     LEFT JOIN tickets t ON t.worker_id = w.id AND t.state = 'live'
+    LEFT JOIN LATERAL (${yield* pauseOf}) p ON p.until > ${iso(yield* now)}
     CROSS JOIN LATERAL (
       SELECT count(*) FILTER (WHERE e.state = 'accepted')::integer AS accepted,
         count(*) FILTER (WHERE e.state = 'rejected')::integer AS rejected,
@@ -98,6 +101,10 @@ export const workers = Effect.gen(function* () {
       lastSeenAt: time(r.lastSeenAt),
       drainedAt: time(r.drainedAt),
       drainedBy: r.drainedBy,
+      pause:
+        r.failures === null || r.until === null
+          ? null
+          : { failures: r.failures, until: r.until.toISOString() },
       revokedAt: time(r.revokedAt),
       advertisement:
         ad === null

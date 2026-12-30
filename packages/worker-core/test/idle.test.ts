@@ -199,6 +199,34 @@ it("the daemon outlives a disk that takes no new sources, and says so once (SPEC
   expect(knownSources(home, digest)).toEqual([source("old.example")])
 })
 
+it("the daemon says once that the node pauses it, and asks again only after a failure (SPEC §4.6)", async () => {
+  const { logs, layer } = captured()
+  const until = "2027-01-01T00:00:00.000Z"
+  let failures = 3
+  const stub = makeStub({ idle: () => true, pause: () => ({ failures: failures++, until }) })
+  // The first question gets no answer.
+  stub.fail("pause", 1)
+  const count = (kind: string) => stub.kinds().filter((k) => k === kind).length
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const daemon = yield* Effect.forkChild(runForever({ ...stub.config, pollSeconds: 0.02 }))
+      while (count("pause") < 1) yield* Effect.sleep(10)
+      const then = count("poll")
+      while (count("poll") < then + 5) yield* Effect.sleep(10)
+      yield* Fiber.interrupt(daemon)
+    }).pipe(
+      Effect.provide(fakeRuntimeLayer({ delayMs: 0 })),
+      Effect.provide(stub.client),
+      Effect.provide(layer),
+      maxBodySize,
+    ),
+  )
+  expect(count("pause")).toBe(1)
+  expect(logs.filter((l) => l.includes("gives this machine no work"))).toEqual([
+    expect.stringMatching(new RegExp(`until ${until}, because its last 3 jobs`)),
+  ])
+})
+
 const onOldNode: Options = { oldNode: true }
 const updateIt = /does not know this version of the worker.*ask its owner to update it/
 

@@ -33,6 +33,7 @@ import {
   discardEnrollment,
   pendingEnrollments,
 } from "./enrollment.ts"
+import { resumedAt } from "./matching.ts"
 import { iso, now, OwnerError } from "./node.ts"
 import { createInvite, requeueJob, revoke } from "./owner.ts"
 import { rowsOf } from "./sql.ts"
@@ -96,7 +97,10 @@ const drain = Effect.fnUntraced(function* (workerId: string) {
     WHERE id = ${workerId}`
 })
 
-/** One statement, so that an operator cannot undo a drain that the owner is just making. */
+/**
+ * Ends a drain, and a pause after failures (SPEC §4.6). One statement, so that an operator cannot undo
+ * a drain that the owner is just making.
+ */
 const resume = Effect.fnUntraced(function* (workerId: string) {
   const sql = yield* SqlClient.SqlClient
   const { operatorId, role } = yield* CurrentOperator
@@ -105,6 +109,7 @@ const resume = Effect.fnUntraced(function* (workerId: string) {
     WHERE id = ${workerId} AND (${role === "owner"}::boolean
       OR drained_by IS NULL OR drained_by = ${operatorId}) RETURNING id`
   if (resumed.length === 0) return yield* new Forbidden({ reason: "owner-only" })
+  resumedAt.set(workerId, yield* now)
 })
 
 const revocation = (operatorId: string, workerId: string) =>

@@ -28,7 +28,7 @@ The coordinator (`node services/coordinator/src/main.ts <command>`) and the veri
 | `RELEASE_KEY` | coordinator | The public half of your release key, `releaseKey` in what `keygen` prints: [Worker updates](#worker-updates). The node offers only releases signed with it, and gives it to new workers. Without it, it does neither. |
 | `REPOSITORY_DIR` | coordinator | The node's git repository, which `repository create` makes: [The node's code](#the-nodes-code). Needs git on the node. Without it the node hosts no code and offers its workers no updates. |
 | `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
-| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
+| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it failed (600), which is also the first pause of a machine that keeps failing |
 | `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
 
 ### First start

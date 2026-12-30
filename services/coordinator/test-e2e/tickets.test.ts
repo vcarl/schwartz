@@ -29,6 +29,7 @@ import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { finalize, Intake } from "../src/intake.ts"
 import { logCoordinatorKey } from "../src/log.ts"
+import { resumedAt } from "../src/matching.ts"
 import { CoordinatorKey, iso, now, Settings } from "../src/node.ts"
 import {
   addJob,
@@ -41,7 +42,7 @@ import {
   usageOf,
 } from "../src/owner.ts"
 import { rowsOf } from "../src/sql.ts"
-import { heartbeat, keepAlive, release, sweep, ticketFor } from "../src/tickets.ts"
+import { heartbeat, keepAlive, pausedNow, release, sweep, ticketFor } from "../src/tickets.ts"
 import { jobFor, newModel, newWorker, run, s3, type TestWorker } from "./support.ts"
 
 const coordinator = generateKeyPair()
@@ -304,9 +305,7 @@ layer(Live)("tickets and intake", (it) => {
       expect(yield* says).toBe("waiting for a worker: 1 can take it")
       // Three polls without a word: it is switched off, whatever it said last (SPEC §8.2).
       yield* elapse(90)
-      expect(yield* after(b)).toBe(
-        `${unavailable}1 offline, 1 in the pause after giving this job up or having it rejected`,
-      )
+      expect(yield* after(b)).toBe(`${unavailable}1 offline, 1 in the pause after failing this job`)
       yield* revoke(b.workerId)
       expect(yield* says).toBe(`${unavailable}1 offline`)
 
@@ -367,11 +366,13 @@ layer(Live)("tickets and intake", (it) => {
         yield* elapse(599)
         expect(yield* poll(worker)).toBeNull()
         yield* elapse(1)
+        resumedAt.set(worker.workerId, yield* now)
       }
       // The poll itself ends a lease of its own that ran out.
-      yield* leased(workers[0])
+      const { worker: last } = yield* leased(workers[0])
       yield* elapse(120)
-      expect(yield* poll(workers[0])).toBeNull()
+      expect(yield* poll(last)).toBeNull()
+      yield* elapse(600)
       const jobId = jobs[0] ?? ""
       expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 5 })
       expect(yield* outcomes(jobId)).toEqual([
@@ -391,9 +392,14 @@ layer(Live)("tickets and intake", (it) => {
       expect(yield* requeueJob(jobId)).toMatchObject({ state: "queued", attempts: 5 })
       expect(yield* Effect.flip(requeueJob(jobId))).toMatchObject({ _tag: "OwnerError" })
       for (let i = 0; i < 5; i++) {
-        yield* leased(workers[0])
+        const { worker } = yield* leased(workers[0])
         yield* elapse(120)
         yield* sweep
+        // An expired lease counts too.
+        yield* elapse(599)
+        expect(yield* poll(worker)).toBeNull()
+        yield* elapse(1)
+        resumedAt.set(worker.workerId, yield* now)
       }
       expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 10 })
       expect((yield* outcomes(jobId)).at(-1)).toBe("10 expired")
@@ -448,9 +454,89 @@ layer(Live)("tickets and intake", (it) => {
       yield* sweep
       expect((yield* Effect.forEach(jobs, outcomes)).flat().sort()).toEqual([
         "1 accepted",
-        "1 expired",
+        "1 cancelled",
         "1 expired",
       ])
+    }),
+  )
+
+  it.effect("a machine that fails everything is paused, for longer each time (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(2, 5)
+      const [bad, good] = workers
+      if (bad === undefined || good === undefined) return
+      const pause = Effect.gen(function* () {
+        const paused = yield* pausedNow(bad.workerId)
+        return paused && [paused.failures, (Date.parse(paused.until) - (yield* now)) / 1_000]
+      })
+      const fail = Effect.gen(function* () {
+        const { digest } = yield* leased(bad)
+        yield* release(bad.workerId, digest, "no memory")
+        yield* elapse(1)
+      })
+
+      // Each of the three ways to fail counts.
+      yield* fail
+      const { ticket } = yield* leased(bad)
+      yield* submit(bad, ticket, run(ticket, model, iso(yield* now)), new Uint8Array([1]))
+      yield* elapse(1)
+      expect(yield* pause).toBeNull()
+      yield* leased(bad)
+      yield* elapse(120)
+      yield* sweep
+      expect(yield* pause).toEqual([3, 600])
+
+      // It gets none of the jobs that it has not touched, and the owner is told why.
+      expect(yield* poll(bad)).toBeNull()
+      expect((yield* showJob(jobs[4] ?? "")).reason).toBe(
+        "every worker that could take it is unavailable: 1 paused because its last tickets all failed",
+      )
+      expect(yield* poll(good)).not.toBeNull()
+
+      // By itself it goes on, and one more failure doubles the pause.
+      yield* elapse(600)
+      yield* fail
+      expect(yield* pause).toEqual([4, 1199])
+      // Its operator resumes it: at once, and the count starts over.
+      resumedAt.set(bad.workerId, yield* now)
+      yield* fail
+      yield* elapse(600)
+      yield* fail
+      expect(yield* pause).toBeNull()
+      yield* elapse(600)
+
+      // An accepted result ends the count as well.
+      const { ticket: last } = yield* leased(bad)
+      yield* submit(bad, last, run(last, model, iso(yield* now)))
+      yield* elapse(1)
+      yield* queued(model)
+      yield* fail
+      expect(yield* pause).toBeNull()
+
+      // Never longer than a day.
+      let longest = 0
+      for (let i = 0; i < 12; i++) {
+        yield* queued(model)
+        yield* fail
+        const [, seconds = 0] = (yield* pause) ?? []
+        longest = Math.max(longest, seconds)
+        yield* elapse(Math.max(seconds, 600))
+      }
+      expect(longest).toBe(86_399)
+    }),
+  )
+
+  it.effect("tickets that ran out while the node was down pause nobody (SPEC §4.6, §5.5)", () =>
+    Effect.gen(function* () {
+      const { workers, jobs } = yield* setup(1, 1)
+      for (let i = 0; i < 4; i++) {
+        const { worker, digest } = yield* leased(workers[0])
+        yield* heartbeat(worker.workerId, digest, 1)
+        yield* TestClock.adjust("7 hours")
+        // The worker may ask before the next sweep, or after it: it gets the same job again.
+        if (i % 2 === 0) yield* sweep
+      }
+      expect(yield* outcomes(jobs[0] ?? "")).toEqual(["1 cancelled", "2 cancelled", "3 cancelled"])
     }),
   )
 

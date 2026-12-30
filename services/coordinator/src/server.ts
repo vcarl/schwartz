@@ -30,6 +30,7 @@ import {
   lockLiveTicket,
   modelSpecOf,
   modelsFor,
+  pausedNow,
   release,
   sweep,
   ticketFor,
@@ -111,6 +112,12 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
         )
         const modelSpec = yield* modelSpecOf(ticket.modelSpecDigest)
         return { assignment: { ticket, modelSpec, inputs } }
+      }).pipe(answer),
+    )
+    .handle("pause", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        return { pause: yield* pausedNow(worker.id) }
       }).pipe(answer),
     )
     .handle("heartbeat", ({ payload }) =>

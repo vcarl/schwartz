@@ -15,6 +15,40 @@ export const usableBuilds = Effect.map(
     AND w.advertisement->'runtimeBuilds' ? r.digest::text`,
 )
 
+/** So many tickets in a row without an accepted result pause a worker (SPEC §4.6). */
+const FAILURES = 3
+const LONGEST_PAUSE_MS = 24 * 3600 * 1_000
+/** The doubling reaches the longest pause before this many, so older tickets need no look. */
+const NEWEST_TICKETS = 12
+
+/**
+ * When each worker was last resumed, which forgives what failed before.
+ * ponytail: in memory, so a restart of the coordinator forgets it, and the command line does not know
+ * it. A resumed worker soon ends a ticket, which settles it; else store it on `workers`.
+ */
+export const resumedAt = new Map<string, number>()
+
+/** The pause of a row `w` of `workers`: one row with `failures` and `until`, which may be past, or none. */
+export const pauseOf = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  const { retryMs } = yield* Settings
+  const resumed = JSON.stringify(
+    Object.fromEntries([...resumedAt].map(([id, at]) => [id, iso(at)])),
+  )
+  return sql`SELECT count(*)::integer AS failures,
+      max(ended_at) + interval '1 millisecond' * least(${LONGEST_PAUSE_MS}::double precision,
+        ${retryMs}::double precision * 2 ^ (count(*) - ${FAILURES}::integer)) AS until
+    FROM (
+      SELECT t.ended_at,
+        count(*) FILTER (WHERE t.state = 'accepted') OVER (ORDER BY t.issued_at DESC) AS accepted
+      FROM tickets t WHERE t.worker_id = w.id AND t.state NOT IN ('live', 'cancelled')
+      ORDER BY t.issued_at DESC LIMIT ${NEWEST_TICKETS}
+    ) newest
+    WHERE accepted = 0
+      AND ended_at > coalesce((${resumed}::jsonb ->> w.id)::timestamptz, '-infinity')
+    HAVING count(*) >= ${FAILURES}`
+})
+
 /** Between a worker `w` and a job `j` with its model spec `m`. The worker may take it if all hold. */
 export const conditions = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
@@ -28,10 +62,13 @@ export const conditions = Effect.gen(function* () {
     online: sql`(w.advertisement->'availability'->>'status' = 'online'
       AND w.last_seen_at > ${iso(at - OFFLINE_AFTER_MS)})`,
     undrained: sql`w.drained_at IS NULL`,
+    /** SPEC §4.6: one failing worker cannot use up the attempts of every job. */
+    trusted: sql`NOT EXISTS (SELECT 1 FROM (${yield* pauseOf}) p WHERE p.until > ${iso(at)})`,
     /** SPEC §4.6: one worker cannot use up a job's attempts at once. */
     rested: sql`NOT EXISTS (
       SELECT 1 FROM tickets t WHERE t.job_id = j.id AND t.worker_id = w.id
-        AND t.state IN ('released', 'rejected') AND t.ended_at > ${iso(at - retryMs)})`,
+        AND t.state IN ('released', 'rejected', 'expired')
+        AND t.ended_at > ${iso(at - retryMs)})`,
   }
 })
 
@@ -47,6 +84,7 @@ const Tally = Schema.Struct({
   both: Schema.Int,
   offline: Schema.Int,
   drained: Schema.Int,
+  failing: Schema.Int,
   paused: Schema.Int,
   ready: Schema.Int,
 })
@@ -64,7 +102,8 @@ const sentence = (t: typeof Tally.Type): string => {
   const why = [
     [t.offline, "offline"],
     [t.drained, "drained"],
-    [t.paused, "in the pause after giving this job up or having it rejected"],
+    [t.failing, "paused because its last tickets all failed"],
+    [t.paused, "in the pause after failing this job"],
   ] as const
   return `every worker that could take it is unavailable: ${why
     .flatMap(([n, state]) => (n === 0 ? [] : [`${n} ${state}`]))
@@ -92,8 +131,10 @@ export const reasonsFor = Effect.fnUntraced(function* (jobIds: ReadonlyArray<str
       count(w.id) FILTER (WHERE matches)::integer AS both,
       count(w.id) FILTER (WHERE matches AND is_online IS NOT TRUE)::integer AS offline,
       count(w.id) FILTER (WHERE matches AND is_online AND NOT is_undrained)::integer AS drained,
-      count(w.id) FILTER (WHERE matches AND is_online AND is_undrained AND NOT is_rested)::integer
-        AS paused,
+      count(w.id) FILTER (WHERE matches AND is_online AND is_undrained AND NOT is_trusted)::integer
+        AS failing,
+      count(w.id) FILTER (WHERE matches AND is_online AND is_undrained AND is_trusted
+        AND NOT is_rested)::integer AS paused,
       count(w.id) FILTER (WHERE is_ready)::integer AS ready
     FROM jobs j
     JOIN model_specs m ON m.digest = j.model_spec_digest
@@ -101,7 +142,8 @@ export const reasonsFor = Effect.fnUntraced(function* (jobIds: ReadonlyArray<str
     CROSS JOIN LATERAL (
       SELECT ${c.attested} AS is_attested, ${c.build} AS has_build, ${c.holds} AS holds_model,
         ${sql.and([c.attested, c.build, c.holds])} AS matches,
-        ${c.online} AS is_online, ${c.undrained} AS is_undrained, ${c.rested} AS is_rested,
+        ${c.online} AS is_online, ${c.undrained} AS is_undrained,
+        ${c.trusted} AS is_trusted, ${c.rested} AS is_rested,
         ${sql.and(Object.values(c))} AS is_ready
     ) facts
     WHERE j.id IN ${sql.in(jobIds)}

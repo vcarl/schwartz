@@ -70,6 +70,9 @@ export type Outcome =
   /** The lease ended, or the ticket was not for us: the result, if any, was dropped. */
   | { readonly outcome: "dropped"; readonly ticketId: string; readonly reason: string }
 
+const accepted = (done: Outcome) =>
+  done.outcome === "receipt" && done.receipt.verdict === "accepted"
+
 class LeaseLost extends Data.TaggedError("LeaseLost") {}
 
 /**
@@ -368,6 +371,24 @@ const watchModels = (config: WorkerConfig, runtime: Runtime["Service"]) => {
 }
 
 /**
+ * Run it after a poll that gave nothing: says that the node pauses this machine because its tickets
+ * kept failing (SPEC §4.6). Asks only if one may have failed since the last answer.
+ */
+const tellPaused = (coordinator: Coordinator) =>
+  coordinator.pause.pipe(
+    Effect.tap((pause) =>
+      pause === null
+        ? Effect.void
+        : Effect.logWarning(
+            `The node gives this machine no work until ${pause.until}, because its last ${pause.failures} jobs ended without an accepted result. The lines above say why they failed, and \`schwartz-worker doctor\` checks the machine. It goes on by itself then; once the cause is fixed, press Resume in the console to go on at once.`,
+          ),
+    ),
+    Effect.as(false),
+    // Asked again after the next poll.
+    Effect.catch(() => Effect.succeed(true)),
+  )
+
+/**
  * Between jobs, looks for an update when it is time to, whatever the node says to our polls. True if
  * this worker should end, so that the command that started it installs one or reads new settings.
  * `down` is what the last poll found.
@@ -446,6 +467,7 @@ export const runForever = (config: WorkerConfig) =>
     const tellIdle = watchModels(config, runtime)
     const updateDue = watchUpdates(config, coordinator)
     let nodeDown = false
+    let mayBePaused = true
     let downloads: Fiber.Fiber<never> | undefined
     while (true) {
       if (!config.trial && (yield* updateDue(nodeDown))) return "update" as const
@@ -465,10 +487,13 @@ export const runForever = (config: WorkerConfig) =>
         downloads = undefined
         if (assignment !== null) done = yield* handleAssignment(config, coordinator, assignment)
       }
+      if (done !== null) mayBePaused = !accepted(done)
+      if (assignment === null && answered && mayBePaused)
+        mayBePaused = yield* tellPaused(coordinator)
       if (assignment === null && !lockedOut) yield* tellIdle
       // Not before the node has answered: where it is decides where weights may be.
       if (!lockedOut) downloads ??= yield* startDownloads
-      if (done?.outcome !== "receipt" || done.receipt.verdict !== "accepted")
+      if (done === null || !accepted(done))
         yield* Effect.sleep(
           1000 *
             (lockedOut ? Math.max(LOCKED_OUT_SECONDS, config.pollSeconds) : config.pollSeconds),

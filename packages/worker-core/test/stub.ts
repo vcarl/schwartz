@@ -17,6 +17,7 @@ import {
   type KeyPair,
   LIMITS,
   type ModelSpec,
+  type Pause,
   type RateLimited,
   RequestRefused,
   SchwartzApi,
@@ -66,6 +67,7 @@ export interface Options {
   readonly refusePoll?: RequestRefused["reason"]
   /** The poll assigns nothing. */
   readonly idle?: () => boolean
+  readonly pause?: () => Pause | null
 }
 
 export const makeStub = (options: Options = {}) => {
@@ -168,6 +170,10 @@ export const makeStub = (options: Options = {}) => {
         if (options.refusePoll)
           return Effect.fail(new RequestRefused({ reason: options.refusePoll }))
         return Effect.succeed({ assignment: options.idle?.() ? null : assignment })
+      })
+      .handle("pause", ({ payload }) => {
+        requests.push({ kind: "pause", body: payload })
+        return Effect.succeed({ pause: options.pause?.() ?? null })
       })
       .handle("heartbeat", ({ payload }) => {
         requests.push({ kind: "heartbeat", body: payload })

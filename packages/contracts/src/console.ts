@@ -31,7 +31,7 @@ import {
   Uuid,
   WorkerId,
 } from "./primitives.ts"
-import { IntakeCheck, ReleaseRef } from "./ticket.ts"
+import { IntakeCheck, Pause, ReleaseRef } from "./ticket.ts"
 import { Purpose, UsageCounts } from "./usage.ts"
 
 export { RateLimited } from "./primitives.ts"
@@ -101,6 +101,11 @@ export const WorkerSummary = Schema.Struct({
   drainedAt: Schema.NullOr(Timestamp),
   /** Who drained it. Null exactly when `drainedAt` is. */
   drainedBy: Schema.NullOr(Handle),
+  /**
+   * Set while it gets no new ticket because its last `failures` ones all ended without an accepted
+   * result (SPEC §4.6). It ends by itself `until` then, which no event marks, or with `resume`.
+   */
+  pause: Schema.NullOr(Pause),
   revokedAt: Schema.NullOr(Timestamp),
   /** The current one (SPEC §6.5). Null before the first poll. */
   advertisement: Schema.NullOr(
@@ -373,7 +378,7 @@ const SignedInGroup = HttpApiGroup.make("console")
       success: HttpApiSchema.NoContent,
       error: [NotFound, Conflict],
     }),
-    /** Refuses an operator with `owner-only` when the owner drained the worker. */
+    /** Ends a drain and a `pause`. Refuses an operator with `owner-only` when the owner drained the worker. */
     HttpApiEndpoint.post("resume", "/workers/:workerId/resume", {
       ...worker,
       success: HttpApiSchema.NoContent,

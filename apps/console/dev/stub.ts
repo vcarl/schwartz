@@ -51,6 +51,7 @@ const worker = (workerId: string, operatorHandle: string): WorkerSummary => ({
   lastSeenAt: iso(-20_000),
   drainedAt: null,
   drainedBy: null,
+  pause: null,
   revokedAt: null,
   advertisement: {
     status: "online",

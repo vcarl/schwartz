@@ -125,6 +125,14 @@ export const makeCoordinator = Effect.fn("makeCoordinator")(function* (
       Effect.timeout(REQUEST_MS),
       Effect.map((r) => r.assignment),
     ),
+    /** Whether the node pauses this machine because its tickets kept failing (SPEC §4.6). */
+    pause: Effect.suspend(() => worker.pause({ payload: sign("pause", {}) })).pipe(
+      maxBodySize,
+      Effect.timeout(REQUEST_MS),
+      Effect.map((r) => r.pause),
+      // An older node pauses nobody.
+      Effect.catchIf(isOldNode, () => Effect.succeed(null)),
+    ),
     /** SPEC §6.9. Only for people to see, so a failure does not matter. */
     updateStatus: (status: Pick<UpdateStatusRequest, "commit" | "mode" | "state">) =>
       Effect.suspend(() => updates.status({ payload: sign("update-status", status) })).pipe(

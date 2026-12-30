@@ -112,3 +112,7 @@ export const RuntimeRef = Schema.Struct({
   artifactDigest: Digest,
 })
 export type RuntimeRef = typeof RuntimeRef.Type
+
+/** A worker whose last `failures` tickets all failed gets no ticket before `until` (SPEC §4.6). */
+export const Pause = Schema.Struct({ failures: PositiveInt, until: Timestamp })
+export type Pause = typeof Pause.Type

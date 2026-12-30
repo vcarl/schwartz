@@ -795,6 +795,31 @@ describe("workers and work", () => {
     })
   })
 
+  it("shows a pause after failures, tells the worker, and ends it on resume (SPEC §4.6)", async () => {
+    const [ann, owner] = [await user("mechanic"), await user("foreman", "owner")]
+    const model = newModel()
+    await cli("model", "add", file(model))
+    const worker = await paired(ann, model)
+    for (let i = 0; i < 4; i++) await cli("job", "add", file(jobFor(model)))
+    const paused = async () => (await send(worker, "pause", {})).body
+    for (let i = 0; i < 3; i++) {
+      expect(await paused()).toEqual({ pause: null })
+      const { ticket } = (await poll(worker)).body.assignment
+      await send(worker, "release", { ticketDigest: digestOf(ticket), reason: "no memory" })
+    }
+    expect((await poll(worker)).body).toEqual({ assignment: null })
+    const { pause } = await paused()
+    expect(pause).toEqual({ failures: 3, until: expect.any(String) })
+    for (const u of [ann, owner])
+      expect((await u.get("workers")).body).toContainEqual(
+        expect.objectContaining({ workerId: worker.workerId, drainedAt: null, pause }),
+      )
+    expect((await ann.post(`workers/${worker.workerId}/resume`)).status).toBe(204)
+    expect(await paused()).toEqual({ pause: null })
+    expect((await ann.get("workers")).body[0].pause).toBeNull()
+    expect((await poll(worker)).body.assignment).not.toBeNull()
+  })
+
   it("only the owner undoes the owner's drain", async () => {
     const [op, owner] = [await user("driver"), await user("dispatcher", "owner")]
     const { workerId } = await paired(op)
