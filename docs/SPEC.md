@@ -294,7 +294,7 @@ The rest is planned: [PLANNED.md](PLANNED.md#411-throughput-plausibility-per-har
 
 ### 4.16 Worker updates
 
-**Status:** Partly. Not built yet: that an update on Linux stays inside its container, and that a Mac has no automatic mode.
+**Status:** Built.
 
 Workers get their code from their node, which may run a fork. A node is on the internet and can be taken over, so what a worker runs is decided by two others: the owner, whose release key signs every update, and the worker's operator, who pins that key and chooses the mode.
 
@@ -489,7 +489,7 @@ After acceptance come rechecks, canaries and plausibility. Those outcomes update
 
 ### 5.6 Worker internals
 
-**Status:** Partly. Not built: the Mac app, MLX with it, and runtime images on the manifest; and not yet the guard of the home network, and limits that no image can change.
+**Status:** Partly. Not built: the Mac app, MLX with it, and runtime images on the manifest.
 
 - **One job at a time.** A worker holds at most one lease, and one daemon at a time uses a worker home.
   - A model spec whose files or template are not the ones it names is no longer advertised until its files change or the daemon restarts.
@@ -508,9 +508,11 @@ After acceptance come rechecks, canaries and plausibility. Those outcomes update
   - Only the guard has the right to change them, and no other right. It holds nothing, listens to nothing and reads nothing of the worker's. Its image is the one that was installed by hand, never one with code from an update.
   - It needs no `sudo` and does not touch the host's firewall.
   - The exceptions are kept on the host, beside the pinned key, as plain addresses, each with all of its ports. They never come from the worker's data.
-  - If the enrollment command names the node by a private address, that address becomes one once the machine is enrolled there, and `join` says so. A name that leads to a private address does not: whoever runs the name could point it at the operator's router. Then, and for a store at another private address, the worker says which address it was refused, and the operator allows it with `schwartz-worker network allow <address>`.
-  - A name server that the container engine put on such an address can be asked for names, and nothing else.
+  - If the node of the enrollment command is at a private address, that address becomes one, and `join` says so. The command looks the name up on the host, and lets the enrollment reach that one address and nothing else. Only if the machine is then enrolled does the address stay. Success there takes a certificate for the name and the node's signature, so a name that leads to the operator's router opens nothing.
+  - This holds only while the version that was installed by hand runs: another could lie about success. After an update, if the node moves to another address, or for a store at another private one, the worker says which address it was refused, and the operator allows it with `schwartz-worker network allow <address>`.
+  - A name server at such an address, of those that the host or the container engine uses, can be asked for names on port 53, and nothing else.
   - The command makes sure from inside that network that a forbidden address is refused, before each start of a container that uses it. If the guard does not start or a rule does not hold, the worker does not start, and says why.
+  - The worker does not outlive the guard: it runs in the guard's process namespace, so the kernel ends it with the guard, and the service starts both again.
   - What needs no network, such as putting the worker's data back, has none, and so does not depend on the guard.
   - A public address at home, the public internet and the exceptions stay reachable. On a Mac without the app there is no guard.
 - **Request bytes.** The worker builds every request in one function, from the model spec, the input and the ticket's seed and token limit, and records `requestDigest` over the exact bytes sent. That function lives in `packages/contracts`, so the coordinator rebuilds the same request at intake and requires the same digest (intake check 6). The check catches a worker that builds requests wrongly; a dishonest worker can still report the right digest.
@@ -552,7 +554,7 @@ v1 ships `eval` (single or scripted multi-turn chat completions) and `recheck` (
 
 ### 5.8 Updating a worker
 
-**Status:** Partly. Not built yet: on Linux an update still installs by its own `install.sh` on the host and replaces the command.
+**Status:** Built.
 
 **Hosting.** The node serves two static files: the signed update (§6.9) and its git bundle, which the owner published through the node's repository (§5.9). A worker never talks to the git server. With git's own protocol its git would have to parse what the node sends before there was anything to check a signature against; of a file it can check every byte first.
 
@@ -577,11 +579,11 @@ v1 ships `eval` (single or scripted multi-turn chat completions) and `recheck` (
 
 **On a Mac** the command checks the commit out, makes sure that every file on the disk is the one in the commit, and runs the update's `apps/worker/install.sh`, which writes a new command. That one takes the place of the old one after its trial.
 
-**From before.** A command from before this rule installs every update the way of a Mac. The first such update that it installs brings the command that stays; from then on no update replaces it. If its node is at a private address, the operator installs that version by hand instead and allows the address, since nothing that a machine from before knows on its host names it.
+**From before.** A Linux command from before this rule installs every update in the way of a Mac. The installer refuses to be run by one, so that no update can put a command in its place: that machine keeps the version it has until its operator installs by hand, which keeps its identity, settings and models.
 
 **Rolling back.** If the trial fails or takes too long, or the machine stops during it, the data directory is put back as it was, including files that the new version changed, added or deleted, and the old version goes on. Weights are left as they are: every file is named by its digest and checked against it before each load, so a changed one is never used, and one that is damaged or missing has to be downloaded or added again. The update is marked as failed and not tried again until the operator approves it or the owner signs a new one. If the build fails, nothing was touched, and it is marked the same way. A version that passed its trial is not rolled back; since the command looks for an update at every start in automatic mode, even a version that crashes at once is replaced by the owner's next one.
 
-**What an update must contain**, so that the version before it can install it: only plain files, no links or submodules; `apps/worker/host`; the worker's program at `apps/worker/src/main.ts`, which accepts `run --trial` and the other commands by which the installed command calls it; `apps/worker/image/runtimes.txt` and the pnpm lockfile; and, for Macs and for commands from before, `apps/worker/install.sh`, which writes the new command to the path in `SCHWARTZ_COMMAND` and changes nothing else that the installed version uses.
+**What an update must contain**, so that the version before it can install it: only plain files, no links or submodules; `apps/worker/host`; the worker's program at `apps/worker/src/main.ts`, which accepts `run --trial` and the other commands by which the installed command calls it; `apps/worker/image/runtimes.txt` and the pnpm lockfile; and, for Macs, `apps/worker/install.sh`, which writes the new command to the path in `SCHWARTZ_COMMAND` and changes nothing else that the installed version uses.
 
 ### 5.9 The node's repository
 
