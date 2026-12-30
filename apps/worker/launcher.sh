@@ -757,7 +757,11 @@ uninstall() {
     *) say "Deleted the worker. The machine's identity and its models are still in $place." ;;
   esac
   rm -f "${self:?}" "$service_log"
-  say "The code it was installed from is still in $root. Delete that directory if you do not need it."
+  # After an update it ran from a copy of its own, and nobody knows any more where the first one is.
+  case $root in
+    "$data"/*) say "The directory \`schwartz\` that you installed it from is still there. Delete it if you do not need it." ;;
+    *) say "The code it was installed from is still in $root. Delete that directory if you do not need it." ;;
+  esac
   [ "$engine" != docker ] ||
     say "Docker may also keep a cache of the build. \`docker builder prune\` deletes it, and that of all your other projects."
   exit 0

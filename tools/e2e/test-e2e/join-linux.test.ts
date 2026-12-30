@@ -356,7 +356,9 @@ describe("Linux on CPU", () => {
     )
     const [leave = ""] = await guideBlock("Pause, stop, leave")
     const leaving = `echo yes | ${leave}`
-    await ok(await logged("Leave", leaving, inMachine(leaving)))
+    const left = await ok(await logged("Leave", leaving, inMachine(leaving)))
+    // The version it ran from is gone, so it names the directory of the first installation.
+    expect(left.stderr()).toContain("The directory `schwartz`")
     expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
     expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
   }, 1_500_000)
