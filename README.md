@@ -6,30 +6,30 @@ To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md), with the lin
 
 ## Run a node
 
-A node is the coordinator, the verifier, Postgres, an S3-compatible store and a git repository with the code it runs. The coordinator serves the console, the workers' API and the repository over plain HTTP on one local port. An HTTPS proxy goes in front of it.
+A node is the coordinator, Postgres, an S3-compatible store and a git repository with the code it runs. The coordinator serves the console, the workers' API and the repository over plain HTTP on one local port. An HTTPS proxy goes in front of it.
 
 **`compose.yaml` in this repository is not for a node that is meant to last.** It keeps Postgres and the object store in memory (`tmpfs`), so all of it is lost whenever their containers are stopped or recreated. Such a node needs a named volume for each of the two.
 
 ### Settings
 
-The coordinator (`node services/coordinator/src/main.ts <command>`) and the verifier (`node services/verifier/src/main.ts run`) read these from the environment:
+The coordinator (`node services/coordinator/src/main.ts <command>`) reads these from the environment:
 
-| Setting | Used by | Meaning |
-|---|---|---|
-| `DATABASE_URL` | both | Postgres, `postgres://user:password@host/database` |
-| `S3_ENDPOINT` | both | The store, as these services reach it |
-| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | both | The bucket, which `migrate` creates if it is missing, and its credentials |
-| `S3_PUBLIC_ENDPOINT` | coordinator | The store as workers reach it. Default: `S3_ENDPOINT`. Must be https, except on localhost. |
-| `COORDINATOR_KEY_FILE` | coordinator | The node's signing key, which `keygen` creates. Back it up: it is the node's identity. |
-| `ORIGIN` | coordinator | The console's address, such as `https://node.example.org`. Passkeys are bound to its host name, so changing that locks everyone out. Default: `http://localhost:<PORT>`. Must be https, except on `localhost`. |
-| `PUBLIC_URL` | coordinator | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
-| `TRUSTED_PROXY` | coordinator | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
-| `CONSOLE_DIR` | coordinator | The console's build, `apps/console/dist`. Without it only the API is served. |
-| `RELEASE_KEY` | coordinator | The public half of your release key, `releaseKey` in what `keygen` prints: [Worker updates](#worker-updates). The node offers only releases signed with it, and gives it to new workers. Without it, it does neither. |
-| `REPOSITORY_DIR` | coordinator | The node's git repository, which `repository create` makes: [The node's code](#the-nodes-code). Needs git on the node. Without it the node hosts no code and offers its workers no updates. |
-| `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
-| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
-| `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
+| Setting | Meaning |
+|---|---|
+| `DATABASE_URL` | Postgres, `postgres://user:password@host/database` |
+| `S3_ENDPOINT` | The store, as the coordinator reaches it |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | The bucket, which `migrate` creates if it is missing, and its credentials |
+| `S3_PUBLIC_ENDPOINT` | The store as workers reach it. Default: `S3_ENDPOINT`. Must be https, except on localhost. |
+| `COORDINATOR_KEY_FILE` | The node's signing key, which `keygen` creates. Back it up: it is the node's identity. |
+| `ORIGIN` | The console's address, such as `https://node.example.org`. Passkeys are bound to its host name, so changing that locks everyone out. Default: `http://localhost:<PORT>`. Must be https, except on `localhost`. |
+| `PUBLIC_URL` | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
+| `TRUSTED_PROXY` | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
+| `CONSOLE_DIR` | The console's build, `apps/console/dist`. Without it only the API is served. |
+| `RELEASE_KEY` | The public half of your release key, `releaseKey` in what `keygen` prints: [Worker updates](#worker-updates). The node offers only releases signed with it, and gives it to new workers. Without it, it does neither. |
+| `REPOSITORY_DIR` | The node's git repository, which `repository create` makes: [The node's code](#the-nodes-code). Needs git on the node. Without it the node hosts no code and offers its workers no updates. |
+| `HOST`, `PORT` | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
+| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it failed (600), which is also the first pause of a machine that keeps failing |
+| `ALLOW_HTTP` | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
 
 ### First start
 
@@ -76,7 +76,7 @@ node services/coordinator/src/main.ts job show <jobId>                          
 - **A build** is one platform's runtime. `runtime add-supported` registers every llama.cpp build that `install.sh` can install. For any other, `schwartz-worker doctor` prints its digest. A model runs on every build registered for its family, so a new platform or runtime version takes one `runtime add` and changes no model.
 - **A model spec** says what the model is: `kind`, `name`, `weightsDigests`, `runtimeFamily`, `chatTemplateDigest`, `sampling`, `systemPrompt` and `contextSize`, the smallest context the runtime must provide. `schwartz-worker inspect <file.gguf>` prints the digests.
 - **Its sources** are a separate file, `[{"digest": "...", "size": 123, "url": "https://..."}]`, with at most one entry per weights file. To move a download, run `model add` again with the same spec and new sources: the model keeps its digest, and idle workers pick up the address within about 10 minutes, busy ones once they have no job. Without `--sources` the ones it has stay.
-- **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it.
+- **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it. A job file holds no expected answers: the node does not grade, so keep them, and grade what comes back, yourself.
 - If no worker can take a new job, `job add` warns and says why. The console's Jobs page and `job show` say the same for as long as it waits.
 
 ### The node's code
@@ -87,7 +87,7 @@ A node keeps its code itself, in one git repository, and hosts it at `<ORIGIN>/s
 
 **No host is trusted for code**, neither the node, GitHub nor a mirror. They only carry it. What you trust is your own copy, on your own computer, with code that you have accepted. Where that first copy came from is your decision and rests on your own review, not on the site. Whatever you fetch later, from anywhere, compare by its **full** commit id with one that you learned elsewhere, or read what changed, before you run any of it. `pnpm install` runs it too.
 
-**A node that runs a version from before this feature** gets a repository like this. First make the [release key](#worker-updates) on your own computer. In your copy there, with the version checked out that the node should run, `git rev-parse HEAD` prints its full commit id. Below, put it in place of `FULL_COMMIT_ID`, and the public key in place of `PUBLIC_KEY`. Back up Postgres, and stop `serve` and the verifier. Then on the node, in the checkout it runs from, with the node's settings in the shell's environment:
+**A node that runs a version from before this feature** gets a repository like this. First make the [release key](#worker-updates) on your own computer. In your copy there, with the version checked out that the node should run, `git rev-parse HEAD` prints its full commit id. Below, put it in place of `FULL_COMMIT_ID`, and the public key in place of `PUBLIC_KEY`. Back up Postgres, and stop `serve`. Then on the node, in the checkout it runs from, with the node's settings in the shell's environment:
 
 ```sh
 export RELEASE_KEY=PUBLIC_KEY REPOSITORY_DIR="$HOME/schwartz.git" &&
@@ -102,7 +102,7 @@ node services/coordinator/src/main.ts repository create . &&
 node services/coordinator/src/main.ts repository token
 ```
 
-It does not matter whom `origin` belongs to: git gives you the commit with that id, or everything stops there. `REPOSITORY_DIR` is outside the checkout. Add it and `RELEASE_KEY` to the settings of `serve`, then start both services again. If `create` says that the checkout has only part of the history, run `git fetch --unshallow origin` and repeat it.
+It does not matter whom `origin` belongs to: git gives you the commit with that id, or everything stops there. `REPOSITORY_DIR` is outside the checkout. Add it and `RELEASE_KEY` to the settings of `serve`, then start it again. If `create` says that the checkout has only part of the history, run `git fetch --unshallow origin` and repeat it.
 
 - **`repository create <from>`** copies what is checked out in the clone you name, with its history and no other branch, and calls it `main`. Instead of `.` it takes the address of a repository, but then you trust its host for what it sends: compare the `commit` it prints with your own copy. `REPOSITORY_DIR` cannot be a mounted volume itself: name a directory inside it.
 - **`repository token`** prints the push token, once. Keep it in your password manager. Making another ends this one, and `repository revoke` ends it without a new one. Whoever has it can add code to `main`, but neither rewrite it nor make a worker run anything, nor choose what a clone gets.
@@ -181,7 +181,7 @@ Workers ask every 10 minutes. Nothing has to be copied to the node or restarted 
 
 If Postgres and the object store run from this repository's `compose.yaml`, [everything in them is in memory](#run-a-node), and a `docker compose up` after its image lines changed recreates both containers, which loses all of it. Copy both to named volumes before you run it.
 
-Back up Postgres and `REPOSITORY_DIR` first. In your own copy, with the new version checked out, `git push node HEAD:main` sends it and `git rev-parse HEAD` prints its full commit id. Stop `serve` and the verifier. Then, in the checkout that the node runs from, with the node's settings in the shell's environment, put that id in place of `FULL_COMMIT_ID`. Never check out `main` itself: someone else may have added to it. A node from before it had a repository does [this](#the-nodes-code) instead, once.
+Back up Postgres and `REPOSITORY_DIR` first. In your own copy, with the new version checked out, `git push node HEAD:main` sends it and `git rev-parse HEAD` prints its full commit id. Stop `serve`. Then, in the checkout that the node runs from, with the node's settings in the shell's environment, put that id in place of `FULL_COMMIT_ID`. Never check out `main` itself: someone else may have added to it. A node from before it had a repository does [this](#the-nodes-code) instead, once.
 
 ```sh
 git fetch "$REPOSITORY_DIR" main &&
@@ -193,7 +193,11 @@ pnpm --filter @schwartz/console build &&
 node services/coordinator/src/main.ts migrate
 ```
 
-Start both again. After the update that moved the token limit to the job (`/v2/worker`):
+Start `serve` again.
+
+After the update that took grading out of the node: stop the verifier for good and remove its service, before `migrate`. Take `scorer` out of every item in your job files, or `job add` refuses them. Jobs, results and receipts stay, and so do old grades and expected answers in Postgres, which nothing reads any more.
+
+After the update that moved the token limit to the job (`/v2/worker`):
 
 - `migrate` keeps every ticket, result, receipt, grade, log entry and usage record as it was. It cancels tickets that were running and marks unfinished jobs `abandoned`: their model specs are in the old format, and can neither run nor be queued again.
 - Take `runtimeBuilds`, `weightsSources` and `maxTokens` out of each model spec, put the sources in a file of their own, and add the model again. Two old specs that differed only in those fields are now one model. Put `maxTokens` in the job files, use the new model digest and a new `requesterReference`, and add the jobs again.
@@ -252,10 +256,10 @@ pnpm fix          # apply formatting, lint fixes and import sorting
 | `pnpm boundaries` | Workspace dependency rules derived from the spec (`tools/boundaries.mjs`) |
 | `pnpm typecheck` | TypeScript 7, strict, per project (Nx-cached) |
 | `pnpm test` | Vitest per project (Nx-cached) |
-| `pnpm e2e` | Tests in `test-e2e/`. `tools/e2e` starts and removes its own compose stack (project `e2e`, ports 55433 and 58083; override with `SCHWARTZ_STACK`, `SCHWARTZ_PG_PORT`, `SCHWARTZ_S3_PORT`) and runs the real coordinator, verifier and worker (browser tests need Chromium: set `CHROMIUM`, or `playwright-core install chromium`; `join-linux` needs Docker and network, and `join-macos` runs only on a Mac); other projects' e2e tests need `docker compose up -d --wait` first |
+| `pnpm e2e` | Tests in `test-e2e/`. `tools/e2e` starts and removes its own compose stack (project `e2e`, ports 55433 and 58083; override with `SCHWARTZ_STACK`, `SCHWARTZ_PG_PORT`, `SCHWARTZ_S3_PORT`) and runs the real coordinator and worker (browser tests need Chromium: set `CHROMIUM`, or `playwright-core install chromium`; `join-linux` needs Docker and network, and `join-macos` runs only on a Mac); other projects' e2e tests need `docker compose up -d --wait` first |
 | `pnpm smoke <model.gguf>` | The first real run (needs `RUNTIME_DIR` and `SCHWARTZ_ALLOW_MODEL_RUN=1`; refuses while any llama-server, oMLX server or `main.ts run` process is running). Crashes the worker after 2 of 6 executions and requires the restart to keep its ticket |
 | `REVIEW_DIR=/tmp/review pnpm e2e` | Also records, for judging a change by looking: `videos.html`, `traces/`, `screenshots.html`, `transcript/join-transcript.md` (and `logs/` for failed tests). Needs Playwright's ffmpeg (`playwright-core install ffmpeg`); without it the video is skipped with a message. `REVIEW_DIR=/tmp/review pnpm demo` adds `demo.md`. CI uploads these |
-| `pnpm demo` | One job through the same harness; prints the receipt, grades and usage record |
+| `pnpm demo` | One job through the same harness; prints the receipt and usage record |
 
 ## Layout
 

@@ -1,6 +1,7 @@
 /** Checking a ticket, running it, and sealing the result (SPEC §4.6, §5.6). */
 import {
   type Assignment,
+  BLAMELESS,
   buildRequest,
   decodeCanonical,
   digestBytes,
@@ -86,7 +87,7 @@ export const fetchInputs = (coordinator: Coordinator, { ticket, inputs }: Assign
       ).pipe(
         Effect.mapError(
           // Not why: the node must not learn from us what is at an address it named (SPEC §5.2).
-          () => new Refuse({ reason: "could not fetch an input" }),
+          () => new Refuse({ reason: BLAMELESS.input }),
         ),
         Effect.filterOrFail(
           (bytes) => digestBytes(bytes) === digest,

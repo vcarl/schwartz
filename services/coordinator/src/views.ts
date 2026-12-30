@@ -1,6 +1,6 @@
 /**
  * What the console shows. Every query names its columns: an operator never sees a job's purpose,
- * scorers, a supplier account or a usage record (SPEC §3.10, §6.7).
+ * a supplier account or a usage record (SPEC §3.10, §6.7).
  */
 import { PgClient } from "@effect/sql-pg"
 import {
@@ -25,7 +25,7 @@ import { JobState, StoredTicket, TicketState } from "@schwartz/db-schema"
 import { type Cause, Context, Effect, Layer, Queue, Schedule, Schema, Stream } from "effect"
 import { SqlClient } from "effect/sql"
 import { liveSessions, sessionSha } from "./access.ts"
-import { reasonsFor } from "./matching.ts"
+import { pausesOf, reasonsFor } from "./matching.ts"
 import { iso, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -76,6 +76,7 @@ export const workers = Effect.gen(function* () {
     ) ended
     WHERE ${yield* visible}
     ORDER BY w.revoked_at IS NOT NULL, o.handle, w.id`)
+  const pauses = yield* pausesOf(null)
   const digests = rows.flatMap((r) => [
     ...(r.advertisement?.modelSpecs ?? []),
     ...(r.ticket === null ? [] : [r.ticket.modelSpecDigest]),
@@ -98,6 +99,7 @@ export const workers = Effect.gen(function* () {
       lastSeenAt: time(r.lastSeenAt),
       drainedAt: time(r.drainedAt),
       drainedBy: r.drainedBy,
+      pauses: pauses.flatMap((p) => (p.workerId === enrollment.workerId ? [p.pause] : [])),
       revokedAt: time(r.revokedAt),
       advertisement:
         ad === null
@@ -213,7 +215,10 @@ export const jobs = Effect.gen(function* () {
       (SELECT count(*) FROM job_items i WHERE i.job_id = j.id)::integer * j.samples AS executions
     FROM jobs j JOIN model_specs m ON m.digest = j.model_spec_digest
     ORDER BY j.queued_at DESC, j.id LIMIT ${NEWEST}`)
-  const reasons = yield* reasonsFor(rows.map((r) => r.jobId))
+  const reasons = yield* reasonsFor(
+    rows.map((r) => r.jobId),
+    true,
+  )
   return rows.map(
     ({ modelSpecDigest: digest, modelName: name, queuedAt, ...job }): JobSummary => ({
       ...job,

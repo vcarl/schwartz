@@ -277,26 +277,26 @@ describe("request building (SPEC §5.6)", () => {
       expect(buildRequest(fakeModelSpec, input, other).digest).not.toBe(d)
   })
 
-  it.effect("fixtures decode, and the fake runtime gets one item right and one wrong", () =>
+  it.effect("fixtures decode, and the fake runtime answers as they say", () =>
     Effect.gen(function* () {
       yield* decodeStrict(JobFile)(fakeJobFile)
-      const right = fakeJobFile.items.map(
+      const outputs = fakeJobFile.items.map(
         (i) =>
           fakeCompletion(buildRequest(fakeModelSpec, i.input, { seed: 1, maxTokens: 64 }).bytes)
-            .output === (i.scorer.kind === "exact-match" ? i.scorer.expected : undefined),
+            .output,
       )
-      expect(right).toEqual([true, false])
+      expect(outputs).toEqual(["tangerine", "I do not know"])
     }),
   )
 })
 
-it("the worker API never mentions scorers, expected answers or purpose (SPEC §3.5, §6.7)", () => {
+it("the worker API never mentions purpose, requester or supplier (SPEC §6.7)", () => {
   const names = new Set<string>()
   JSON.stringify(OpenApi.fromApi(SchwartzApi), (key, value) => {
     names.add(key)
     return value
   })
   expect(names).toContain("modelSpec")
-  for (const secret of ["scorer", "expected", "purpose", "supplierAccount", "requesterReference"])
+  for (const secret of ["purpose", "supplierAccount", "requesterReference"])
     expect(names).not.toContain(secret)
 })

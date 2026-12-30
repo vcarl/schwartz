@@ -112,3 +112,25 @@ export const RuntimeRef = Schema.Struct({
   artifactDigest: Digest,
 })
 export type RuntimeRef = typeof RuntimeRef.Type
+
+/**
+ * A worker whose last `failures` tickets for this model spec all failed gets no more for it before
+ * `until` (SPEC §4.6).
+ */
+export const Pause = Schema.Struct({
+  model: Schema.Struct({ digest: Digest, name: Label(128) }),
+  failures: PositiveInt,
+  until: Timestamp,
+})
+export type Pause = typeof Pause.Type
+
+/**
+ * Reasons for which a worker releases a ticket through no fault of its own: they pause it for the job,
+ * but do not count for `Pause`, nor among the job's attempts (SPEC §4.6). A worker that lies about them
+ * gains no more than its operator can have with Resume, and costs the job time but no attempt.
+ */
+export const BLAMELESS = {
+  input: "could not fetch an input",
+  upload: "could not upload the result",
+  stopping: "worker shutting down",
+} as const

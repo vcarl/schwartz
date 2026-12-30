@@ -66,6 +66,9 @@ call() {
   # writes only to its volume.
   extra=$gpus
   [ "$access" = rw ] || extra=''
+  # As Podman has it by default. Without cgroups v2 its users could not start with a limit of ours.
+  # No memory limit: it would stop large models (SPEC §5.6).
+  [ "$engine" = podman ] || extra="$extra --pids-limit 2048"
   [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name"
   $how "$engine" run --rm --init --interactive $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
@@ -316,7 +319,8 @@ install_update() {
   if [ -n "$(get approved)" ] || [ "$(get mode)" != "$mode" ]; then exec "$self" run; fi
 }
 
-# Deletes every version but the new one, the one before it, and the one the operator read last.
+# Deletes every version but the new one, the one before it, and the one the operator read last. Of
+# images, only what has the label of the worker's Dockerfile, or the tag of a deleted version.
 clean() {
   last_shown=$(get shown)
   for each in "$versions"/*; do
@@ -327,6 +331,18 @@ clean() {
     [ -z "$engine" ] || "$engine" image rm "schwartz-worker:$(short "$old")" > /dev/null 2>&1 || true
     rm -rf "${versions:?}/${old:?}"
   done
+  [ -n "$engine" ] || return 0
+  # The first version has no directory. Podman puts localhost/ before the name.
+  "$engine" image ls --filter label=schwartz-worker --format '{{.Repository}}:{{.Tag}}' |
+    while read -r each; do
+      case ${each#localhost/} in
+        "$image" | "$image:latest" | "schwartz-worker:$(short "$id")") ;;
+        "schwartz-worker:$(short "${last_shown:-none}")") ;;
+        schwartz-worker:*) "$engine" image rm "$each" > /dev/null 2>&1 || true ;;
+      esac
+    done
+  # Untagged ones: build stages, and what an installation by hand replaced.
+  "$engine" image prune --force --filter label=schwartz-worker > /dev/null 2>&1 || true
 }
 
 # Finishes what an earlier start began: a trial that this version passed, or one that was cut short.
@@ -375,6 +391,44 @@ in_update() {
   GIT_ALTERNATE_OBJECT_DIRECTORIES=${repo:+$repo/objects} git_ --git-dir="$next/repo.git" "$@"
 }
 
+# What neither the build of the worker nor its program uses. Whatever is not named here is shown first.
+elsewhere='.github apps/console apps/site docs packages/artifact-store packages/contracts/test
+packages/db-schema packages/worker-core/test services tools'
+
+difference() { # <option or path>...
+  in_update diff --no-color --no-ext-diff --no-textconv --no-renames "$@"
+}
+
+# What can run here, then the rest. Every change is in one of the three.
+in_order() {
+  echo "==== WHAT CAN RUN ON THIS MACHINE ===="
+  echo
+  set -- .
+  for each in $elsewhere; do set -- "$@" ":(exclude)$each"; done
+  difference --text "$old" update -- "$@" || return 1
+  # pnpm reads the first two in every package, and may run what they name. In other letters than plain
+  # ASCII a disk may take a name for one of them: a Mac opens U+212A as a k.
+  set --
+  for each in $elsewhere; do
+    set -- "$@" ":(glob,icase)$each/**/package.*" ":(glob,icase)$each/**/.*" \
+      ":(glob,icase)$each/**/*[! -~]*" ":(glob,icase)$each/**/*[! -~]*/**"
+  done
+  difference --text "$old" update -- "$@" || return 1
+  echo
+  echo "==== THE REST ===="
+  echo "In directories that the worker does not use, unless something above, or in the version that runs now, makes it use them:"
+  # shellcheck disable=SC2086 # it is a list
+  echo $elsewhere
+  echo
+  # shellcheck disable=SC2086 # it is a list
+  set -- $elsewhere
+  for each in $elsewhere; do
+    set -- "$@" ":(exclude,glob,icase)$each/**/package.*" ":(exclude,glob,icase)$each/**/.*" \
+      ":(exclude,glob,icase)$each/**/*[! -~]*" ":(exclude,glob,icase)$each/**/*[! -~]*/**"
+  done
+  difference --text "$old" update -- "$@"
+}
+
 # Everything the update changes. Fails if git cannot show all of it.
 changes() {
   echo "Update $id"
@@ -396,9 +450,9 @@ changes() {
   echo
   in_update log --no-color --no-show-signature --date=short --format='%h %ad %an: %s' "$range" &&
     echo &&
-    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --stat=400 "$old" update &&
+    difference --stat=400 "$old" update &&
     echo &&
-    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --text "$old" update
+    in_order
 }
 
 show() {

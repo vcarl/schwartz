@@ -110,7 +110,7 @@ export const DigestList = (max: number) =>
 export const Requester = Schema.Literal("owner")
 
 export const AttestationTier = Schema.Literals(["apple", "none"])
-/** Rechecks are out of scope until they have a verifier; `eval` is the only workload yet. */
+/** Rechecks are out of scope until something compares them; `eval` is the only workload yet. */
 export const Workload = Schema.Literal("eval")
 export const Platform = Schema.Literals(["macos", "linux"])
 

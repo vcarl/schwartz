@@ -247,7 +247,6 @@ describe("Linux on CPU", () => {
     expect(service.stderr()).toContain("schwartz-worker run")
 
     // Run unattended: what the service manager does, and starts again after a kill.
-    s.startVerifier()
     const serve = () => inMachine("schwartz-worker run")
     let worker = serve()
     const addJob = async (n: number) =>

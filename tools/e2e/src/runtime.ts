@@ -12,18 +12,3 @@ export const processesMatching = async (needle: string): Promise<Array<string>> 
     .filter((line) => line.includes(needle) && !line.includes("ps -axo"))
     .map((line) => line.trim())
 }
-
-/** One verifier's sandbox containers still present, running or not (SPEC §5.2). Others may be grading. */
-export const sandboxContainers = async (
-  verifierPid: number | undefined,
-): Promise<Array<string>> => {
-  const { stdout } = await run("docker", [
-    "ps",
-    "-a",
-    "--filter",
-    `name=schwartz-scorer-${verifierPid}-`,
-    "--format",
-    "{{.Names}}",
-  ])
-  return stdout.split("\n").filter((n) => n !== "")
-}

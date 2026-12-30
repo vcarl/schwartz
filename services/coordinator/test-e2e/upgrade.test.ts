@@ -12,6 +12,7 @@ import { layerDatabase, migrate } from "@schwartz/db-schema"
 import { makeTestDatabase } from "@schwartz/db-schema/testing"
 import { seedOldNode } from "@schwartz/db-schema/testing-old-node"
 import { ConfigProvider, Effect, Layer, Logger } from "effect"
+import { SqlClient } from "effect/sql"
 import { logCoordinatorKey } from "../src/log.ts"
 import { CoordinatorKey, iso, Settings } from "../src/node.ts"
 import {
@@ -95,9 +96,14 @@ it.live("history stays readable, old jobs say what to do, and the same worker ge
         ["old-abandoned", ["abandoned", why]],
       ]),
     )
-    const shown = yield* showJob(old.jobs.accepted)
-    expect(shown.receipts).toEqual([old.receipt])
-    expect(shown.grades).toHaveLength(4)
+    // Its grades stay in the database, but the node no longer shows any (SPEC §3.5).
+    expect(yield* showJob(old.jobs.accepted)).toEqual({
+      jobId: old.jobs.accepted,
+      state: "accepted",
+      attempts: 1,
+      reason: null,
+      receipts: [old.receipt],
+    })
     expect(yield* usageOf(old.jobs.leased)).toMatchObject([{ outcome: "cancelled" }])
 
     // Nothing can put an old job back in the queue, where it would stay forever.
@@ -110,6 +116,13 @@ it.live("history stays readable, old jobs say what to do, and the same worker ge
     const { modelSpecDigest } = yield* addModel(file(fakeModelSpec))
     const { jobId } = yield* addJob(file({ ...fakeJobFile, requesterReference: "new" }))
     expect((yield* showJob(jobId)).reason).toBe("no worker holds this model")
+    // The node keeps no answers, and a job that was queued with some still runs.
+    const sql = yield* SqlClient.SqlClient
+    expect(yield* sql`SELECT DISTINCT scorer FROM job_items WHERE job_id = ${jobId}`).toEqual([
+      { scorer: {} },
+    ])
+    yield* sql`UPDATE job_items SET scorer = '{"kind":"exact-match","expected":"4"}'
+      WHERE job_id = ${jobId}`
     const [worker] = old.workers
     const ad = signObject(worker.pair, {
       kind: "advertisement",
