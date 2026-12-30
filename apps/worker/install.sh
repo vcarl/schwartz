@@ -20,6 +20,8 @@ fail() {
   exit 1
 }
 
+odd=$(grep -vE '^(#.*|base https://[^ ]+|[a-z0-9.-]+ [^ ]+ [0-9a-f]{64})$' "$table") && fail "$table has a line that is none of its own: $odd"
+
 # What the owner's line ends with. A line may arrive cut off, wrapped or changed, so whatever is not
 # exactly a key or the name of a build stops here, before anything is done.
 key='' asked=''

@@ -139,6 +139,15 @@ describe("install.sh", () => {
     await expect(it.pin()).rejects.toThrow()
   })
 
+  it("refuses a list of builds with a line that it does not know", async () => {
+    const it = await machine("Linux", docker)
+    await appendFile(join(it.root, "apps/worker/image/runtimes.txt"), "[exited with code 0]\n")
+    const { code, out } = await it.install(keyed)
+    expect(code).toBe(1)
+    expect(out).toContain("[exited with code 0]")
+    expect(await it.calls()).toBe("")
+  })
+
   it("takes a build's name beside the key", async () => {
     const it = await machine("Linux", docker)
     for (const args of [`cpu-arm64 ${keyed}`, `${keyed} cpu-arm64`]) {
