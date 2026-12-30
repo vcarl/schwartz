@@ -83,13 +83,15 @@ export const pick = <O extends { readonly digest: string; readonly name: string 
   return one
 }
 
+type Build = Pick<RuntimeRef, "family" | "version" | "backend" | "artifactDigest">
+
 /**
- * What the owner has to run when the node offers a build nothing. The node does not say whether it
- * does not know the build or has no model for it, so neither do we. The digest is for one platform; the
- * first command covers all that this version supports (SPEC §4.5).
+ * What to tell the owner when the node offers a build nothing. The node does not say whether it does
+ * not know the build or has no model for it, so neither do we. No command with values from here: an
+ * owner should run nothing that comes from an operator's machine (SPEC §5.6).
  */
-export const nothingOffered = (runtime: Pick<RuntimeRef, "family" | "artifactDigest">): string =>
-  `this on the node: \`node services/coordinator/src/main.ts runtime add ${runtime.family} ${runtime.artifactDigest}\`. If that changes nothing here, the node has no ${runtime.family} model yet, and needs \`model add\``
+export const nothingOffered = (build: Build): string =>
+  `that this machine has the build ${build.family} ${build.version}, ${build.backend}, digest ${build.artifactDigest}. Either their node does not know it, and \`runtime add-supported\` there adds every build this worker comes with, or it has no ${build.family} model yet`
 
 /**
  * Each chosen model that cannot get work on this machine, and why (SPEC §5.6). `offered` holds the
@@ -97,7 +99,7 @@ export const nothingOffered = (runtime: Pick<RuntimeRef, "family" | "artifactDig
  */
 export const idleModels = (
   home: string,
-  runtime: Pick<RuntimeRef, "family" | "artifactDigest">,
+  runtime: Build,
   offered: ReadonlySet<string>,
   advertised: ReadonlyArray<string> | null = null,
 ): ReadonlyArray<string> => {
@@ -112,7 +114,7 @@ export const idleModels = (
     if (spec.runtimeFamily !== runtime.family)
       return `it needs the runtime ${spec.runtimeFamily}, and this machine has ${runtime.family}`
     if (offered.size === 0)
-      return `the node offers nothing for this machine. Ask its owner to run ${nothingOffered(runtime)}`
+      return `the node offers nothing for this machine. Tell its owner ${nothingOffered(runtime)}`
     if (!offered.has(digest))
       return "the node does not offer it: see `schwartz-worker model list` for those it does"
     if (advertised?.includes(digest)) return undefined

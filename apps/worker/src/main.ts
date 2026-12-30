@@ -335,7 +335,7 @@ const chooseModels = (wanted: ReadonlyArray<string>, asking = false) =>
       onDisk: mine.has(offer.digest) && !offer.modelSpec.weightsDigests.some((w) => missing.has(w)),
     }))
     if (models.length === 0)
-      say(`The node offers this machine no model. Ask its owner to run ${nothingOffered(ref)}`)
+      say(`The node offers this machine no model. Tell its owner ${nothingOffered(ref)}`)
     if (!asking)
       for (const m of models)
         say(

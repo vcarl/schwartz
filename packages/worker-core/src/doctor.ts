@@ -392,7 +392,7 @@ const checkEnrollment = Effect.fnUntraced(function* (
           name,
           status: "warning",
           detail: `${enrolled}, but the node offers nothing for this machine`,
-          fix: `ask the node's owner to run ${nothingOffered(ref)}`,
+          fix: `tell the node's owner ${nothingOffered(ref)}`,
         },
     ...idleModels(home, ref, offered).map(
       (detail): Check => ({
