@@ -11,7 +11,7 @@ const reason = (e: { readonly reason?: unknown }) => String(e.reason)
 /** What happened to a machine that no longer waits, and what to do (SPEC §4.3). */
 export const ENDED: Record<string, string> = {
   expired:
-    "Nobody confirmed this machine in time, so it was not added. Press Add machine for a new command.",
+    "Nobody confirmed this machine in time, so it was not added. Run `schwartz-worker join` again, and press Add machine for a new command.",
   discarded:
     "This machine was discarded and not added. Press Add machine if you want to add it again.",
   "token-reused":
@@ -148,6 +148,22 @@ export const ticketsByOutcome = (rows: ReadonlyArray<UsageSummary>): Array<[stri
   const sums = new Map<string, number>()
   for (const r of rows) sums.set(r.outcome, (sums.get(r.outcome) ?? 0) + r.tickets)
   return [...sums]
+}
+
+/** How long a token is good (SPEC §4.3). */
+const PAIRING_MS = 600_000
+
+/**
+ * Whether the page still shows a command: not after its time, nor once a machine asked to join since it
+ * was made. That was this command, unless an older one was still good; then a new one is a press away.
+ */
+export const commandUsable = (
+  command: { readonly expiresAt: string },
+  machines: ReadonlyArray<{ readonly requestedAt: string }>,
+  now: number,
+): boolean => {
+  const until = Date.parse(command.expiresAt)
+  return until > now && !machines.some((m) => Date.parse(m.requestedAt) >= until - PAIRING_MS)
 }
 
 /** An operator may not resume a worker that someone else, the owner, drained. */

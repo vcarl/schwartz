@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
   ago,
   canResume,
+  commandUsable,
   describeError,
   inviteFromHash,
   isUnauthorized,
@@ -94,6 +95,14 @@ describe("logic", () => {
     expect(
       msUntilNextExpiry([row("2026-12-27T11:00:00.000Z", "2026-12-27T11:01:00.000Z")], now),
     ).toBeNull()
+  })
+  it("shows a command until a machine used it or its time is over", () => {
+    const command = { expiresAt: "2026-12-27T12:10:00.000Z" }
+    const earlier = { requestedAt: "2026-12-27T11:59:00.000Z" }
+    const since = { requestedAt: "2026-12-27T12:00:30.000Z" }
+    expect(commandUsable(command, [earlier], now + 60_000)).toBe(true)
+    expect(commandUsable(command, [earlier, since], now + 60_000)).toBe(false)
+    expect(commandUsable(command, [], now + 600_000)).toBe(false)
   })
   it("sums tickets per outcome", () => {
     const row = (outcome: string, tickets: number) => ({ outcome, tickets }) as never

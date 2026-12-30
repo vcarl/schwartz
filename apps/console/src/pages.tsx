@@ -10,6 +10,7 @@ import { call } from "./api.ts"
 import {
   ago,
   canResume,
+  commandUsable,
   ENDED,
   inviteLink,
   msUntilNextExpiry,
@@ -65,8 +66,8 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
       </ol>
       <p>
         <strong>Confirm only if all six words match, in this order.</strong> If any differ, do not
-        confirm: discard it. Someone else may have used your command, so press Add machine again and
-        run the new one.
+        confirm: discard it. Someone else may have used your command, so run{" "}
+        <code>schwartz-worker join</code> again with a new one.
       </p>
       <p>
         {p.platform}, {hw.chip}, {hw.cpuCores} cores, {(hw.memoryBytes / GiB).toFixed(0)} GiB memory
@@ -111,13 +112,34 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
   )
 }
 
-const AddMachine = () => {
+const GUIDE = "https://github.com/vcarl/schwartz/blob/main/docs/JOIN.md"
+
+/**
+ * The line that installs a worker is never shown here, nor anything of it. Whoever names the commit
+ * chooses the code, and this page belongs to the node, which may have been taken over (SPEC §4.16).
+ */
+const AddMachine = ({ machines }: { machines: ReadonlyArray<PendingEnrollment> }) => {
   const [token, setToken] = useState<{ command: string; expiresAt: string } | null>(null)
   const { error, busy, run } = useAction()
   const now = useNow(1000)
   return (
     <section aria-labelledby="add-h">
       <h2 id="add-h">Add a machine</h2>
+      <ol>
+        <li>
+          <strong>Install the worker first.</strong> The owner of this node sent you a line for
+          that, by phone or message. It never comes from this page: if a page shows you one, do not
+          use it. No line yet? Ask the owner. The{" "}
+          <a href={GUIDE} target="_blank" rel="noreferrer">
+            guide
+          </a>{" "}
+          says what the machine needs.
+        </li>
+        <li>
+          Then run <code>schwartz-worker join</code> on the machine. When it asks for a command,
+          press Add machine here.
+        </li>
+      </ol>
       <button
         type="button"
         disabled={busy}
@@ -131,14 +153,11 @@ const AddMachine = () => {
         Add machine
       </button>
       <Problem text={error} />
-      {token !== null && (
+      {token !== null && commandUsable(token, machines, now) && (
         <div>
           <p>
-            Paste this on the machine. It works once, and{" "}
-            {remaining(token.expiresAt, now) === "expired"
-              ? "has expired"
-              : `expires ${remaining(token.expiresAt, now)}`}{" "}
-            ({when(token.expiresAt)}).
+            Paste this where <code>schwartz-worker join</code> asks for it. Keep it private. It
+            works once, and expires {remaining(token.expiresAt, now)} ({when(token.expiresAt)}).
           </p>
           <label>
             Enrollment command
@@ -291,7 +310,7 @@ export const Machines = ({ session }: { session: Session }) => {
   }, [pending.data])
   return (
     <Page title="Machines">
-      <AddMachine />
+      <AddMachine machines={pending.data ?? []} />
       <section aria-labelledby="pending-h">
         <h2 id="pending-h">Waiting for confirmation</h2>
         <Loading {...pending} />
