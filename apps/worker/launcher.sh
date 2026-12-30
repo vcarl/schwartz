@@ -732,21 +732,20 @@ uninstall() {
   if [ -n "$engine" ]; then
     runs=$("$engine" ps -q --filter volume=schwartz-worker)
   else
-    runs=$(pgrep -f "$root/apps/worker/src/main.ts run" || true)
+    # The lock that the worker holds on its data. A Mac has this program.
+    runs=''
+    [ ! -d "$data/home" ] ||
+      case $(sqlite3 "$data/home/lock" 'BEGIN EXCLUSIVE' 2>&1) in *locked*) runs=yes ;; esac
   fi
   [ -z "$runs" ] || fail "The worker still runs, so nothing more was deleted. Stop it, then run this again."
   if [ -z "$engine" ]; then place="$data/home"; else place="the $engine volume schwartz-worker"; fi
   printf 'Also delete the identity of this machine and its models? Say yes if it leaves the node for good, and revoke it in the console too. Otherwise they stay in %s, and installing again brings the machine back. [yes/No] ' "$place" >&2
   IFS= read -r answer || answer=''
   if [ -n "$engine" ]; then
-    bases=$(cat "$root/apps/worker/Dockerfile" "$versions"/*/src/apps/worker/Dockerfile 2> /dev/null |
-      sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\).*/\1/p' | sort -u)
     for each in $(our_images); do "$engine" image rm "$each" > /dev/null || true; done
     # What the steps of the build left behind, untagged. The label alone would also find an image that
     # someone built on top of ours and named.
     "$engine" image prune --force --filter label=schwartz-worker > /dev/null 2>&1 || true
-    # What they were built on, unless something else uses it.
-    for each in $bases; do "$engine" image rm "$each" > /dev/null 2>&1 || true; done
     [ -z "$(our_images)" ] || fail "Some images could not be deleted; the lines above say why. Then run this again."
   fi
   rm -rf "${versions:?}" "${data:?}/runtimes"
@@ -765,8 +764,8 @@ uninstall() {
     "$data"/*) say "The directory \`schwartz\` that you installed it from is still there. Delete it if you do not need it." ;;
     *) say "The code it was installed from is still in $root. Delete that directory if you do not need it." ;;
   esac
-  [ "$engine" != docker ] ||
-    say "Docker may also keep a cache of the build. \`docker builder prune\` deletes it, and that of all your other projects."
+  [ -z "$engine" ] ||
+    say "Two things that other projects may use, too, are left: the image \`node\` that the worker was built on (see \`$engine images --digests\`), and the cache of the build (\`$engine builder prune\` deletes that of all projects)."
   exit 0
 }
 
