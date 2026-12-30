@@ -406,10 +406,12 @@ in_order() {
   set -- .
   for each in $elsewhere; do set -- "$@" ":(exclude)$each"; done
   difference --text "$old" update -- "$@" || return 1
-  # pnpm reads these in every package, and may run what they name.
+  # pnpm reads the first two in every package, and may run what they name. In other letters than plain
+  # ASCII a disk may take a name for one of them: a Mac opens U+212A as a k.
   set --
   for each in $elsewhere; do
-    set -- "$@" ":(glob,icase)$each/**/package.*" ":(glob,icase)$each/**/.*"
+    set -- "$@" ":(glob,icase)$each/**/package.*" ":(glob,icase)$each/**/.*" \
+      ":(glob,icase)$each/**/*[! -~]*" ":(glob,icase)$each/**/*[! -~]*/**"
   done
   difference --text "$old" update -- "$@" || return 1
   echo
@@ -421,7 +423,8 @@ in_order() {
   # shellcheck disable=SC2086 # it is a list
   set -- $elsewhere
   for each in $elsewhere; do
-    set -- "$@" ":(exclude,glob,icase)$each/**/package.*" ":(exclude,glob,icase)$each/**/.*"
+    set -- "$@" ":(exclude,glob,icase)$each/**/package.*" ":(exclude,glob,icase)$each/**/.*" \
+      ":(exclude,glob,icase)$each/**/*[! -~]*" ":(exclude,glob,icase)$each/**/*[! -~]*/**"
   done
   difference --text "$old" update -- "$@"
 }

@@ -237,10 +237,13 @@ it("shows first what can run here, then the rest, and leaves nothing out (SPEC Â
   const evil = `{ "name": "@schwartz/worker", "scripts": { "prepare": "evil" } }\n`
   const above = ["apps/worker/new.sh", "elsewhere/new.txt", ".GitHub/new.txt", "tools-2/new.txt"]
   const read = ["tools/a/package.json", "services/b/Package.yaml", "docs/.npmrc"]
+  // U+212A, which a Mac's disk takes for a k. Git writes its bytes in octal.
+  const odd = ["tools/b/pac\u212aage.json", "docs/\u212a/deep/new.txt"]
+  const oddly = odd.map((f) => f.replace("\u212a", "\\342\\204\\252"))
   const below = ["docs/new.md", "tools/a/new.ts", "packages/scorers/new.ts", "services/b/new.ts"]
   await commit("many places", {
     ...Object.fromEntries([...above, ...below].map((f) => [f, `text of ${f}\n`])),
-    ...Object.fromEntries(read.map((f) => [f, evil])),
+    ...Object.fromEntries([...read, ...odd].map((f) => [f, evil])),
     "image/entry.sh": BROKEN("exit 1"),
   })
   await release()
@@ -248,11 +251,13 @@ it("shows first what can run here, then the rest, and leaves nothing out (SPEC Â
   const order = ["\n==== WHAT CAN RUN ON THIS MACHINE ====\n", "\n==== THE REST ====\n"]
   const [list = "", runs = "", rest = "", ...more] = text.split(new RegExp(order.join("|")))
   expect(more).toEqual([])
-  const headers = (part: string) => [...part.matchAll(/^diff --git a\/(\S+) /gm)].map((m) => m[1])
+  const headers = (part: string) =>
+    [...part.matchAll(/^diff --git "?a\/(\S+?)"? /gm)].map((m) => m[1])
   expect(headers(list)).toEqual([])
-  expect(headers(runs).sort()).toEqual([...above, ...read, "image/entry.sh"].sort())
+  expect(headers(runs).sort()).toEqual([...above, ...read, ...oddly, "image/entry.sh"].sort())
   expect(headers(rest).sort()).toEqual([...below].sort())
-  for (const file of [...above, ...read, ...below, "image/entry.sh"]) expect(list).toContain(file)
+  for (const file of [...above, ...read, ...oddly, ...below, "image/entry.sh"])
+    expect(list).toContain(file)
   for (const file of above) expect(runs).toContain(`+text of ${file}\n`)
   for (const file of below) expect(rest).toContain(`+text of ${file}\n`)
 })
