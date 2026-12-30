@@ -2,7 +2,7 @@
 
 A mesh of operator-run machines that run inference workloads, starting with LLM evaluation, under a deter-and-detect trust model. [`docs/SPEC.md`](docs/SPEC.md) is the authoritative description of the system.
 
-To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md).
+To run a machine for a node, follow [`docs/JOIN.md`](docs/JOIN.md), with the line that its owner sends you.
 
 ## Run a node
 
@@ -66,13 +66,14 @@ node services/coordinator/src/main.ts account reset <handle>     # an invited ac
 ### Models, builds and jobs
 
 ```sh
-node services/coordinator/src/main.ts runtime add <family> <digest>                     # e.g. llamacpp
+node services/coordinator/src/main.ts runtime add-supported                             # once, before anyone joins
+node services/coordinator/src/main.ts runtime add <family> <digest>                     # another build, e.g. llamacpp
 node services/coordinator/src/main.ts model add modelspec.json --sources sources.json
 node services/coordinator/src/main.ts job add job.json
 node services/coordinator/src/main.ts job show <jobId>                                  # and why it waits, if it does
 ```
 
-- **A build** is one platform's runtime. `schwartz-worker doctor` prints its digest. A model runs on every build registered for its family, so a new platform or runtime version takes one `runtime add` and changes no model.
+- **A build** is one platform's runtime. `runtime add-supported` registers every llama.cpp build that `install.sh` can install. For any other, `schwartz-worker doctor` prints its digest. A model runs on every build registered for its family, so a new platform or runtime version takes one `runtime add` and changes no model.
 - **A model spec** says what the model is: `kind`, `name`, `weightsDigests`, `runtimeFamily`, `chatTemplateDigest`, `sampling`, `systemPrompt` and `contextSize`, the smallest context the runtime must provide. `schwartz-worker inspect <file.gguf>` prints the digests.
 - **Its sources** are a separate file, `[{"digest": "...", "size": 123, "url": "https://..."}]`, with at most one entry per weights file. To move a download, run `model add` again with the same spec and new sources: the model keeps its digest, and idle workers pick up the address within about 10 minutes, busy ones once they have no job. Without `--sources` the ones it has stay.
 - **A job** sets `maxTokens`, the most tokens for each answer, reasoning included. It must be below the model's `contextSize`. Operators cannot change it.
@@ -129,7 +130,7 @@ Pushing code changes no worker. Workers run what you **release**: a commit that 
 node tools/update/src/main.ts keygen ~/schwartz-release.key
 ```
 
-This prints the public key and its twelve words. Set the public key as `RELEASE_KEY` on the node. Store the file in your password manager as a document, then delete it. With 1Password:
+This prints the public key, its twelve words, and three commands that put the public key into the code, as `apps/worker/release.pub`. Run those in your copy: whoever installs a worker from a commit trusts the key in it, and `release` refuses a commit without yours. A fork has the key of the project it came from there, or none. Set the public key as `RELEASE_KEY` on the node. Store the file in your password manager as a document, then delete it. With 1Password:
 
 ```sh
 op document create ~/schwartz-release.key --title "schwartz release key"
@@ -138,7 +139,7 @@ rm ~/schwartz-release.key
 
 With a password manager that only works in the browser or as an app, copy the whole file into a **secure note**, not into a password field: it has several lines, and all of them count. Then delete the file.
 
-Never copy it to the node, and never paste it into a web page other than your password manager, the node's console included. Send each operator the words, or the public key itself to one whose machine joined before, **by phone or message and not through the node**. That is what protects them if the node was taken over before they joined.
+Never copy it to the node, and never paste it into a web page other than your password manager, the node's console included. Operators whose machines were installed before the key was in the code need it from you once, for `schwartz-worker update trust <key>`, **by phone or message and not through the node**.
 
 **For each release:**
 
@@ -166,15 +167,15 @@ Never copy it to the node, and never paste it into a web page other than your pa
    ```
 
    `node` after `release` is the git remote from above. This signs the commit you are on, or the one you name at the end, and pushes it: to `main` if it is not there yet, and as the release. It asks for the push token as `git push` does; if you mistype it, run the command again. It fails if the node does not offer the result, and warns if the node's `main` has commits that yours does not.
-3. Tell whoever installs a worker by hand the 20 characters it prints as `commitToCompare`. Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them the commit that the node was set up with, for which `git rev-parse --short=20 <commit>` prints the characters in your copy. A node set up with an older version let clones follow `main` until then: on its first start with this version, it gives them the commit it runs itself.
+3. It prints one line that installs a worker, with the full id of the commit in it. Send that to whoever installs one, together with their invite, **by phone or message, and never through the node**: whoever names the commit chooses the code, which is why the console does not show it. If the node is reached at another address than the one you push to, `line` prints it for that: `node tools/update/src/main.ts line https://node.example.org/schwartz.git`. The same command prints it again later. On the phone, the first 20 characters of the id do ([how](docs/JOIN-REFERENCE.md#the-owners-line)). Until the next release, a plain `git clone` from the node gives them that commit, even if `main` has moved on. Before the first release it gives them the commit that the node was set up with. A node set up with an older version let clones follow `main` until then: on its first start with this version, it gives them the commit it runs itself.
 
 Workers ask every 10 minutes. Nothing has to be copied to the node or restarted there.
 
-- **Other runtime builds** in the new version need a `runtime add` each. `schwartz-worker doctor` on an updated machine prints the digest.
+- **Other runtime builds** in the new version: run `runtime add-supported` on the updated node.
 - **Partners approve** each update on their machine. The console's Machines page shows which ones wait, or undid an update. Before a change that old workers cannot follow, give them time: a machine that has not updated gets no work.
 - **Your own machines:** `schwartz-worker update mode automatic`, on the machine.
-- **To go back,** release the earlier commit again: `release node --key - <commit>`. Every machine then asks its operator, in automatic mode too, because the update does not contain what the machine runs. To avoid that, undo the change with `git revert` and release that. A machine also asks when you move it to a fork. To make machines retry one that failed, release it again too. To offer none at all, `git push node :refs/schwartz/release`.
-- **Lost or stolen key:** make another, set it as `RELEASE_KEY` on the node, restart `serve`, release with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once: with the key and the node together, a thief can run code on every machine in automatic mode.
+- **To go back,** release the earlier commit again: `release node --key - <commit>`. It has to hold your present key. Every machine then asks its operator, in automatic mode too, because the update does not contain what the machine runs. To avoid that, undo the change with `git revert` and release that. A machine also asks when you move it to a fork. To make machines retry one that failed, release it again too. To offer none at all, `git push node :refs/schwartz/release`.
+- **Lost or stolen key:** make another, put it into the code, set it as `RELEASE_KEY` on the node, restart `serve`, release with it, and have every operator run `schwartz-worker update trust <key>`. Until then their machines keep the version they have. If it was stolen, tell them at once: with the key and the node together, a thief can run code on every machine in automatic mode.
 
 ### Update a node
 
