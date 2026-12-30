@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { PgClient } from "@effect/sql-pg"
-import { expect, layer } from "@effect/vitest"
+import { beforeAll, expect, layer } from "@effect/vitest"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
   buildRequest,
@@ -23,6 +23,7 @@ import {
 import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
 import { scorerDigest } from "@schwartz/scorers"
+import { pullSandboxImage } from "@schwartz/scorers/testing"
 import { ConfigProvider, Effect, Layer } from "effect"
 import { drain, gradeNext } from "../src/grade.ts"
 
@@ -139,6 +140,8 @@ const seed = (
   })
 
 let nextLogIndex = 0
+
+beforeAll(pullSandboxImage, 600_000)
 
 const sweep = drain(new Map(), Number.POSITIVE_INFINITY)
 

@@ -540,6 +540,9 @@ importers:
       '@schwartz/db-schema':
         specifier: workspace:*
         version: link:../../packages/db-schema
+      '@schwartz/scorers':
+        specifier: workspace:*
+        version: link:../../packages/scorers
       '@schwartz/worker-core':
         specifier: workspace:*
         version: link:../../packages/worker-core
