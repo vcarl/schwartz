@@ -2,7 +2,7 @@
 
 People's own machines run AI models for a shared network. A **node** hands out the work, checks and grades what comes back, and records which key signed each result. The first use is testing how well models perform: the same questions, on different people's hardware.
 
-**This is an early prototype.** Jobs run from start to finish, and workers update themselves with code that the node's owner has signed. Nothing has been published yet, nobody is paid, and **nothing checks that a machine really ran the model it names**. Expect changes that break things. Joining is by invitation.
+**This is an early prototype.** Jobs run from start to finish. Workers take only updates that the node's owner has signed, and unless told otherwise none that their operator has not approved. Nothing has been published yet, nobody is paid, and **nothing checks that a machine really ran the model it names**. Expect changes that break things. Joining is by invitation.
 
 | You want to | Read |
 |---|---|

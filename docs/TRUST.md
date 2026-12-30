@@ -24,8 +24,8 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 ## What a bad owner can do
 
-- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On Linux it would start in a container without privileges; on a Mac it would have your user's rights. You pick from the models on offer.
-- **Write the next version of your worker.** If you approve it, it runs with your rights. In automatic mode it needs no approval.
+- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, but with a network connection, from which it can try the devices in your home network, with your GPUs, and with the key that signs this machine's results. You pick from the models on offer.
+- **Write the next version of your worker.** If you approve it, it installs with your rights. On Linux with Docker that is as good as root. In automatic mode it needs no approval.
 - **See** your IP address, your hardware, and every answer.
 - **Give wrong grades,** or shut you out.
 
@@ -35,7 +35,7 @@ Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `
 
 All of the above, but for one thing: **it cannot sign an update.** It can offer models, give out jobs, hold updates back, or offer one the owner signed that is newer than yours.
 
-That holds only if you compared the code and the release key with the owner when you joined, as [JOIN.md](JOIN.md) says. Nothing else protects you at that moment: the node could hand you any program and any key.
+That holds only if you compared the code and the release key with the owner when you joined, as [JOIN.md](JOIN.md) says, and never pasted a command from the console that does more than enroll. Otherwise the node could have given you any program and any key.
 
 Shown by: `packages/worker-core/test/update.test.ts`, `tools/e2e/test-e2e/update.test.ts`.
 

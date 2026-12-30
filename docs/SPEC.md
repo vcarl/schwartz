@@ -6,7 +6,7 @@ Much of it does not exist yet. Each section begins with its status: **Built**, *
 
 ## 1. Purpose
 
-**Status:** Partly. A node hands out jobs, checks and grades the results, and updates its workers. Nobody's identity is proven, no machine's claim about itself is checked, nothing is quarantined, and nothing is published. [TRUST.md](TRUST.md) says what that leaves.
+**Status:** Partly. A node hands out jobs, checks and grades the results, and offers its workers signed updates. Nobody's identity is proven, no machine's claim about itself is checked, nothing is quarantined, and nothing is published. [TRUST.md](TRUST.md) says what that leaves.
 
 schwartz is a mesh of small, geographically distributed machines that run inference workloads for the network. Every machine is run by an **operator** who has proven their identity and who runs the machine exactly as they advertised it. The network checks that claim continuously and enforces it: it quarantines and revokes machines that fail, and it publishes every failure.
 
@@ -141,7 +141,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 3.10 Operators' privacy
 
-**Status:** Built, for results. There is no legal identity to keep private yet, and nothing is published.
+**Status:** Partly. The worker refuses its own host name, user name and home directory. Intake does not know them: it refuses paths, emails and local host names such as `name.local`, but not a plain host or user name that a dishonest worker sends. There is no legal identity to keep private yet, and nothing is published.
 
 - **Mechanism.** Nothing a worker writes into a result holds a hostname, user name, file path or email; intake refuses any that does. Model output may mention paths and emails, because the model never sees the machine it runs on; the worker still refuses to seal output holding its own hostname, user name or home directory. The public record names an operator by handle and a worker by a short id; legal identity is never published and stays with the identity provider and the coordinator's private record and keyed hash.
 - **Proves.** The parts of published data that workers write never contain the fields above.
@@ -230,7 +230,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 4.7 Operator-signed results bound to the ticket
 
-**Status:** Built, but for the verified identity (§4.2).
+**Status:** Partly. There is no verified identity (§4.2). The worker does not show why a result was rejected, nor that it was: the console shows its operator the failed check, and only the owner the reason.
 
 - The result body (6.2) is content-addressed and its header contains the ticket digest, so the result's digest commits to the job.
 - The envelope is signed by the worker's machine key. The registry binds that key to one operator, so every result is operator-signed in the sense that matters: the operator's verified identity answers for it.
@@ -337,7 +337,7 @@ A withheld update cannot be detected by the worker, since the node is its only s
 
 ### 5.1 Components
 
-**Status:** Partly. Not built: the Mac app and the public pages for results, models, standing and the log. The coordinator has no identity outcomes, standing or enforcement ladder, and signs no checkpoints. The verifier only grades. The store is any S3-compatible one.
+**Status:** Partly. Not built: the Mac app and the public pages for results, models, standing and the log. The coordinator has no identity outcomes, standing or enforcement ladder, and signs no checkpoints. The verifier only grades. The store is any S3-compatible one that takes the region `auto`, which Amazon S3 does not.
 
 ```
                         ┌──────────────────── public site (static) ◀── snapshots, log checkpoints
@@ -387,7 +387,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 
 ### 5.3 Intake checks
 
-**Status:** Partly. Check 3 is not built, since no worker is attested, and there is no quarantine (2). After acceptance the verifier grades, and nothing else happens.
+**Status:** Partly. Check 3 is not built, since no worker is attested, and there is no quarantine (2). Check 7 misses a plain host or user name (§3.10). After acceptance the verifier grades, and nothing else happens.
 
 The coordinator runs these on every submitted result, in order. A submission that fails check 1 or 2 is **refused**: it did not come from the holder of a live ticket, so it gets an error, no receipt, and changes no ticket. A failure of any later check **rejects** the result: the ticket ends, and the receipt names the failed check.
 
@@ -426,7 +426,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 
 ### 5.5 Operations
 
-**Status:** Partly. Not built: key rotation, builds that are listed, withdrawn or signed as images, and the command that rebuilds indexes. Nothing makes backups: that is the owner's to do ([NODE.md](NODE.md#back-up)).
+**Status:** Partly. The coordinator's key is a plain file that only its user can read, not in a secret store. Not built: key rotation, builds that are listed, withdrawn or signed as images, and the command that rebuilds indexes. Nothing makes backups: that is the owner's to do ([NODE.md](NODE.md#back-up)).
 
 - **Coordinator keys.** The coordinator signs with one P-256 key held in the host's secret store. Its public key is the first log entry; a rotation is a log entry signed by both old and new keys. A worker starts from the public key in its configuration, the site from the first log entry; both follow rotations through the log.
 - **Worker builds.** The Mac app and the Linux image are signed and listed on the runtime manifest with their bundled runtime digests. A worker on a withdrawn build receives no tickets and the console tells its operator to update. The Mac app updates itself. The command-line worker, on Linux or a Mac, builds each update from the source its node serves (§5.8).
@@ -846,7 +846,7 @@ The **worker daemon lives in `apps/`**, not `services/`. `services/` holds what 
 
 ### 9.4 Lineage
 
-**Status:** Partly. The Mac app and the generators have not been copied.
+**Status:** Partly. Not copied: the Mac app, the generators, the launch of MLX, the loop detector, the App Attest verifier and the OpenAPI document.
 
 These components are copied from the predecessor project (`testbench/llms`) and ported, not rewritten. Every copy is ported to Effect 4 at copy time (unified `effect` package, the new Schema API, Layers in place of dependency records); no Effect 3 import survives, and each copied test suite must pass after the port without changes to its expectations.
 
