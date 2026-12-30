@@ -104,7 +104,10 @@ const leased = async (model: ModelSpec = newModel(), over: Partial<JobFile> = {}
 const upload = async (worker: TestWorker, ticket: Ticket, resultDigest: string, body: Buffer) => {
   const fields = { ticketDigest: digestOf(ticket), resultDigest, size: body.length }
   const { url } = (await send(worker, "upload", fields)).body
-  expect((await fetch(url, { method: "PUT", body })).status).toBe(200)
+  // On a connection of its own. Building the next body can block this process for as long as the store
+  // keeps an idle connection, and an upload that begins as it is closed is lost. A worker tries again.
+  const put = await fetch(url, { method: "PUT", body, headers: { connection: "close" } })
+  expect(put.status).toBe(200)
 }
 const submit = async ({ worker, ticket, model }: Awaited<ReturnType<typeof leased>>) => {
   const body = run(ticket, model, iso())
