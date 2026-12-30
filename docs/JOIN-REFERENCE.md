@@ -138,7 +138,13 @@ schwartz-worker network forbid 192.168.1.20
 
 - **Pause:** press **Drain** for the machine in the console. It finishes its job and gets no new one until you resume it.
 - **Stop:** `schwartz-worker service remove`. A job in progress goes to another machine, so drain first if you can wait.
-- **Go back from a bad version:** one that fails its trial is undone by itself. If one was kept and you no longer trust it, stop the worker, ask the owner for a line that installs a good version, and update by hand as below. That does not ask the bad version for anything, and forgets what it could have noted about updates. If the release key may be stolen, set the new one first: `schwartz-worker update trust <key>`.
+- **Go back from a version that does not work:** one that fails its trial is undone by itself. If one was kept and works badly, ask the owner for a line that installs another version, and update by hand as below. The machine stays the same machine.
+- **Go back from a version that you do not trust:** it could copy the key that signs this machine's results, so installing over it is not enough.
+  1. Press **Revoke** for the machine in the console.
+  2. `schwartz-worker uninstall`, and answer `yes`. That deletes the key, the models and all that the version could have left.
+  3. Install with a line from an owner you trust, by phone or message, and [join](JOIN.md) again. If their release key may be stolen, the code must hold a new one.
+
+  Until then, type no password that a worker command asks for: the worker never needs one. Only `service install` may ask for yours, through `sudo`.
 - **Update by hand:** when `update show` or the log says so, and once for a Linux worker whose updates still replaced the `schwartz-worker` command. Use the [owner's line](#the-owners-line) in a new directory, then run `schwartz-worker service install`. The machine keeps its identity, its settings and its models. If your node is at a private address and the machine joined before the [guard](#your-home-network) existed, allow that address too: `schwartz-worker network allow <address>`. If the installer says that this machine trusts another release key, stop, and ask the owner by phone or message which key is theirs.
   If `doctor` or the worker then says that a model was chosen in an older format, choose it again with `schwartz-worker model choose`. Its files stay, so nothing is downloaded again. If it says that the node does not know this version of the worker, the node has to be updated first; tell its owner.
 - **Changed hardware:** a machine whose processor, memory or GPUs changed must join again, with `schwartz-worker join`. Its models stay.
@@ -179,7 +185,8 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | `signed with another release key`, `signature is wrong` or `older than` | The node offers something this machine will not take, and it keeps the version it has. Ask the owner, by phone or message, what happened. |
 | `The node gives this machine no jobs for ...` | The last jobs for that model all failed here, so the node waits, longer each time. The worker's log says how each ended. Once the cause is fixed, press **Resume** in the console. Other models go on. |
 | `What is offered as an update has an odd form` | It is not used. Tell the owner. |
-| An update that you no longer trust runs | [Go back from a bad version](#pause-stop-leave). |
+| An update that you no longer trust runs | Go back from [a version that you do not trust](#pause-stop-leave). |
+| `This machine has not joined a node since its schwartz-worker command was installed` | Run `schwartz-worker join` with a new command from the console. It stays the same machine. |
 | `The guard that keeps the worker out of your home network does not work` | The lines above it say why. Restarting Docker, or the machine, often helps. If `nft` complains, the system's kernel may lack nftables; tell the owner. |
 | `..., a private address, and this machine does not let the worker into private networks` | See [Your home network](#your-home-network). |
 | No jobs for a long time | Run `doctor`: it names every chosen model that cannot get work here, and why. In the console the machine should be `online`; it turns `offline` when the node has not heard from it for 90 seconds. If both are fine, there is no work for your models right now. |

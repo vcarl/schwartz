@@ -33,6 +33,8 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update-docker.test.ts`, `tools/e2e/test-e2e/update-automatic.test.ts`.
 
+The container and its filter were tried with Docker Desktop on a Mac, against versions made to break out. They were not tried yet with Docker on native Linux, WSL2, rootless Podman or an NVIDIA GPU.
+
 What the container does not hold back:
 
 - a bug in the Linux kernel or in Docker,
@@ -40,7 +42,9 @@ What the container does not hold back:
 - questions to your name server, which is often the router,
 - the disk: it can fill the space that Docker has.
 
-**A bad version can say that it works.** It is then kept, and nothing goes back by itself. The way back is an installation by hand, with a line from an owner you trust ([how](JOIN-REFERENCE.md#pause-stop-leave)).
+**A bad version can say that it works.** It is then kept, and nothing goes back by itself. The way back is an installation by hand, with a line from an owner you trust. It could also copy the key that signs this machine's results, so the machine has to join as a new one ([how](JOIN-REFERENCE.md#pause-stop-leave)).
+
+**Rely on nothing that a bad version prints.** The worker never asks for a password. What `schwartz-worker update` and its commands print does not come from the version that runs.
 
 ## What a hacked node can do
 
