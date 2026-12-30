@@ -100,12 +100,27 @@ export interface Network {
 export const makeNetwork = (options: {
   /** For development: `ALLOW_HTTP=1`. */
   readonly allowHttp: boolean
+  /**
+   * Told once of each address in a private network that the guard of the container refused (SPEC §5.6).
+   * Only for a worker that has a guard: elsewhere such an address is just not there.
+   */
+  readonly blocked?: (host: string, address: string) => void
   /** Replaced in tests. */
   readonly lookup?: typeof dns.lookup
 }): Network => {
   let nodeOrigin: string | undefined
   /** Of the address that last answered as the node: a name could be pointed elsewhere. */
   let nodeKind: Kind = "public"
+  const told = new Set<string>()
+  /** Of several addresses that were tried, each has an error of its own. */
+  const tell = (host: string, e: NodeJS.ErrnoException & { address?: string }): void => {
+    if (e instanceof AggregateError) for (const each of e.errors) tell(host, each)
+    const { code, address } = e
+    if (code !== "EHOSTUNREACH" || address === undefined || kindOf(address) === "public") return
+    if (told.has(address)) return
+    told.add(address)
+    options.blocked?.(host, address)
+  }
 
   const connect = (url: URL, init: RequestInit): Promise<Response> =>
     new Promise((resolve, reject) => {
@@ -173,7 +188,10 @@ export const makeNetwork = (options: {
           resolve(new Response(stream, { status, headers }))
         },
       )
-      request.on("error", reject)
+      request.on("error", (e) => {
+        tell(url.host, e)
+        reject(e)
+      })
       request.end(bytes)
     })
 

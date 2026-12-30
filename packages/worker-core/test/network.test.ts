@@ -1,7 +1,9 @@
 /** Real connections on this machine; names resolve through a stand-in for DNS. */
+import { EventEmitter } from "node:events"
 import { createServer, type RequestListener, type Server } from "node:http"
+import https from "node:https"
 import type { AddressInfo } from "node:net"
-import { afterEach, expect, it } from "vitest"
+import { afterEach, expect, it, vi } from "vitest"
 import { AddressRefused, isAddressRefused, kindOf, makeNetwork } from "../src/network.ts"
 
 const servers: Array<Server> = []
@@ -107,6 +109,30 @@ it("a node on this machine may name storage here, but not elsewhere inside (SPEC
   await fetch(`http://127.0.0.1:${node.port}/`)
   expect((await fetch(`http://127.0.0.1:${storage.port}/`)).status).toBe(200)
   await expect(fetch("http://nas.example/")).rejects.toBeInstanceOf(AddressRefused)
+})
+
+it("names the private address that the container's guard refused, once (SPEC §5.6)", async () => {
+  const told: Array<string> = []
+  // Node.js's own, since no address on every machine refuses a connection like this.
+  const unreachable = (address: string) =>
+    Object.assign(new Error("no"), { code: "EHOSTUNREACH", address })
+  const request = vi.spyOn(https, "request").mockImplementation((() => {
+    const fake = Object.assign(new EventEmitter(), { end: () => {} })
+    const [a, b, c] = ["192.168.1.7", "93.184.216.34", "100.64.0.9"].map(unreachable)
+    setImmediate(() => fake.emit("error", told.length === 0 ? a : new AggregateError([a, b, c])))
+    return fake
+  }) as never)
+  try {
+    const { fetch } = makeNetwork({
+      allowHttp: false,
+      blocked: (host, address) => told.push(`${host} ${address}`),
+    })
+    for (let twice = 0; twice < 2; twice++)
+      await expect(fetch("https://node.test/")).rejects.toThrow()
+    expect(told).toEqual(["node.test 192.168.1.7", "node.test 100.64.0.9"])
+  } finally {
+    request.mockRestore()
+  }
 })
 
 it("follows no redirect, and sends and reads bodies whole", async () => {
