@@ -84,13 +84,15 @@ const network = makeNetwork({ allowHttp: process.env["ALLOW_HTTP"] === "1" })
 const say = (text: string) => void process.stderr.write(`${text}\n`)
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`)
 
-/** `RUNTIME=fake` (the default), which is null here, or `llamacpp`. */
+/** `RUNTIME=llamacpp`, or `fake`, which is null here. No default: the fake one makes answers up. */
 const runtimeFiles = () => {
-  const name = process.env["RUNTIME"] || "fake"
+  const name = process.env["RUNTIME"]
   if (name === "fake") return null
   if (name === "llamacpp")
     return { dir: path("RUNTIME_DIR"), server: process.env["LLAMA_SERVER"] || "llama-server" }
-  throw new Error("RUNTIME must be fake or llamacpp")
+  throw new Error(
+    "RUNTIME must be llamacpp, which the installed schwartz-worker command sets, or fake for tests",
+  )
 }
 const runtime = Layer.unwrap(
   Effect.sync(() => {
