@@ -31,7 +31,7 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
   await mkdir(home)
   await mkdir(bin)
   await mkdir(join(root, "apps/worker/image"), { recursive: true })
-  for (const file of ["install.sh", "launcher.sh", "Dockerfile", "image/runtimes.txt"])
+  for (const file of ["install.sh", "launcher.sh", "Dockerfile", "host", "image/runtimes.txt"])
     await copyFile(join(WORKER, file), join(root, "apps/worker", file))
   const log = join(dir, "calls")
   await writeFile(log, "")
@@ -88,7 +88,10 @@ describe("install.sh", () => {
     const file = join(it.root, "apps/worker/release.pub")
     await writeFile(file, `${key}\n`)
     const update = await it.install({ SCHWARTZ_COMMAND: join(it.dir, "new"), SCHWARTZ_UPDATE: "a" })
-    expect(update.code, update.out).toBe(0)
+    // On Linux no update installs itself any more (SPEC §5.8).
+    expect(update.code).toBe(1)
+    expect(update.out).toContain("installed by hand")
+    expect(await readdir(it.dir)).not.toContain("new")
     await expect(it.pin()).rejects.toThrow()
 
     const first = await it.install()
