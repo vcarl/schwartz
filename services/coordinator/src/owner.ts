@@ -1,5 +1,6 @@
 /** What the owner does from the command line (SPEC §5.2): the registry, the manifest and jobs. */
 import { randomUUID } from "node:crypto"
+import { fileURLToPath } from "node:url"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
   canonicalBytes,
@@ -224,6 +225,22 @@ export const addRuntime = Effect.fnUntraced(function* (familyInput: string, dige
     }),
   )
   return { digest, family }
+})
+
+/**
+ * Adds every llama.cpp build that this version's workers install (SPEC §4.5), so that nobody has to
+ * wait for a digest from the first machine of a platform.
+ */
+export const addSupportedRuntimes = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const table = fileURLToPath(new URL("../../../apps/worker/image/runtimes.txt", import.meta.url))
+  const lines = (yield* fs.readFileString(table)).split("\n")
+  const added: Array<{ variant: string; family: string; digest: string }> = []
+  for (const [, variant = "", digest = ""] of lines.flatMap((l) => [
+    ...l.matchAll(/^build (\S+) (\S+)$/g),
+  ]))
+    added.push({ variant, ...(yield* addRuntime("llamacpp", digest)) })
+  return added
 })
 
 /** Builds that serve nothing: migration 2 could not tell what they run. The owner has to say. */

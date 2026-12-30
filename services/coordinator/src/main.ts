@@ -11,6 +11,7 @@ import {
   addJob,
   addModel,
   addRuntime,
+  addSupportedRuntimes,
   enroll,
   inviteWithLink,
   requeueJob,
@@ -69,6 +70,7 @@ const runtime = Command.make("runtime").pipe(
       { family: Argument.String("family"), digest: Argument.String("digest") },
       ({ family, digest }) => printed(addRuntime(family, digest)).pipe(database),
     ),
+    Command.make("add-supported", {}, () => printed(addSupportedRuntimes).pipe(database)),
   ]),
 )
 const model = Command.make("model").pipe(

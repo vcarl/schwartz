@@ -265,3 +265,13 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
   server?.kill("SIGTERM")
   expect(await stopped).toBe(130)
 })
+
+it("registers every build that install.sh can install", async () => {
+  const table = readFileSync(new URL("../../../apps/worker/image/runtimes.txt", import.meta.url))
+  const variants = new Set(
+    [...table.toString().matchAll(/^(?!base|build)(\S+) \S+\.tar\.gz /gm)].map((m) => m[1]),
+  )
+  const added = await cli<Array<{ variant: string }>>("runtime", "add-supported")
+  expect(added.map((b) => b.variant).sort()).toEqual([...variants].sort())
+  expect(variants.size).toBeGreaterThan(0)
+})
