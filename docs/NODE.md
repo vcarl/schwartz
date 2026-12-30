@@ -114,7 +114,7 @@ Another name, another proxy or another machine: the node stays the same as long 
 1. Make the new names lead to the proxy, for the console and for the store, and leave the old ones working for now.
 2. In `~/schwartz-node/settings`, put the new names in `ORIGIN` and `S3_PUBLIC_ENDPOINT`, and in `PUBLIC_URL` if you set it. Start `serve` again.
 3. Passkeys belong to a host name, so every account needs one for the new name, yours first. For each: `invite --for <handle>`, and send the link to its holder. It is full access to the account, for one hour.
-4. Send every operator this command, by phone or message:
+4. Send every operator this command, **by phone or message, never through the node**. Tell them to take a new address from nobody but you: whoever gives them another could show them models of their own and hide your updates.
 
 ```sh
 schwartz-worker node https://node.example.org
@@ -123,7 +123,7 @@ schwartz-worker node https://node.example.org
 It takes the new address only if the node there shows the enrollment that this machine got when it joined. The machine finishes its job, then goes on at the new address. A Linux machine whose `schwartz-worker` does not know the command needs [your line](#what-to-tell-operators) first, once.
 
 5. In your own copy: `git remote set-url node https://owner@node.example.org/schwartz.git`.
-6. When every machine has moved, turn the old names off.
+6. When every machine has moved, stop serving the old names, but **keep the old domain registered**. Whoever gets it later could answer a machine that you forgot.
 
 **While both work,** machines at the old address get jobs, updates and answers as before, in any mix with those that moved. They fetch and upload at the new store address at once, since the node names it with each job. So if the new store is at a private address, those machines need `schwartz-worker network allow <address>` for it. The console works only at `ORIGIN`: at the old address nobody can sign in.
 

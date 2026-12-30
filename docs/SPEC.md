@@ -201,8 +201,9 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 - Why this is safe: a stolen token lets an attacker submit their own key, but the operator sees the attacker's fingerprint, not their machine's, and does not confirm. A phisher cannot send the operator a code to approve, because approval only ever follows a token the operator generated.
 - **A node that moves** to another address keeps its key and its machines. `schwartz-worker node <address>` tells a machine, and changes nothing else.
   - The program asks the new address what became of this machine's enrollment. It saves the address only if the answer is the enrollment record of this very machine, signed with the node's key that it has kept since it joined.
-  - The record is not made anew for each question. So whoever has it, or passes requests on to the node, can answer too. That gains no more than a place on the way: tickets are signed with the node's key, and updates with the owner's.
-  - A private address is reached and allowed as when a machine joins (§5.6). The old one is forbidden again, unless it is the same.
+  - The record is not made anew for each question. So whoever has it, or passes requests on to the node, can answer too. It can then do to this machine what a hacked node can, but for giving it jobs: those take tickets signed with the node's key, and updates take the owner's. The list of models is not signed. So it can offer model files of its own, one of which could exploit a bug in llama.cpp, and it can hide updates; and by passing requests on it sees the questions and answers.
+  - A proof made anew would not stop anyone who passes it on. So the operator takes a new address only from the owner, by phone or message.
+  - A private address is reached and allowed as when a machine joins (§5.6). The one that was allowed for the node before is written down, and forbidden again, unless it is the same. What the operator allowed stays.
   - The running worker finishes its job at the old address, then starts again at the new one.
 - **Re-enrollment** happens on hardware change, key loss or app reinstall. A worker whose probed hardware differs from its enrolled profile is refused tickets until re-enrolled.
 
@@ -364,7 +365,7 @@ What each party can do:
 **Installing by hand** is the one time that no signature is checked. The owner sends the operator one line, by phone or message, that the signing tool prints:
 
 ```
-git clone -n <node>/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse <id>) = <id> && git reset -q --hard <id> && sh apps/worker/install.sh --release-key=<key>
+git clone -n <node>/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse <id>) = <id> && git reset -q <id> --hard && sh apps/worker/install.sh --release-key=<key>
 ```
 
 `<id>` is the full commit id, and `<key>` the public half of the release key. Git itself does the comparing. It computes the id of everything it received from the content, so either the files on the disk are those of the commit that the owner named, or the line stops before anything of them runs.
@@ -378,7 +379,8 @@ git clone -n <node>/schwartz.git schwartz && cd ./schwartz && test $(git rev-par
   - So the line needs both.
 - **A line that arrives damaged** installs nothing, or something safe. The key comes last, so a line that is cut before `install.sh` runs nothing of the code, and one that is cut or broken within the last argument stops with a message.
   - A line that ends exactly after `install.sh` is a whole line without a key. It installs the commit that the owner named, pins nothing and says so. Then `join` shows the twelve words.
-  - A key with a wrong character in it can have the right form. It is pinned, and `join` stops, because the node names another.
+  - Without the id, `reset` would check out what the node proposes. So the id comes before `--hard`: wherever the line is cut, no file of the node is on the disk that a person could run by going on by hand.
+  - A key with a wrong character in it can have the right form, and is pinned. `join` stops if the node names its key, which is then another. If the node names none, the machine joins, and refuses every update until `update trust`.
 - **`cd ./schwartz`**, because `cd schwartz` may follow a person's `CDPATH` into another clone, where `reset` would delete unsaved work.
 
 If the owner can only say it, the first 20 characters of the id do. The operator clones without a checkout, compares them with what `git rev-parse --short=20 HEAD` prints, and only then checks out `HEAD`. Then the twelve words are compared at `join`, as this has no key. A node that wants other code to have the same 20 characters has to find them by trial, which takes some 2^80 attempts whichever hash the repository uses. Fewer characters would not be honest: 10 are found in minutes.

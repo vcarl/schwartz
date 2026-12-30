@@ -59,12 +59,12 @@ After a crash or a power cut the worker starts again, and continues the job it h
 ## The owner's line
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh --release-key=OWNERS_KEY
+git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q FULL_COMMIT_ID --hard && sh apps/worker/install.sh --release-key=OWNERS_KEY
 ```
 
 - **`-n`** fetches the code without putting any of it on your disk as files. **`test`** makes sure that git takes the id for an id: a hostile node could give a branch that very name. **`git reset`** then takes the one commit with that id, which `git checkout` would not do for sure. Git computes the id from everything the commit holds, so no other code can have it. The rest of the line runs only if all of that worked.
 - **`--release-key=`** is the public half of the owner's release key, which signs updates. Installing pins it on your machine, unless one is pinned already. Without it, `join` shows twelve words to compare with the owner.
-- **"neither a complete release key":** the line was cut off or changed on the way, often by a chat program that broke it in two. Nothing was installed. Copy it again, or ask the owner to send it again, as code or as a file. What git already fetched is right, so in the directory `schwartz` you need only the last part, from `sh apps/worker/install.sh` on.
+- **"neither a complete release key":** the line was cut off or changed on the way, often by a chat program that broke it in two. Nothing was installed. Copy it again, or ask the owner to send it again, as code or as a file. This message comes from the owner's code, so what git fetched is right, and in the directory `schwartz` you need only the last part, from `sh apps/worker/install.sh` on. If you see no message of the installer, use the whole line again, in a new directory.
 - **It ends with a warning that a name `is ambiguous`:** the node did just that. Do not go on, and tell the owner.
 - **`Could not parse object`:** the node does not have that commit. Nothing was run. Ask the owner; delete the `schwartz` directory before you try again.
 - **`already exists`:** there is a directory `schwartz` here. If the line got as far as `install.sh` before, go on with the command that it printed. Otherwise use the line in another directory.
@@ -131,8 +131,8 @@ schwartz-worker network forbid 192.168.1.20
 
 - **You need this** if the node's storage is at another private address. The worker's log then names the address that it was refused. Allow it only if you know that it is the node or its storage: a hacked node could name your router.
 - **How it works:** a small container, `schwartz-worker-guard`, owns the worker's network and filters what leaves it. Your firewall is not touched. The worker does not start without it, and ends with it.
-- **If the node moves,** its owner sends you the new address, by phone or message: `schwartz-worker node https://node.example.org`. It is taken only if the node there knows this machine, and nothing else changes. A private address is then allowed by itself, and the old one is forbidden again. Run it with the same address if only the private address behind the name has changed.
-- **After you join another node,** the old node's private address stays allowed until you run `schwartz-worker network forbid <address>`.
+- **If the node moves,** its owner sends you the new address: `schwartz-worker node https://node.example.org`. **Take it only from the owner, by phone or message.** The command checks that this machine's node answers there, but someone in between could pass that answer on. They could then offer you model files of their own, and hide updates. Nothing else changes. A private address is then allowed by itself, and the old one is forbidden again. Run it with the same address if only the private address behind the name has changed.
+- **After you join another node,** the old node's private address is forbidden, too. Addresses that you allowed yourself stay, and so does that of a node you joined before the worker wrote it down: see `schwartz-worker network`.
 - **All ports** of an allowed address are open to the worker. If the node runs on a machine with other services, protect those with a password or that machine's firewall.
 - **It does not cover** your router under your home's public address, nor devices that have a public IPv4 address of their own. Set a good password on the router. The worker uses no IPv6.
 - **On a Mac** there is no such guard.
