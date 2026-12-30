@@ -156,6 +156,19 @@ it("is made from any clone, with one branch, and is not made twice", async () =>
   await git(source, "checkout", "--quiet", "trunk")
 })
 
+it("is served without a restart when it is made after the node started", async () => {
+  const later = { ...env, REPOSITORY_DIR: join(directory, "later.git") }
+  const node = await serve(later)
+  try {
+    const { commit: made } = await runCli<{ commit: string }>(later, "repository", "create", source)
+    expect(await headOf(`${node.base}/schwartz.git`)).toBe(made)
+  } finally {
+    const stopped = new Promise((resolve) => node.server.once("exit", resolve))
+    node.server.kill("SIGTERM")
+    await stopped
+  }
+})
+
 describe("reading", () => {
   it("takes no account: anyone clones, and fetches what is pushed later", async () => {
     const clone = join(directory, "clone")
