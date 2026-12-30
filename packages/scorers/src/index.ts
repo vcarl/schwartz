@@ -8,7 +8,7 @@ import type { PromptScore } from "./score-result.ts"
 
 export type { TryStore } from "./code-exec.ts"
 export { scoreExactMatch } from "./exact-match.ts"
-export { removeLeftovers, SANDBOX_IMAGE, SandboxUnavailable } from "./sandbox.ts"
+export { pullSandboxImage, removeLeftovers, SANDBOX_IMAGE, SandboxUnavailable } from "./sandbox.ts"
 export type { PromptScore } from "./score-result.ts"
 
 /**

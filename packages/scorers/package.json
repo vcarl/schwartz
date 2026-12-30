@@ -5,8 +5,7 @@
   "description": "Scorers, scoring rules version, golden corpus (SPEC \u00a77.1).",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./testing": "./src/testing.ts"
+    ".": "./src/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

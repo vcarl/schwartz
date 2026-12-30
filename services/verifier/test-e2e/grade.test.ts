@@ -1,7 +1,10 @@
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
 import { PgClient } from "@effect/sql-pg"
-import { beforeAll, expect, layer } from "@effect/vitest"
+import { beforeAll, expect, layer, onTestFinished } from "@effect/vitest"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
   buildRequest,
@@ -22,8 +25,7 @@ import {
 } from "@schwartz/contracts/fixtures"
 import type { JobFile } from "@schwartz/contracts/job-file"
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
-import { scorerDigest } from "@schwartz/scorers"
-import { pullSandboxImage } from "@schwartz/scorers/testing"
+import { pullSandboxImage, scorerDigest } from "@schwartz/scorers"
 import { ConfigProvider, Effect, Layer } from "effect"
 import { drain, gradeNext } from "../src/grade.ts"
 
@@ -141,7 +143,7 @@ const seed = (
 
 let nextLogIndex = 0
 
-beforeAll(pullSandboxImage, 600_000)
+beforeAll(() => Effect.runPromise(pullSandboxImage), 600_000)
 
 const sweep = drain(new Map(), Number.POSITIVE_INFINITY)
 
@@ -153,6 +155,17 @@ const grades = (ticketId: string) =>
       WHERE e.ticket_id = ${ticketId} ORDER BY e.input_digest, e.sample`
     return rows
   })
+
+/** For a verifier in a process of its own, on this test's database. */
+const processEnv = Effect.gen(function* () {
+  const sql = yield* PgClient.PgClient
+  const name = (yield* sql<{ name: string }>`SELECT current_database() AS name`)[0]?.name
+  return {
+    ...process.env,
+    ...env,
+    DATABASE_URL: `postgres://schwartz:schwartz@127.0.0.1:${process.env["SCHWARTZ_PG_PORT"] ?? "55432"}/${name}`,
+  }
+})
 
 layer(
   Layer.mergeAll(
@@ -304,10 +317,82 @@ layer(
     }),
   )
 
+  it.effect(
+    "the sandbox's image is fetched beside the grading, which waits only where it needs it (SPEC §5.2)",
+    () =>
+      Effect.gen(function* () {
+        // A machine without the image. `docker create` must not fetch it in the time of a grading.
+        const dir = mkdtempSync(join(tmpdir(), "docker-shim-"))
+        const pulling = join(dir, "pulling")
+        const docker = (pull: string) =>
+          writeFileSync(
+            join(dir, "docker"),
+            `#!/bin/sh
+case "$1 $*" in
+  "image "*) exit 1 ;;
+  "pull "*) ${pull} ;;
+  "create "*"--pull never"*) echo "No such image" >&2; exit 1 ;;
+  "create "*) exec sleep 600 ;;
+esac
+`,
+            { mode: 0o755 },
+          )
+        const env2 = {
+          ...(yield* processEnv),
+          PATH: `${dir}${delimiter}${process.env["PATH"]}`,
+        }
+        const main = new URL("../src/main.ts", import.meta.url).pathname
+        const verifier = (...args: Array<string>) => {
+          const child = spawn(process.execPath, [main, "run", ...args], { env: env2 })
+          onTestFinished(() => void child.kill("SIGTERM"))
+          const said = { text: "" }
+          child.stderr.on("data", (d: Buffer) => {
+            said.text += d
+          })
+          return { child, said, ended: new Promise((r) => child.once("close", r)) }
+        }
+        const code = yield* seed(undefined, fakeCodeJobFile)
+        const plain = yield* seed()
+
+        // While the pull goes on, and a stop ends both.
+        docker(`echo $$ > '${pulling}'; exec sleep 600`)
+        const running = verifier()
+        yield* Effect.promise(() =>
+          expect.poll(() => existsSync(pulling), { timeout: 30_000 }).toBe(true),
+        )
+        while ((yield* grades(plain.ticketId)).length < 4)
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 50)))
+        const pid = Number(readFileSync(pulling, "utf8"))
+        const isAlive = () => {
+          try {
+            return process.kill(pid, 0)
+          } catch {
+            return false
+          }
+        }
+        expect(isAlive()).toBe(true)
+        running.child.kill("SIGTERM")
+        yield* Effect.promise(() => running.ended)
+        yield* Effect.promise(() => expect.poll(isAlive, { timeout: 10_000 }).toBe(false))
+
+        // A pull that fails is said in one line, and the grading goes on.
+        const later = yield* seed()
+        docker('echo "no such host" >&2; exit 1')
+        const once = verifier("--once")
+        expect(yield* Effect.promise(() => once.ended)).toBe(1)
+        expect(once.said.text.split("\n").filter((l) => l.includes("no such host"))).toEqual([
+          "the sandbox's image could not be fetched, so answers that are code wait: no such host",
+        ])
+        expect(yield* grades(later.ticketId)).toHaveLength(4)
+        // For the tests after this one, which have the image.
+        expect(yield* sweep).toEqual({ graded: 1, failed: 0 })
+        expect(yield* grades(code.ticketId)).not.toEqual([])
+      }),
+  )
+
   it.effect("a damaged result is skipped, the next one is graded, and the process says so", () =>
     Effect.gen(function* () {
       const store = yield* ArtifactStore
-      const sql = yield* PgClient.PgClient
       // Queued first, so it is the one the verifier meets first.
       const bad = yield* seed()
       const good = yield* seed()
@@ -317,13 +402,7 @@ layer(
       expect(yield* grades(bad.ticketId)).toEqual([])
       expect(yield* grades(good.ticketId)).toHaveLength(4)
 
-      const name = (yield* sql<{ name: string }>`SELECT current_database() AS name`)[0]?.name
-      const env2 = {
-        ...process.env,
-        ...env,
-        S3_ENDPOINT: endpoint,
-        DATABASE_URL: `postgres://schwartz:schwartz@127.0.0.1:${process.env["SCHWARTZ_PG_PORT"] ?? "55432"}/${name}`,
-      }
+      const env2 = yield* processEnv
       const run = () =>
         Effect.promise(
           () =>
