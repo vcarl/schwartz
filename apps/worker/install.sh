@@ -235,7 +235,14 @@ esac
 echo >&2
 echo "Installed $bin/schwartz-worker." >&2
 if [ -n "$other_key" ]; then
-  echo "This machine goes on trusting the release key it had, which is not the one in this code. If the node's owner told you, by phone or message, that they changed it: schwartz-worker update trust $other_key" >&2
+  echo "
+STOP. This machine already trusts a release key, and it is not the one in this code. One of the two is wrong, unless the node's owner changed their key.
+
+  It trusts:  $(cat "$data/update/key")
+  The code:   $other_key
+
+Do not join, start the worker or approve an update before the owner has told you, by phone or message, which one is theirs. Whoever holds the other could choose what this machine runs. This machine still trusts the one it had. What to do then is in docs/JOIN-REFERENCE.md, under Updates, \"Another key\"." >&2
+  exit 1
 fi
 name=schwartz-worker
 case ":$PATH:" in
