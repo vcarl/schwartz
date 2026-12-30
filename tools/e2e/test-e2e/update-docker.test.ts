@@ -201,6 +201,11 @@ beforeAll(async () => {
     UPDATE_SECONDS: "1",
   }
   await install()
+  // As `join` leaves it.
+  await writeFile(
+    join(dir, "home/.local/share/schwartz-worker/update/node"),
+    `http://${hostIp}:${new URL(s.origin).port} ${s.coordinatorPublicKey}\n`,
+  )
   // The node of these tests is at a private address.
   await command("network", "allow", hostIp)
   const request = JSON.parse((await command("init")).stdout()) as { machineKeyId: string }
@@ -343,6 +348,37 @@ it.each([
   },
   400_000,
 )
+
+it("comes back though the trial filled the disk (SPEC §5.8)", async () => {
+  // A disk of its own, in memory, which lasts as long as a container uses it.
+  const small = `${NAME}-small`
+  await docker(
+    ...["volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs"],
+    ...["--opt", "o=size=4m,uid=1000,gid=1000,mode=700", small],
+  )
+  const use = ["--user", "1000:1000", "--network", "none", "--volume", `${small}:/data`]
+  const holder = (
+    await docker("run", "--detach", "--init", ...use, "--entrypoint", "sleep", NAME, "600")
+  ).trim()
+  try {
+    const inside = (script: string) => docker("exec", holder, "sh", "-c", script)
+    const home = (what: string) => docker("run", "--rm", ...use, NAME, "home", what)
+    await inside("mkdir /data/weights && echo mine > /data/kept && echo model > /data/weights/one")
+    await home("save")
+    // Until nothing more fits, in every place that it can reach.
+    await inside(
+      "echo spoiled > /data/kept; for f in /data/weights/one /data/weights/junk /data/lock-junk /data/junk; do cat /dev/zero >> $f 2> /dev/null; done; true",
+    )
+    await expect(inside("echo more > /data/more")).rejects.toThrow("No space left")
+    await home("restore")
+    expect(await inside("cat /data/kept; ls -A /data /data/weights")).toBe(
+      "mine\n/data:\nkept\nlock\nweights\n\n/data/weights:\n",
+    )
+  } finally {
+    await docker("rm", "-f", holder)
+    await docker("volume", "rm", small)
+  }
+})
 
 it("removes what older versions and builds left behind, and nothing else (SPEC §5.8)", async () => {
   delete env["TRIAL_SECONDS"]

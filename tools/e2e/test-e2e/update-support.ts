@@ -232,6 +232,12 @@ export const machine = async (name: string, repo: Repository, extra: NodeJS.Proc
   await run("sh", [join(repo.dir, "apps/worker/install.sh")], {
     env: { ...env, SCHWARTZ_COMMIT: repo.first, SCHWARTZ_REPO: join(repo.dir, ".git") },
   })
+  // As `join` leaves it.
+  await mkdir(join(data, "update"), { recursive: true })
+  await writeFile(
+    join(data, "update/node"),
+    `${env.COORDINATOR_URL} ${env.COORDINATOR_PUBLIC_KEY}\n`,
+  )
   const commandWith = async (more: NodeJS.ProcessEnv, ...args: Array<string>) => {
     const proc = spawnCommand(join(bin, "schwartz-worker"), args, { ...env, ...more })
     return { code: await proc.exited, stdout: proc.stdout(), stderr: proc.stderr() }
