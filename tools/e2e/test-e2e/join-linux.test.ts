@@ -229,8 +229,9 @@ describe("Linux on CPU", () => {
       async () => (await alice.page.getByLabel("Enrollment command").count()) === 0,
     )
     await waitFor("the models", async () => proc.stderr().includes("Which one?"))
+    // Its input stays open, as a terminal does.
+    type("9")
     type("1")
-    proc.child.stdin?.end()
     await ok(await logged("Join", join_, proc))
     expect(proc.stderr()).toMatch(/1\) .* stand-in/)
     expect(proc.stderr()).toContain("Chosen: stand-in")

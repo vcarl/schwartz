@@ -273,15 +273,20 @@ const askForOne = async (count: number): Promise<number | null> => {
   const prompt = () =>
     process.stderr.write(`\nWhich one? Type its number, or nothing for none now: `)
   prompt()
-  for await (const line of createInterface({ input: process.stdin })) {
-    const answer = line.trim()
-    if (answer === "") break
-    if (/^\d+$/.test(answer) && Number(answer) >= 1 && Number(answer) <= count)
-      return Number(answer) - 1
-    say(`Type a number from 1 to ${count}.`)
-    prompt()
+  try {
+    for await (const line of createInterface({ input: process.stdin })) {
+      const answer = line.trim()
+      if (answer === "") break
+      if (/^\d+$/.test(answer) && Number(answer) >= 1 && Number(answer) <= count)
+        return Number(answer) - 1
+      say(`Type a number from 1 to ${count}.`)
+      prompt()
+    }
+    return null
+  } finally {
+    // A terminal stays open, and would keep this program from ending.
+    process.stdin.destroy()
   }
-  return null
 }
 
 /** `model list` and `model choose`: what the node offers this machine. `asking`: by a number. */
@@ -301,7 +306,7 @@ const chooseModels = (wanted: ReadonlyArray<string>, asking = false) =>
       ref.artifactDigest,
     )).toSorted((a, b) => Number(tooBig(a)) - Number(tooBig(b)))
     if (asking && offers.length > 0) {
-      say("\nThe models that this machine can run, with what it has to download:\n")
+      say("\nThe models that the node has for this machine, with what there is to download:\n")
       for (const [i, offer] of offers.entries())
         say(
           `${String(i + 1).padStart(3)})  ${sizeOf(offer).padStart(9)}  ${offer.name}${tooBig(offer) ? `  (more than the ${gib(memory)} of memory here)` : ""}`,
