@@ -156,6 +156,20 @@ const tags = async () =>
   (await lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", NAME)).sort()
 const tag = ({ id }: { id: string }) => `${NAME}:${id.slice(0, 12)}`
 
+/** By hand, from the owner's copy as it is now. */
+const install = async () => {
+  const { code, stderr } = await finished(
+    spawnCommand("sh", [join(repo, "apps/worker/install.sh")], env),
+  )
+  expect(code, stderr).toBe(0)
+  // What the console's command would bring. Every version's image is made from this one, and has it too.
+  const context = join(s.dir, "node-address")
+  await writeContext(context, {
+    Dockerfile: `FROM ${NAME}\nENV COORDINATOR_URL=http://${hostIp}:${new URL(s.origin).port} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}\n`,
+  })
+  await docker("build", "--quiet", "--tag", NAME, context)
+}
+
 beforeAll(async () => {
   ;({ scenario: s, close } = await startScenario({
     reachableFromContainers: true,
@@ -186,16 +200,7 @@ beforeAll(async () => {
     POLL_SECONDS: "1",
     UPDATE_SECONDS: "1",
   }
-  const { code, stderr } = await finished(
-    spawnCommand("sh", [join(repo, "apps/worker/install.sh")], env),
-  )
-  expect(code, stderr).toBe(0)
-  // What the console's command would bring. Every version's image is made from this one, and has it too.
-  const context = join(s.dir, "node-address")
-  await writeContext(context, {
-    Dockerfile: `FROM ${NAME}\nENV COORDINATOR_URL=http://${hostIp}:${new URL(s.origin).port} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}\n`,
-  })
-  await docker("build", "--quiet", "--tag", NAME, context)
+  await install()
   // The node of these tests is at a private address.
   await command("network", "allow", hostIp)
   const request = JSON.parse((await command("init")).stdout()) as { machineKeyId: string }
@@ -393,4 +398,18 @@ it("removes what older versions and builds left behind, and nothing else (SPEC Â
   expect(await exists(others)).toBe(true)
   await docker("image", "rm", others)
   await works("at-the-end")
+}, 600_000)
+
+it("keeps the machine, its key and its data when a new version is installed by hand", async () => {
+  await service?.stop()
+  const before = await data()
+  // The Dockerfile of the last update was one that must not run.
+  await git("checkout", "--quiet", first, "--", "apps/worker/Dockerfile", "apps/worker/install.sh")
+  await commit("by hand", { "docs/new.md": "by hand\n" })
+  const now = await git("rev-parse", "HEAD")
+  await install()
+  expect(await data()).toBe(before)
+  service = startService()
+  await reaches("waiting", now)
+  await works("after-by-hand")
 }, 600_000)
