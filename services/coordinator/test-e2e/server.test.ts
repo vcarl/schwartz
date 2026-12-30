@@ -253,8 +253,8 @@ it("a worker that hangs up on finalize still ends its ticket, after one body", a
 
     const { answer, ms } = await waited
     expect(answer.body).toMatchObject({ verdict: "accepted" })
-    // Examining the body a second time would take as long again, on any machine.
-    expect(ms).toBeLessThan(2 * oneBody)
+    // Examining the body a second time would make it 2, on any machine. It is about 1.01.
+    expect(ms).toBeLessThan(1.5 * oneBody)
     expect((await finalize()).body).toMatchObject({ verdict: "accepted" })
     expect(await cli("usage", attacker.jobId)).toMatchObject([{ outcome: "accepted" }])
   } finally {
