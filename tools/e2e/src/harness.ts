@@ -303,6 +303,8 @@ export const startScenario = async (
       ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),
       ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
       LEASE_SECONDS: String(options.leaseSeconds ?? LEASE_SECONDS),
+      // The only worker gets a job that it failed again at once, or a test would wait ten minutes.
+      RETRY_SECONDS: "1",
     }
     const coordinator = (args: Array<string>) =>
       spawnProc("services/coordinator/src/main.ts", args, env)
