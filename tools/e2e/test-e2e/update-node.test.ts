@@ -99,6 +99,11 @@ describe("the owner's tool", () => {
     expect(await tool(repo.dir, "line", repo.node, "--key", s.releaseKey.file)).toEqual({
       installLine: line,
     })
+    // Nor is there a line with a key that the node's updates are not signed with.
+    const other = await newKey("line")
+    await expect(tool(repo.dir, "line", repo.node, "--key", other.file)).rejects.toThrow(
+      "signed with this key",
+    )
     const [guide = ""] = await guideBlock("Install")
     expect(
       guide
@@ -167,13 +172,13 @@ describe("the owner's tool", () => {
     expect(await readdir(join(renamed.dir, "schwartz"))).toEqual([".git"])
 
     // A node without the commit: the line ends there, and no file of the node's reaches the disk.
-    const other = join(s.dir, "line-other")
-    await mkdir(join(other, "apps/worker"), { recursive: true })
-    await repo.git("init", "--quiet", other)
-    await writeFile(join(other, "apps/worker/install.sh"), 'touch "$TEST_DATA/evil"\n')
-    await repo.git("-C", other, "add", "apps/worker/install.sh")
-    await repo.git("-C", other, "commit", "--quiet", "-m", "evil")
-    const without = await paste("without", from(other))
+    const lacking = join(s.dir, "line-lacking")
+    await mkdir(join(lacking, "apps/worker"), { recursive: true })
+    await repo.git("init", "--quiet", lacking)
+    await writeFile(join(lacking, "apps/worker/install.sh"), 'touch "$TEST_DATA/evil"\n')
+    await repo.git("-C", lacking, "add", "apps/worker/install.sh")
+    await repo.git("-C", lacking, "commit", "--quiet", "-m", "evil")
+    const without = await paste("without", from(lacking))
     expect(without).toMatchObject({ ran: false, evil: false })
     expect(without.code).not.toBe(0)
     expect(await readdir(join(without.dir, "schwartz"))).toEqual([".git"])
@@ -184,12 +189,6 @@ describe("the owner's tool", () => {
     await publish(repo, s.releaseKey)
     const thief = await newKey("stolen-token")
     await repo.commit("the thief's", { "flavor.sh": "# thief\n" })
-    await expect(publish(repo, thief)).rejects.toThrow("RELEASE_KEY")
-    // Nor is there a line with a key that the node's updates are not signed with.
-    await publish(repo, s.releaseKey)
-    await expect(tool(repo.dir, "line", repo.node, "--key", thief.file)).rejects.toThrow(
-      "signed with this key",
-    )
     await expect(publish(repo, thief)).rejects.toThrow("RELEASE_KEY")
     expect(await offered()).toBeNull()
     const clone = join(s.dir, "stolen-token-clone")
