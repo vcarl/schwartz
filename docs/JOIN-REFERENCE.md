@@ -130,6 +130,7 @@ schwartz-worker network forbid 192.168.1.20
 
 - **You need this** if the node's storage is at another private address, or if the node moves to one. The worker's log then names the address that it was refused. Allow it only if you know that it is the node or its storage: a hacked node could name your router.
 - **How it works:** a small container, `schwartz-worker-guard`, owns the worker's network and filters what leaves it. Your firewall is not touched. The worker does not start without it, and ends with it.
+- **After you join another node,** the old node's private address stays allowed until you run `schwartz-worker network forbid <address>`.
 - **All ports** of an allowed address are open to the worker. If the node runs on a machine with other services, protect those with a password or that machine's firewall.
 - **It does not cover** your router under your home's public address, nor devices that have a public IPv4 address of their own. Set a good password on the router. The worker uses no IPv6.
 - **On a Mac** there is no such guard.
