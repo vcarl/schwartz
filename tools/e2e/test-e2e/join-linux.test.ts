@@ -162,7 +162,7 @@ describe("Linux on CPU", () => {
     const [example = ""] = await guideBlock("Install")
     const install = example
       .replace("https://node.example.org", node)
-      .replace("FULL_COMMIT_ID", commit)
+      .replaceAll("FULL_COMMIT_ID", commit)
     // The tool prints what the guide shows. It knows only the address that the owner pushes to.
     expect(installLine.replace(s.coordinatorUrl, node)).toBe(install)
     const installed = await ok(await logged("Install", install, inMachine(install, false)))

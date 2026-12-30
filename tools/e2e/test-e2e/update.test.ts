@@ -712,6 +712,17 @@ describe("the owner's tool", () => {
     const from = (url: string) => line.replace(`${s.coordinatorUrl}/schwartz.git`, url)
     expect(await paste("named", from(bare))).toMatchObject({ code: 0, ran: true, evil: false })
 
+    // Nor with the other hash, where the id is no id, but still a name that a branch can have.
+    const fork = await repository("line-fork", "sha256")
+    const forkBare = join(s.dir, "line-fork.git")
+    await repo.git("clone", "--quiet", "--bare", fork.dir, forkBare)
+    for (const ref of [`heads/${id}`, `tags/${id}`])
+      await writeFile(join(forkBare, "refs", ref), `${fork.first}\n`)
+    await writeFile(join(forkBare, "HEAD"), `ref: refs/heads/${id}\n`)
+    const renamed = await paste("other-hash", from(forkBare))
+    expect(renamed).toMatchObject({ code: 1, ran: false })
+    expect(await readdir(join(renamed.dir, "schwartz"))).toEqual([".git"])
+
     // A node without the commit: the line ends there, and no file of the node's reaches the disk.
     const other = join(s.dir, "line-other")
     await mkdir(join(other, "apps/worker"), { recursive: true })

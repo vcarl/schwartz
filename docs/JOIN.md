@@ -31,7 +31,7 @@ docker run --rm --gpus all ubuntu nvidia-smi
 Paste the line that the owner sent you. It looks like this, with another address and id:
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
+git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
 ```
 
 > **Take this line only from the owner, by phone or message. Never from a web page, the node's own included.** The long id in it names the exact code. Git compares it with what it gets, and stops if anything differs. So nobody can give you other code, not even someone who has taken over the node, unless they also choose the id. That is why the console never shows this line.

@@ -105,15 +105,16 @@ const offeredBy = async (url: string) =>
 
 /**
  * What installs a worker from a node that may have been taken over (SPEC §4.16). `-n`: git checks
- * nothing out before the id is known. `reset`: `git checkout <id>` would prefer a branch of that name,
- * and a node can make `clone` create one.
+ * nothing out before the id is known. A node can make `clone` create a branch that is named like the
+ * id: `git checkout <id>` would prefer it, hence `reset`. In a repository with the other hash the id is
+ * no id, and any command would take the branch, hence `rev-parse`, which prints only a true id as it is.
  */
 const installLine = (address: string, commit: string): string => {
   const url = new URL(address)
   url.username = ""
   url.password = ""
   const plain = /^[\w.:/~%-]+$/.test(url.href) ? url.href : `'${url.href.replaceAll("'", "%27")}'`
-  return `git clone -n ${plain} schwartz && cd schwartz && git reset -q --hard ${commit} && sh apps/worker/install.sh`
+  return `git clone -n ${plain} schwartz && cd schwartz && test $(git rev-parse ${commit}) = ${commit} && git reset -q --hard ${commit} && sh apps/worker/install.sh`
 }
 
 const showLine = (address: string, commit: string) => {

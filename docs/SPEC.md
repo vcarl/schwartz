@@ -317,14 +317,14 @@ What each party can do:
 **Installing by hand** is the one time that no signature is checked. The owner sends the operator one line, by phone or message, that the signing tool prints:
 
 ```
-git clone -n <node>/schwartz.git schwartz && cd schwartz && git reset -q --hard <full commit id> && sh apps/worker/install.sh
+git clone -n <node>/schwartz.git schwartz && cd schwartz && test $(git rev-parse <id>) = <id> && git reset -q --hard <id> && sh apps/worker/install.sh
 ```
 
-Git itself does the comparing. It computes the id of everything it received from the content, so either the files on the disk are those of the commit that the owner named, the release key among them, or the line stops before anything of them runs.
+`<id>` is the full commit id. Git itself does the comparing. It computes the id of everything it received from the content, so either the files on the disk are those of the commit that the owner named, the release key among them, or the line stops before anything of them runs.
 
 - **The line never comes from the node.** Whoever names the commit chooses the code, so the console does not show the line or any part of it, and says that it comes from the owner. A node that was taken over would show its own.
 - **Nothing is checked out before the id is known**: `-n` leaves the files that the node proposes in the repository, where git runs none of them.
-- **`reset`, not `checkout`.** `git checkout <id>` prefers a local branch of that name, and `git clone` creates the branch that the node's `HEAD` names. A node can so give out a branch that is named like the id and holds other code. `git reset` takes a full id for a commit and nothing else.
+- **A name is not taken for the id.** `git clone` creates the branch that the node's `HEAD` names, and that name can be the id, on a branch that holds other code. `git checkout <id>` prefers such a branch, so the line uses `git reset`, which prefers the commit. In a repository that uses git's other hash the id has the wrong length and is no commit for any command, only a name. `git rev-parse` prints a full id as it is, and for a name the commit behind it, so comparing the two stops the line before a file is written.
 
 If the owner can only say it, the first 20 characters of the id do. The operator clones without a checkout, compares them with what `git rev-parse --short=20 HEAD` prints, and only then checks out `HEAD`. A node that wants other code to have the same 20 characters has to find them by trial, which takes some 2^80 attempts whichever hash the repository uses. Fewer characters would not be honest: 10 are found in minutes.
 

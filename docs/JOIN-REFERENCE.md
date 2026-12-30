@@ -59,11 +59,12 @@ After a crash or a power cut the worker starts again, and continues the job it h
 ## The owner's line
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
+git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
 ```
 
-- **`-n`** fetches the code without putting any of it on your disk as files. **`git reset`** then takes the one commit with that id. Git computes the id from everything the commit holds, so no other code can have it. The rest of the line runs only if that worked. It is not `git checkout`, which a hostile node can trick into taking a branch that is named like the id.
+- **`-n`** fetches the code without putting any of it on your disk as files. **`test`** makes sure that git takes the id for an id: a hostile node could give a branch that very name. **`git reset`** then takes the one commit with that id, which `git checkout` would not do for sure. Git computes the id from everything the commit holds, so no other code can have it. The rest of the line runs only if all of that worked.
 - **The commit also holds the owner's release key**, which signs updates. Installing pins it on your machine, unless one is pinned already.
+- **It ends with a warning that a name `is ambiguous`:** the node did just that. Do not go on, and tell the owner.
 - **`Could not parse object`:** the node does not have that commit. Nothing was run. Ask the owner; delete the `schwartz` directory before you try again.
 - **`already exists`:** there is a directory `schwartz` here. If the line got as far as `install.sh` before, go on with the command that it printed. Otherwise use the line in another directory.
 - **`not found`:** the node hosts no code of its own. Its owner sends a line with another address. No site is proof of what it sends you, however well known; the id is.
