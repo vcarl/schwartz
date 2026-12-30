@@ -27,6 +27,7 @@ import {
   startScenario,
   waitFor,
 } from "../src/harness.ts"
+import { guideBlock } from "../src/join-guide.ts"
 import { jobState, updateStatus } from "../src/queries.ts"
 
 const run = promisify(execFile)
@@ -683,11 +684,22 @@ describe("the owner's tool", () => {
     // The push token does not go out with it.
     expect(line).toContain(` ${s.coordinatorUrl}/schwartz.git schwartz && `)
     expect(await tool(repo.dir, "line", repo.node)).toEqual({ installLine: line })
+    const [guide = ""] = await guideBlock("Install")
+    expect(
+      guide
+        .replace("https://node.example.org", s.coordinatorUrl)
+        .replaceAll("FULL_COMMIT_ID", repo.first),
+    ).toBe(line)
+    // Where a person's CDPATH may lead: another directory of that name.
+    const elsewhere = join(s.dir, "line-elsewhere")
+    await repo.git("clone", "--quiet", repo.dir, join(elsewhere, "schwartz"))
+    await writeFile(join(elsewhere, "schwartz/flavor.sh"), "unsaved work\n")
     const paste = async (name: string, pasted: string) => {
       const dir = join(s.dir, `line-${name}`)
       await mkdir(dir)
       const env = {
         ...process.env,
+        CDPATH: elsewhere,
         TEST_BIN: dir,
         TEST_DATA: dir,
         SCHWARTZ_COMMIT: "",
@@ -698,6 +710,7 @@ describe("the owner's tool", () => {
       return { code, ran: existsSync(join(dir, "ran")), evil: existsSync(join(dir, "evil")), dir }
     }
     expect(await paste("good", line)).toMatchObject({ code: 0, ran: true })
+    expect(await readFile(join(elsewhere, "schwartz/flavor.sh"), "utf8")).toBe("unsaved work\n")
 
     // The node's owner did not write this. Its branch has the very name that the line asks for, and
     // is the one that a clone starts on: `git checkout <id>` would take it.

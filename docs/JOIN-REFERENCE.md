@@ -59,7 +59,7 @@ After a crash or a power cut the worker starts again, and continues the job it h
 ## The owner's line
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
+git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
 ```
 
 - **`-n`** fetches the code without putting any of it on your disk as files. **`test`** makes sure that git takes the id for an id: a hostile node could give a branch that very name. **`git reset`** then takes the one commit with that id, which `git checkout` would not do for sure. Git computes the id from everything the commit holds, so no other code can have it. The rest of the line runs only if all of that worked.
@@ -72,7 +72,7 @@ git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && te
 - **If the owner can only tell you,** they read out the first 20 characters of the id:
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd schwartz && git rev-parse --short=20 HEAD
+git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && git rev-parse --short=20 HEAD
 ```
 
 **Compare all 20 characters** with the owner's. Only if they are the same: `git reset -q --hard && sh apps/worker/install.sh`. Fewer characters would not do: whoever took over the node could make other code that has the same first 10.
@@ -116,7 +116,7 @@ What to look for in `show`: `apps/worker/install.sh`, `apps/worker/launcher.sh` 
 
 - **Pause:** press **Drain** for the machine in the console. It finishes its job and gets no new one until you resume it.
 - **Stop:** `schwartz-worker service remove`. A job in progress goes to another machine, so drain first if you can wait.
-- **Update by hand:** only a worker from before [updates](#updates) needs this. Use the [owner's line](#the-owners-line) in a new directory, then run `schwartz-worker service install`. If the installer says that this machine trusts another release key, do what it says.
+- **Update by hand:** only a worker from before [updates](#updates) needs this. Use the [owner's line](#the-owners-line) in a new directory, then run `schwartz-worker service install`. If the installer says that this machine trusts another release key, stop, and ask the owner by phone or message which key is theirs.
   If `doctor` or the worker then says that a model was chosen in an older format, choose it again with `schwartz-worker model choose`. Its files stay, so nothing is downloaded again. If it says that the node does not know this version of the worker, the node has to be updated first; tell its owner.
 - **Changed hardware:** a machine whose processor, memory or GPUs changed must join again, with `schwartz-worker join`. Its models stay.
 - **Leave:** press **Revoke** for the machine in the console, then:
@@ -125,7 +125,7 @@ What to look for in `show`: `apps/worker/install.sh`, `apps/worker/launcher.sh` 
 schwartz-worker uninstall
 ```
 
-It removes the service, the program and all its versions. It asks whether to delete the machine's identity and its models too: say `yes` when you leave for good, and Enter if you want to install again and go on as the same machine. It leaves alone what it did not make: Docker, Docker's cache of the build, and the directory with the code. It names them, with the commands that delete them.
+It removes the service, the program and all its versions. It asks whether to delete the machine's identity and its models too: say `yes` when you leave for good, and Enter if you want to install again and go on as the same machine. It leaves alone what it did not make: Docker, the image it was built on, the cache of the build, and the directory with the code. It names them.
 
 ## What the worker can and cannot do
 
@@ -147,7 +147,7 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 | Message | What to do |
 |---|---|
 | `another worker is running with this WORKER_HOME` | The service is running. For `run` by hand, remove it first: `schwartz-worker service remove`. |
-| `The node offers this machine no model` | Send the owner the command in the message. They run it on the node, once for all machines like yours. |
+| `The node offers this machine no model` | Tell the owner what the message says about your build: its name and digest. They know the command that registers it, once for all machines like yours. |
 | `the hardware or the runtime's backend changed` | Join again, as above. If you changed nothing, a GPU is missing: `nvidia-smi` shows whether the driver sees it. |
 | `model spec ... withdrawn` | The model did not load, and the line says why. It is tried again later by itself. Out of memory is the usual reason: drop the model or close other programs. |
 | `these models get no work here` | The lines below it name each model and what to do. `doctor` lists the same. |
