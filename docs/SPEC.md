@@ -338,7 +338,7 @@ Workers get their code from their node, which may run a fork. A node is on the i
   - The code of an update that is built runs, if at all, under the same limits and without the worker's data.
   - It still has the GPUs, the machine's key, the public internet and as much memory, processor time and disk as it takes; and a bug in the kernel or the container engine is another matter.
   - On a Mac an update has the rights of the user.
-  - Tried with Docker Desktop on a Mac, with hostile versions among the updates. Not tried yet: Docker on native Linux, WSL2, rootless Podman, and a machine with an NVIDIA GPU.
+  - Attacked with Docker Desktop on a Mac, with hostile versions among the updates. On Ubuntu with Docker the tests in `update-docker.test.ts` and `join-linux.test.ts` pass in CI. Not tried yet: WSL2, rootless Podman, a machine with an NVIDIA GPU, a restart of Docker on native Linux, and a machine that has a public address itself.
 - **While an update waits**, or after one is refused or fails, the worker goes on with the version it has.
   - If the node stops accepting that version, the worker gets no work until its operator approves an update; nothing is installed for that reason.
 - **Where it is enforced.** The pin, the mode, the approval and the newest accepted time are kept outside what the running worker can write.

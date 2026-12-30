@@ -33,7 +33,7 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update-docker.test.ts`, `tools/e2e/test-e2e/update-automatic.test.ts`.
 
-The container and its filter were tried with Docker Desktop on a Mac, against versions made to break out. They were not tried yet with Docker on native Linux, WSL2, rootless Podman or an NVIDIA GPU.
+The container and its filter were attacked with Docker Desktop on a Mac, by versions made to break out. On Ubuntu with Docker only the tests of this repository run, at every change: forbidden private addresses are refused, the worker ends with its filter, and a bad update is undone. Not tried yet: WSL2, rootless Podman, an NVIDIA GPU, a restart of Docker on Linux, and a machine that has a public address itself.
 
 What the container does not hold back:
 
