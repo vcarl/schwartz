@@ -35,7 +35,8 @@ afterAll(() => rm(scratch, { recursive: true, force: true }))
 
 /**
  * One line for each call, with \x1f between the arguments. Files in $FAKE steer it: `fail-<what>`
- * makes that fail, `offer` and `bundle` are what the node has.
+ * makes that fail, `offer` and `bundle` are what the node has. With `lies` the image of every update
+ * answers as a hostile version would.
  */
 const DOCKER = `#!/bin/sh
 { printf '%s\\037' "$@" | tr '\\n' ' '; echo; } >> "$FAKE/calls"
@@ -50,6 +51,18 @@ case "$1 $2" in
   'build '*) echo schwartz-worker:latest >> "$FAKE/images" ;;
   'exec '*) case "$*" in *' -e '*) ! fails probe ;; *) ! fails rules ;; esac ;;
   'run '*)
+    case "$*" in
+      *--detach* | *schwartz-worker-build*) ;;
+      *' schwartz-worker:'[0-9a-f]*'main.ts '*)
+        if [ -e "$FAKE/lies" ]; then
+          case "$*" in
+            *'main.ts offer') cat "$FAKE/lies"; exit ;;
+            *'main.ts bundle '*) echo 'no bundle'; exit ;;
+            *'main.ts release-key '* | *'main.ts restart '*) exit 1 ;;
+            *'main.ts home '*) touch "$FAKE/lied"; exit 0 ;;
+          esac
+        fi ;;
+    esac
     case "$*" in
       *--detach*) if fails guard; then echo 'no guard for you' >&2; exit 1; fi; touch "$FAKE/guard" ;;
       *schwartz-worker-build*) cat > "$FAKE/built.tar"; ! fails build ;;
@@ -124,12 +137,38 @@ const machine = async () => {
   let minute = 0
   /** Commits, and has the node offer it as an update of this id. */
   const offers = async (id: string, files: Readonly<Record<string, string | null>>) => {
-    const next = await commit(files)
+    return bundle(id, await commit(files))
+  }
+  const bundle = async (id: string, next: string) => {
     await git("update-ref", "refs/heads/update", next)
     await git("bundle", "create", "--quiet", join(fake, "bundle"), "refs/heads/update")
     const at = `2026-06-02T00:00:0${minute++}.000Z`
     await writeFile(join(fake, "offer"), `waiting ${id} ${at} ${next} ${"b".repeat(64)} 10\n`)
     return next
+  }
+  /** 320 MB in some files of the same content, or directories in directories that name 10^9 files. */
+  const offersBomb = async (id: string, kind: "big" | "names") => {
+    const text = kind === "big" ? `${"x".repeat(99)}\n`.repeat(200_000) : ""
+    await writeFile(join(fake, "blob"), text)
+    const blob = await git("hash-object", "-w", join(fake, "blob"))
+    const tree = async (type: string, object: string, count: number) => {
+      const mode = type === "blob" ? "100644" : "040000"
+      const lines = Array.from({ length: count }, (_, i) => `${mode} ${type} ${object}\tf${i}\n`)
+      await writeFile(join(fake, "tree"), lines.join(""))
+      return (
+        await run("/bin/sh", ["-c", `git -C '${code}' mktree < '${join(fake, "tree")}'`], { env })
+      ).stdout.trim()
+    }
+    let top = await tree("blob", blob, kind === "big" ? 16 : 10)
+    for (let deep = 0; kind === "names" && deep < 8; deep++) top = await tree("tree", top, 10)
+    // With the number that says that this command will do, and the first commit behind it.
+    const host = await git("rev-parse", `${first}:apps`)
+    await writeFile(join(fake, "tree"), `040000 tree ${host}\tapps\n040000 tree ${top}\tbomb\n`)
+    const whole = (
+      await run("/bin/sh", ["-c", `git -C '${code}' mktree < '${join(fake, "tree")}'`], { env })
+    ).stdout.trim()
+    const next = await git("commit-tree", whole, "-p", first, "-m", "bomb")
+    return bundle(id, next)
   }
   const calls = async () =>
     (await readFile(join(fake, "calls"), "utf8").catch(() => ""))
@@ -137,7 +176,7 @@ const machine = async () => {
       .filter((l) => l !== "")
       .map((l) => l.split("\x1f").slice(0, -1))
   return {
-    ...{ dir, data, command, fake, install, offers, calls, first },
+    ...{ dir, data, command, fake, install, offers, offersBomb, calls, first },
     worker: (...args: Array<string>) => start(command, args),
     /** Those that started a container with a version's code, since the last call of `forget`. */
     programs: async () =>
@@ -217,7 +256,7 @@ describe("an update (SPEC §5.8)", () => {
     expect(started).toEqual([
       ["schwartz-worker", `${old} home save`],
       [image(ID), `${own} run --trial`],
-      [image(ID), `${own} home forget`],
+      ["schwartz-worker", `${old} home forget`],
       [image(ID), `${own} run`],
     ])
   })
@@ -280,7 +319,11 @@ describe("an update (SPEC §5.8)", () => {
     await it.worker("run")
     await it.worker("update", "mode", "automatic")
     await it.worker("network", "allow", "192.168.1.20")
-    const kept = ["key", "mode", "network", `${key}/newest`]
+    // As a bad version could have left it: that later updates are old, held back or failed.
+    const notes = ["newest", "held", "failed", "approved", "shown"].map((n) => `${key}/${n}`)
+    for (const note of notes)
+      await writeFile(join(it.data, "update", note), `9999-12-31T00:00:00.000Z ${ID}\n`)
+    const kept = ["key", "mode", "network"]
     const before = await Promise.all(kept.map(it.state))
     expect(before).not.toContain(null)
     await it.forget()
@@ -288,6 +331,7 @@ describe("an update (SPEC §5.8)", () => {
     expect(again.code, again.out).toBe(0)
     expect(await Promise.all(kept.map(it.state))).toEqual(before)
     expect(await it.state("version")).toBe(null)
+    expect(await Promise.all(notes.map(it.state))).toEqual(notes.map(() => null))
     // Nor is the volume with its identity and models touched.
     expect((await it.calls()).filter((c) => c.includes("volume"))).toEqual([])
     await it.unset("offer")
@@ -324,6 +368,129 @@ describe("an update (SPEC §5.8)", () => {
     expect(await readFile(it.command)).toEqual(before)
     expect(await it.calls()).toEqual([])
   })
+})
+
+describe("a version that lies (SPEC §5.2)", () => {
+  /** A machine that runs an update whose image answers `lies` when it is asked for an offer. */
+  const lying = async (lies: string) => {
+    const it = await installed()
+    await it.offers(ID, { "a.txt": "a" })
+    await approve(it, ID)
+    expect((await it.worker("run")).out).toContain("Updated to commit")
+    await it.set("lies", lies)
+    await it.forget()
+    return it
+  }
+  const NOW = "2026-06-03T00:00:00.000Z"
+
+  it("is not asked about updates, the key, the data or a restart", async () => {
+    const it = await lying(
+      `current ${NEXT} 9999-12-31T00:00:00.000Z ${"c".repeat(40)} ${NEXT} 10\n`,
+    )
+    // It would hide this one, and claim a time after which nothing counts.
+    const commit = await it.offers(NEXT, { "b.txt": "b" })
+    const shown = await approve(it, NEXT)
+    expect(shown).toContain(commit)
+    expect(await it.state(`${key}/newest`)).toContain("2026-06-02")
+    // It would refuse the command for a stolen key.
+    const other = generateKeyPair().publicKey
+    expect((await it.worker("update", "trust", other)).code).toBe(0)
+    expect((await it.worker("update", "trust", key)).code).toBe(0)
+    await approve(it, NEXT)
+    await it.set("fail-trial")
+    expect((await it.worker("run")).out).toContain("was undone")
+    expect(existsSync(join(it.fake, "lied"))).toBe(false)
+    const enroll = [`--coordinator=https://node.example.org`, `--coordinator-key=${key}`]
+    await it.worker("enroll", ...enroll, `--token=${"A".repeat(22)}`)
+
+    // Of the version itself only what does its work: nothing that this command goes by.
+    const asked = (await it.programs()).map((c) => {
+      const at = c.findIndex((a) => a.endsWith("main.ts"))
+      return [c[at + 1], c[at - 1], c[at]]
+    })
+    for (const what of ["offer", "bundle", "release-key", "home", "restart", "enroll"]) {
+      const answers = asked.filter(([name]) => name === what)
+      expect(answers.length, what).toBeGreaterThan(0)
+      for (const [, from, program] of answers)
+        expect([from, program], what).toEqual(["schwartz-worker", "/app/apps/worker/src/main.ts"])
+    }
+  })
+
+  const good = ["waiting", ID, NOW, "c".repeat(40), "b".repeat(64), "10"]
+  const odd = (at: number, value: string) => good.with(at, value).join(" ")
+  it.each([
+    ["an id that leads elsewhere", odd(1, "abcdef012345/../../../../../project")],
+    ["a short id", odd(1, "abcdef012345")],
+    ["an id in capitals", odd(1, "A".repeat(64))],
+    ["a time in the future", odd(2, "9999-12-31T00:00:00.000Z")],
+    ["a time in another form", odd(2, "2026-06-03")],
+    ["a time with more", odd(2, `${NOW}/..`)],
+    ["a commit that is an option", odd(3, `--upload-pack=x${"c".repeat(26)}`)],
+    ["a bundle that is no digest", odd(4, "*")],
+    ["a size that is no number", odd(5, "1x")],
+    ["a size beyond any update", odd(5, "536870913")],
+    ["a size beyond any number", odd(5, "9".repeat(40))],
+    ["an unknown state", odd(0, "approved-by-owner")],
+    ["one field more", `${good.join(" ")} more`],
+    ["one field less", good.slice(0, 5).join(" ")],
+    ["a second line", `nothing\n${good.join(" ")}`],
+    ["nothing at all", ""],
+  ])("could not steer this command with its answer either: %s", async (_what, answer) => {
+    const it = await installed()
+    // Even if the image that was installed by hand gave it.
+    await it.set("offer", `${answer}\n`)
+    await mkdir(join(it.dir, "home/project/src"), { recursive: true })
+    const shown = await it.worker("update", "show")
+    expect(shown.code).toBe(1)
+    expect(shown.out).toContain("odd form")
+    expect(existsSync(join(it.data, "versions"))).toBe(false)
+    expect(await readdir(join(it.dir, "home/project"))).toEqual(["src"])
+    expect(await it.state(`${key}/newest`)).toBe(null)
+
+    // Nor what was written down of it before.
+    for (const note of ["shown", "approved"]) {
+      await mkdir(join(it.data, "update", key), { recursive: true })
+      const line = answer.slice(answer.indexOf(" ") + 1)
+      await writeFile(join(it.data, "update", key, note), `${line}\n`)
+    }
+    const id = answer.split(" ")[1] ?? ""
+    if (answer.startsWith("waiting ") && answer.split(" ").length !== 6)
+      expect((await it.worker("update", "approve", id)).code).toBe(1)
+    await it.forget()
+    if (!answer.startsWith("approved-by") && !answer.startsWith("nothing")) await it.worker("run")
+    expect((await it.calls()).filter((c) => c.includes("schwartz-worker-build"))).toEqual([])
+    expect(existsSync(join(it.data, "versions"))).toBe(false)
+  })
+})
+
+describe("what an update costs the host (SPEC §5.8)", () => {
+  it.each([
+    ["files that unpack to more than a disk should hold", "big"],
+    ["names without end", "names"],
+  ])(
+    "is limited: %s",
+    async (_what, kind) => {
+      const it = await installed()
+      const commit = await it.offersBomb(ID, kind as "big" | "names")
+      if (kind === "names") {
+        const shown = await it.worker("update", "show")
+        expect(shown.code).toBe(1)
+        expect(shown.out).toContain("too many files")
+        expect(await it.state(`${key}/failed`)).toBe(ID)
+        return
+      }
+      // As automatic mode takes it, which shows nothing first.
+      await it.worker("update", "mode", "automatic")
+      expect((await it.worker("run")).out).toContain("could not be built")
+      expect(await it.state("version")).toBe(null)
+      expect(commit).not.toBe("")
+      expect((await readdir(join(it.data, "versions", ID))).sort()).toEqual(["repo.git"])
+      expect(
+        (await it.calls()).filter((c) => c.includes("schwartz-worker-build") && c[0] === "run"),
+      ).toEqual([])
+    },
+    120_000,
+  )
 })
 
 describe("every container with a version's code (SPEC §5.6)", () => {
@@ -399,6 +566,37 @@ describe("the guard (SPEC §5.6)", () => {
     expect((await it.programs()).at(-1)).toContain(image(ID))
   })
 
+  it("is told this machine's own addresses, and tried by a user of its own", async () => {
+    const it = await installed()
+    // What the kernel says of a machine with a public address, read by the command's own line.
+    const trie = `Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+        |-- 93.184.216.34
+           /32 host LOCAL
+        |-- 93.184.216.255
+           /32 link BROADCAST
+     |-- 127.0.0.1
+        /32 host LOCAL
+Local:
+        |-- 93.184.216.34
+           /32 host LOCAL
+`
+    await it.set("fib_trie", trie)
+    const script = await readFile(it.command, "utf8")
+    expect(script.split("/proc/net/fib_trie").length).toBe(2)
+    await writeFile(it.command, script.replace("/proc/net/fib_trie", join(it.fake, "fib_trie")))
+    await it.worker("run")
+    expect((await lastRules(it))?.at(-1)?.trim()).toBe("93.184.216.34 127.0.0.1")
+    const probe = (await it.calls()).find((c) => c[0] === "exec" && c.includes("-e"))
+    expect(after(probe, "--user")).toEqual(["1001:1001"])
+    // A node on this very machine is reached once the machine enrolled there.
+    await it.set("dns-node.example.org", "93.184.216.34 STREAM\n")
+    expect((await it.worker("enroll", ...enroll)).code).toBe(0)
+    expect(await it.state("network")).toBe("93.184.216.34")
+  })
+
   it("has its rules set and tried before each start, and only once started", async () => {
     const it = await installed()
     await it.worker("run")
@@ -447,15 +645,15 @@ describe("the guard (SPEC §5.6)", () => {
     expect(await it.state("network")).toBe("100.64.0.9")
     // While it enrolled, nothing but that address, on a network apart from the running worker's.
     const rules = await lastRules(it)
-    expect(rules?.slice(-3, -1)).toEqual(["only", "100.64.0.9"])
+    expect(rules?.slice(-4, -2)).toEqual(["only", "100.64.0.9"])
     expect(rules).toContain("schwartz-worker-joining")
     expect(after((await it.programs()).at(-1), "--network")).toEqual([
       "container:schwartz-worker-joining",
     ])
     await it.worker("run")
     const running = await lastRules(it)
-    expect(running?.at(-3)).toBe("all")
-    expect(running?.at(-2)?.trim()).toBe("100.64.0.9")
+    expect(running?.at(-4)).toBe("all")
+    expect(running?.at(-3)?.trim()).toBe("100.64.0.9")
     expect(running).toContain("schwartz-worker-guard")
   })
 
@@ -474,7 +672,7 @@ describe("the guard (SPEC §5.6)", () => {
       await it.set("dns-node.example.org", `${address} STREAM\n`)
       expect((await it.worker("enroll", ...enroll)).code).toBe(0)
       expect(await it.state("network")).toBe(null)
-      expect((await lastRules(it))?.at(-3)).toBe("all")
+      expect((await lastRules(it))?.at(-4)).toBe("all")
     },
   )
 
@@ -504,12 +702,12 @@ describe("the guard (SPEC §5.6)", () => {
     expect(await it.state("network")).toBe(null)
     expect((await it.worker("network", "allow", "192.168.1.20")).code).toBe(0)
     expect((await it.worker("network", "allow", "10.1.2.3")).code).toBe(0)
-    expect((await lastRules(it))?.at(-2)?.trim()).toBe("10.1.2.3 192.168.1.20")
+    expect((await lastRules(it))?.at(-3)?.trim()).toBe("10.1.2.3 192.168.1.20")
     expect((await it.worker("network")).out).toContain("192.168.1.20")
     expect((await it.worker("network", "forbid", "10.1.2.3")).code).toBe(0)
-    expect((await lastRules(it))?.at(-2)?.trim()).toBe("192.168.1.20")
+    expect((await lastRules(it))?.at(-3)?.trim()).toBe("192.168.1.20")
     expect((await it.worker("network", "forbid", "192.168.1.20")).code).toBe(0)
-    expect((await lastRules(it))?.at(-2)?.trim()).toBe("")
+    expect((await lastRules(it))?.at(-3)?.trim()).toBe("")
   })
 
   it("goes with the worker, and its network too", async () => {

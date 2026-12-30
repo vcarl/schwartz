@@ -2,9 +2,9 @@
 #
 # It runs on the host and starts the worker's program, on Linux in a container. It also updates the
 # worker, because the program cannot: its container has no access to the host, and what decides about
-# updates is kept in $data/update, out of its reach. Nothing that the program says is believed there
-# but for one thing: `offer` and `bundle`, which run in a container that can write nothing, check the
-# node's update against the pinned release key.
+# updates is kept in $data/update, out of its reach. Nothing that a version says is believed there, as an
+# update may lie: whatever this command acts on comes from the image that was installed by hand, and its
+# form is checked all the same (SPEC §5.2).
 #
 # On Linux an update never changes this command, and nothing of it runs or is checked out on the host
 # (SPEC §5.8). $image and $commit above are those of the installation by hand.
@@ -73,13 +73,19 @@ limits="--pull=never --user 1000:1000 --cap-drop ALL --security-opt no-new-privi
 # As Podman has it by default. Without cgroups v2 its users could not start with a limit of ours.
 [ "$engine" = podman ] || limits="$limits --pids-limit 2048"
 # The program in it. The worker writes only to its volume.
-program() {
-  echo "--read-only --tmpfs /tmp --workdir $app --entrypoint node --env NODE_ENV=production" \
-    "--env HOME=/home/node --env RUNTIME=llamacpp --env RUNTIME_DIR=$runtime --env WORKER_HOME=/data" \
+program() { # <its directory> <that of llama.cpp>
+  echo "--read-only --tmpfs /tmp --workdir $1 --entrypoint node --env NODE_ENV=production" \
+    "--env HOME=/home/node --env RUNTIME=llamacpp --env RUNTIME_DIR=$2 --env WORKER_HOME=/data" \
     "--env COPY_WEIGHTS=1 --env GUARDED=1"
 }
 
-# Runs in the guard, as root with NET_ADMIN and nothing else: <only or all> <addresses> <name servers>.
+# This machine's own addresses: whoever connects to one from a container reaches its services, also if
+# the address is public. From the kernel, which every Linux lets every user read.
+own_addresses() {
+  awk '$1 == "|--" { a = $2 } /\/32 host LOCAL/ && !seen[a]++ { printf "%s ", a }' /proc/net/fib_trie 2> /dev/null || true
+}
+# Runs in the guard, as root with NET_ADMIN and nothing else: <only or all> <addresses> <name servers>
+# <this machine's own addresses>.
 # A filter, and no routing rules: for a socket bound to an interface Linux goes on without a route.
 # Docker writes the servers that it asks from within this network into a comment, "ExtServers".
 # shellcheck disable=SC2016 # for the shell in the guard
@@ -91,6 +97,7 @@ servers=$(grep -E "^nameserver|ExtServers" /etc/resolv.conf | grep -oE "[0-9]+([
     table inet guard { chain out { type filter hook output priority 0; policy drop; oifname lo accept"
   for each in $2; do echo "ip daddr $each accept"; done
   for each in $3 $servers; do echo "ip daddr $each meta l4proto { tcp, udp } th dport 53 accept"; done
+  for each in $4; do echo "ip daddr $each reject with icmpx admin-prohibited"; done
   [ "$1" = only ] || echo "ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
     169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } accept"
   echo "reject with icmpx admin-prohibited; }; }"
@@ -128,8 +135,9 @@ guard() {
       --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --read-only \
       --log-driver none --entrypoint sleep "$base" infinity > /dev/null || true
   fi
-  "$engine" exec "$guard" sh -c "$rules" rules "$policy" "$allowed" "$servers" &&
-    "$engine" exec --user 1000:1000 "$guard" node -e "$probe" $allowed && return
+  "$engine" exec "$guard" sh -c "$rules" rules "$policy" "$allowed" "$servers" "$(own_addresses)" &&
+    # As a user of its own, whom the worker in the same process namespace can neither end nor trace.
+    "$engine" exec --user 1001:1001 "$guard" node -e "$probe" $allowed && return
   say "The guard that keeps the worker out of your home network does not work; if there are lines above, they say why. Without it the worker does not start."
   return 1
 }
@@ -153,8 +161,14 @@ call() {
     $how "$node" "$root/apps/worker/src/main.ts" "$@"
     return
   fi
-  extra=$gpus
+  extra=$gpus from=$image dir=$app llama=$runtime
   [ "$access" = rw ] || extra=''
+  # Whatever this command acts on, by what it prints or how it ends, never comes from an update.
+  case "$1 ${2:-}" in
+    'offer '* | 'bundle '* | 'release-key '* | 'home '* | 'restart '* | 'enroll '* | 'doctor --joining')
+      from=$base dir=/app llama=/opt/runtime
+      ;;
+  esac
   case $1 in
     # Putting the data back must not depend on the guard.
     home | restart | release-key) extra="$extra --init --network none" ;;
@@ -169,11 +183,11 @@ call() {
   # The new version cannot reach the copy of the data that undoing it needs (SPEC §5.8).
   [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name --tmpfs /data/before-update:ro"
   # No terminal is attached, so that JSON on stdout and messages on stderr stay apart.
-  $how "$engine" run --rm --interactive $limits $(program) $extra \
+  $how "$engine" run --rm --interactive $limits $(program "$dir" "$llama") $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
     --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env UPDATE_HELD \
     --env WORKER_COMMIT --volume "schwartz-worker:/data:$access" \
-    "$image" "$app/apps/worker/src/main.ts" "$@"
+    "$from" "$dir/apps/worker/src/main.ts" "$@"
 }
 
 # The commands that take a file, on Linux: that file is mounted under /host, read-only. The container
@@ -200,7 +214,7 @@ with_file() { # <file> <command>...
   fi
   # label=disable: without it, SELinux hides the mounted file from the container.
   # shellcheck disable=SC2046,SC2086 # lists
-  exec "$engine" run --rm --init "$@" $limits $(program) \
+  exec "$engine" run --rm --init "$@" $limits $(program "$app" "$runtime") \
     --volume schwartz-worker:/data --network none --security-opt label=disable \
     "$image" "$app/apps/worker/src/main.ts" $command "/host/$name"
 }
@@ -215,9 +229,40 @@ git_() {
     -c protocol.allow=never -c protocol.file.allow=always "$@"
 }
 
-describe() { # <state> <id> <signed at> <commit> <bundle> <size>
-  state=$1 id=${2:-} at=${3:-} next_commit=${4:-} bundle=${5:-} size=${6:-}
-  next="$versions/${id:-none}"
+hex() { # <text> <length>
+  case $1 in *[!0123456789abcdef]*) return 1 ;; esac
+  [ ${#1} -eq "$2" ]
+}
+# Whether that time is past, or a day ahead at most, as a clock may be off. The second way is a Mac's.
+past() { # <time>
+  case $1 in
+    [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-6][0-9].[0-9][0-9][0-9]Z) ;;
+    *) return 1 ;;
+  esac
+  limit=$(($(date +%s) + 86400))
+  limit=$(date -u -d "@$limit" +%Y-%m-%dT%H:%M:%S 2> /dev/null || date -u -r "$limit" +%Y-%m-%dT%H:%M:%S) || return 1
+  [ "$(printf '%s\n' "$1" "$limit" | LC_ALL=C sort | tail -n 1)" = "$limit" ]
+}
+
+# Takes in what is known of an update: "<state>", or "<state> <id> <signed at> <commit> <bundle> <size>".
+# Of anything else it takes nothing: paths are made of this.
+describe() { # <line>
+  id='' at='' next_commit='' bundle='' size='' next=''
+  set -f
+  # shellcheck disable=SC2086 # it is a list
+  set -- $1
+  set +f
+  state=${1:-}
+  case "$# $state" in
+    '1 nothing' | '1 refused' | '1 no-key') return ;;
+    '6 current' | '6 waiting' | '6 failed' | '6 approved') ;;
+    *) return 1 ;;
+  esac
+  hex "$2" 64 && past "$3" && { hex "$4" 40 || hex "$4" 64; } && hex "$5" 64 || return 1
+  # At most what the node takes of a push (SPEC §5.9): 512 MiB.
+  case $6 in '' | 0* | *[!0123456789]* | ??????????*) return 1 ;; esac
+  [ "$6" -le 536870912 ] || return 1
+  id=$2 at=$3 next_commit=$4 bundle=$5 size=$6 next="$versions/$2"
 }
 
 # Remembers the update's time, unless a later one is known already.
@@ -229,8 +274,10 @@ accept() {
 # What the node offers, checked. Fails if the node does not answer; says itself what is wrong.
 ask() {
   line=$(call '' ro offer) || return 1
-  # shellcheck disable=SC2086 # it is a list
-  describe $line
+  describe "$line" || {
+    say "What is offered as an update has an odd form, so it is left alone. Tell the node's owner."
+    return 1
+  }
   [ "$state" != current ] || accept
 }
 
@@ -246,8 +293,13 @@ unpack() { # <directory>
     echo '* diff -text -eol -crlf -ident -filter -working-tree-encoding -export-ignore -export-subst' > "$1/repo.git/info/attributes" &&
     git_ --git-dir="$1/repo.git" -c transfer.fsckObjects=true \
       fetch --quiet --no-tags "$1/bundle" '+refs/heads/update:refs/heads/update' &&
-    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] &&
-    git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files" || return 1
+    [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] || return 1
+  # A few bytes can name files without end, or hold huge ones. In blocks: 128 MiB, or 256 on some systems.
+  if ! (ulimit -f 262144 && git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files"); then
+    say "The update holds too many files."
+    put failed "$id" || true
+    return 1
+  fi
   # Links and submodules would bring in what no diff shows.
   if grep -qv '^100[67][45][45] blob ' "$1/repo.git/files"; then
     say "The update holds something other than plain files."
@@ -294,17 +346,25 @@ build() {
     build_mac
     return
   fi
-  guard && git_ --git-dir="$next/repo.git" archive --format=tar --output="$next/tar" update || return 1
+  if ! guard || ! (ulimit -f 262144 && git_ --git-dir="$next/repo.git" archive --format=tar --output="$next/tar" update); then
+    rm -f "${next:?}/tar"
+    return 1
+  fi
   "$engine" rm --force "$build_name" > /dev/null 2>&1 || true
   # The image exists only once all of it is there.
   made=0
-  # shellcheck disable=SC2086 # a list
-  "$engine" run --interactive --init --name "$build_name" $limits --network "container:$guard" --tmpfs /tmp \
-    --workdir / --entrypoint sh "$base" -c "$recipe" recipe "$variant" < "$next/tar" &&
+  # Two hours: with CUDA there may be 840 MB to download.
+  limited 7200 build_inside &&
     "$engine" commit "$build_name" "$(tag "$id")" > /dev/null || made=1
   "$engine" rm --force "$build_name" > /dev/null 2>&1 || true
   rm -f "${next:?}/tar"
   return $made
+}
+
+# shellcheck disable=SC2086 # a list
+build_inside() {
+  exec "$engine" run --interactive --init --name "$build_name" $limits --network "container:$guard" --tmpfs /tmp \
+    --workdir / --entrypoint sh "$base" -c "$recipe" recipe "$variant" < "$next/tar"
 }
 
 # Checks the update out beside this version and installs it there. What is on the disk must be, byte
@@ -523,8 +583,7 @@ settle() {
 due() {
   approved=$(get approved)
   if [ -n "$approved" ]; then
-    # shellcheck disable=SC2086 # it is a list
-    describe approved $approved
+    describe "approved $approved"
     return
   fi
   [ "$mode" = automatic ] && ask && [ "$state" = waiting ] &&
@@ -667,8 +726,7 @@ approve() { # <id>
     "$1"*) ;;
     *) fail "That is not the update you were shown last. Read it first: schwartz-worker update show" ;;
   esac
-  # shellcheck disable=SC2086 # it is a list
-  describe approved $shown
+  describe "approved $shown" || fail "Read it again: schwartz-worker update show"
   [ -d "$next/repo.git" ] || fail "Its files are gone. Read it again: schwartz-worker update show"
   if [ "$(get failed)" = "$id" ]; then
     drop failed
@@ -696,6 +754,7 @@ set_mode() { # <mode>
 }
 
 trust() { # <key>
+  case $1 in '' | *[!A-Za-z0-9_-]*) fail "That is not a release key. It is one word of 122 letters, digits, - and _." ;; esac
   call '' ro release-key "$1" || exit 1
   if [ "$key" = "$1" ]; then
     # Repeated, perhaps because it was stopped before it told the running worker.
@@ -758,8 +817,8 @@ network() {
   say "Done. To see what the worker may reach: schwartz-worker network"
 }
 
-# The node's address, if it is a private one that is not allowed yet and can be from here. Only the
-# version that was installed by hand is believed when it says that the machine is enrolled there.
+# The node's address, if it is one that the guard forbids and can be allowed from here: a private one, or
+# this machine's own. Only while the version that was installed by hand runs.
 private_node() { # <its url>
   [ -n "$engine" ] && [ "$image" = "$base" ] || return 0
   name=${1#*://}
@@ -770,7 +829,8 @@ private_node() { # <its url>
   case $address in
     10.* | 192.168.* | 169.254.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) ;;
     100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) ;;
-    *) return 0 ;;
+    127.*) return 0 ;;
+    *) case " $(own_addresses)" in *" $address "*) ;; *) return 0 ;; esac ;;
   esac
   get network | grep -qxF "$address" || echo "$address"
 }
@@ -799,7 +859,7 @@ join() {
     "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
     [ "$enrolled" = 0 ] || exit "$enrolled"
     allow "$only"
-    say "The node is at $only, a private address. The worker may reach that one, and no other in your network."
+    say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
     only=''
   fi
   if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi

@@ -155,8 +155,6 @@ image='$image'
 variant='$variant'
 node=''
 END
-  # An update that ran until now gives way to what was just installed.
-  rm -f "$data/update/version"
 }
 
 install_macos() {
@@ -239,6 +237,11 @@ case $(uname -s) in
 esac
 
 [ -z "${SCHWARTZ_COMMAND:-}" ] || exit 0
+# An update that ran until now gives way to what was just installed, and so does all that was noted about
+# updates: a bad version may be the reason for this installation (SPEC §5.8). The pinned key, the mode and
+# the allowed addresses are the operator's. "trial" stays too, as data may still have to be put back.
+rm -f "$data/update/version"
+for each in newest held failed approved shown; do rm -f "$data/update/"*"/$each"; done
 echo >&2
 echo "Installed $bin/schwartz-worker." >&2
 if [ -n "$other_key" ]; then
