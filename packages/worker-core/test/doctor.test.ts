@@ -100,7 +100,7 @@ it("names each chosen model that gets no work here, and a node that is too old (
   const bare = await examine({ oldSpec: { ...modelSpec, maxTokens: 64 } })
   expect(bare.check("enrollment")).toMatchObject({
     status: "warning",
-    fix: expect.stringMatching(/no llamacpp model yet, or does not list build [0-9a-f]{64}/),
+    fix: expect.stringMatching(/main\.ts runtime add llamacpp [0-9a-f]{64}`/),
   })
   expect(bare.check("models")?.detail).toMatch(/^stand-in .*chosen again/)
   const outdated = await examine({ oldNode: true })

@@ -124,7 +124,7 @@ it.each(["bad-token", "token-reused", "discarded", "expired"] as const)(
     expect(await go()).toMatchObject({
       outcome: "failed",
       reason,
-      advice: expect.stringMatching(/Press Add machine in the console/),
+      advice: expect.stringMatching(/run `schwartz-worker join`, press Add machine/),
     })
   },
 )

@@ -245,8 +245,7 @@ export const handleAssignment = (
     return result
   })
 
-const JOIN_AGAIN =
-  "stop the worker, press Add machine in the console, run the command it shows, then start the worker"
+const JOIN_AGAIN = "run `schwartz-worker join`, then start the worker again if it is no service"
 
 /** Why the node refuses this worker, and what its operator can do about it. */
 const refusalAdvice = Effect.fnUntraced(function* (
@@ -255,7 +254,7 @@ const refusalAdvice = Effect.fnUntraced(function* (
 ) {
   switch (reason) {
     case "revoked-key":
-      return `This machine was revoked, so it gets no more work. If you did not do that, stop the worker and ask the node's owner; to join again, ${JOIN_AGAIN}.`
+      return `This machine was revoked, so it gets no more work. If you did not do that, ask the node's owner; to join again, ${JOIN_AGAIN}.`
     case "unknown-key":
       return `The node does not know this machine. To join it, ${JOIN_AGAIN}.`
     case "wrong-node":

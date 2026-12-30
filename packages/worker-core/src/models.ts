@@ -83,9 +83,13 @@ export const pick = <O extends { readonly digest: string; readonly name: string 
   return one
 }
 
-/** The node does not say which of the two it is, so neither do we. */
+/**
+ * What the owner has to run when the node offers a build nothing. The node does not say whether it
+ * does not know the build or has no model for it, so neither do we. The digest is for one platform; the
+ * first command covers all that this version supports (SPEC §4.5).
+ */
 export const nothingOffered = (runtime: Pick<RuntimeRef, "family" | "artifactDigest">): string =>
-  `it has no ${runtime.family} model yet, or does not list build ${runtime.artifactDigest}`
+  `this on the node: \`node services/coordinator/src/main.ts runtime add ${runtime.family} ${runtime.artifactDigest}\`. If that changes nothing here, the node has no ${runtime.family} model yet, and needs \`model add\``
 
 /**
  * Each chosen model that cannot get work on this machine, and why (SPEC §5.6). `offered` holds the
@@ -108,7 +112,7 @@ export const idleModels = (
     if (spec.runtimeFamily !== runtime.family)
       return `it needs the runtime ${spec.runtimeFamily}, and this machine has ${runtime.family}`
     if (offered.size === 0)
-      return `the node offers nothing for this machine: ${nothingOffered(runtime)}. Ask its owner`
+      return `the node offers nothing for this machine. Ask its owner to run ${nothingOffered(runtime)}`
     if (!offered.has(digest))
       return "the node does not offer it: see `schwartz-worker model list` for those it does"
     if (advertised?.includes(digest)) return undefined

@@ -90,7 +90,7 @@ it("names what keeps each chosen model idle", () => {
   const digest = saveModelSpec(home, spec)
   const [only] = reasons(home, [])
   // Its build may well be registered, and the models not added yet: the node does not say which.
-  expect(only).toContain(`no fake model yet, or does not list build ${runtime.artifactDigest}`)
+  expect(only).toContain(`runtime add fake ${runtime.artifactDigest}`)
   expect(reasons(home, [fakeModelSpec])).toEqual([expect.stringContaining("does not offer it")])
   expect(reasons(home, [spec])).toEqual([expect.stringContaining("weights add")])
   saveModelSpec(home, spec, [source("example.org")])

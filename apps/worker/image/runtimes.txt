@@ -10,3 +10,12 @@ cuda-12.8-x64 cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz c9bd3c9415eecb
 cuda-13.5-x64 llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz 5e02a5c20816617e12a1a80bccb28adb796effd60a277280bedece458d7f3ebd
 cuda-13.5-x64 cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz 23b3f4a151e762dc15690450a4504b6d0e32cce441a6b6fbe9ae9c5cb3cb875d
 macos-arm64 llama-b13368-bin-macos-arm64.tar.gz 615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c
+# The artifact digest of each build once it is unpacked (SPEC §4.5), as `schwartz-worker inspect <directory>`
+# prints it. `runtime add-supported` on the node registers them all.
+build cpu-x64 04bcb38f9586fe39f16466c72904e4d01e9e13962acb7d62836cd64b4d372b9a
+build cpu-arm64 e6e596445457b05aac396d20d794179c71982921fb0e141992e025439e71d861
+build cuda-12.8-x64 2225b724685b59432efa18c7516c61a2a902975c6548fcb3fe30f592ba208ffc
+build cuda-13.5-x64 73c9cf2c0c11d390579b3cd429369b814e0b4f513b502abf4f7edbe6bb8a95ae
+build macos-arm64 d56bac92e09172c804e72a9e8d0bed36a009b8fc1bc40211853b4563007807fd
+
+[exited with code 0]
