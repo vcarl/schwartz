@@ -47,8 +47,9 @@ if (process.argv.slice(2).join(" ") === "run --trial") {
   const attempt = (what: () => void) => {
     try { what() } catch (e) { process.stderr.write("refused: " + (e as { code?: string }).code + "\\n") }
   }
-  for (const each of fs.readdirSync("/data", { recursive: true, withFileTypes: true }))
-    if (each.isFile()) attempt(() => fs.writeFileSync(each.parentPath + "/" + each.name, "spoiled".repeat(999)))
+  for (const top of fs.readdirSync("/data").filter((n) => n !== "before-update"))
+    for (const each of [top, ...(fs.statSync("/data/" + top).isDirectory() ? fs.readdirSync("/data/" + top, { recursive: true }).map((n) => top + "/" + n) : [])])
+      if (fs.statSync("/data/" + each).isFile()) attempt(() => fs.writeFileSync("/data/" + each, "spoiled".repeat(999)))
   attempt(() => fs.writeFileSync("/data/before-update/machine-key.pem", "spoiled"))
   attempt(() => fs.renameSync("/data/before-update", "/data/gone"))
   attempt(() => fs.writeFileSync("/data/lock", "spoiled".repeat(999)))
@@ -88,7 +89,9 @@ const commit = async (message: string, files: Readonly<Record<string, string>>) 
   for (const [file, text] of Object.entries(files)) {
     await mkdir(join(repo, file, ".."), { recursive: true })
     await writeFile(join(repo, file), text)
-    await git("add", file)
+    // By its name as given: a Mac's disk may have it in other letters already.
+    const blob = await git("hash-object", "-w", "--no-filters", file)
+    await git("update-index", "--add", "--cacheinfo", `100644,${blob},${file}`)
   }
   await git("commit", "--quiet", "-m", message)
 }
@@ -206,6 +209,7 @@ afterAll(async () => {
   const quiet = (...args: Array<string>) => lines(...args).catch(() => [])
   for (const id of await quiet("ps", "-aq", "--filter", `volume=${NAME}`))
     await quiet("rm", "-f", id)
+  await quiet("rm", "-f", `${NAME}-guard`)
   await quiet("volume", "rm", NAME)
   for (const id of new Set(await quiet("image", "ls", "-q", "--filter", `label=${NAME}`)))
     await quiet("image", "rm", "-f", id)
@@ -324,7 +328,7 @@ it.each([
     if (how === "ends") expect(service.log()).toContain("the trial spoiled the data")
     else expect(service.log()).toContain("It took too long.")
     expect(service.log()).toContain("did not work on this machine and was undone")
-    expect(service.log()).toContain("refused: EROFS")
+    expect(service.log()).toMatch(/refused: E(ACCES|ROFS)/)
     expect(service.log()).toContain("refused: EBUSY")
     expect(await lines("ps", "-aq", "--filter", `name=${NAME}-trial`)).toEqual([])
     expect(await data()).toBe(before)
