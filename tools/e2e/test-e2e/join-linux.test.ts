@@ -90,6 +90,8 @@ const stopWorkers = async () => {
 const exists = async (...args: Array<string>) => (await docker(...args)).trim() !== ""
 
 let scratch: string
+/** Nothing of these names was here before, so all of it is this test's to delete. */
+let ours = false
 let https: Awaited<ReturnType<typeof serveOverHttps>> | undefined
 let scenario: Scenario | undefined
 let closeScenario: (() => Promise<void>) | undefined
@@ -100,11 +102,14 @@ beforeAll(async () => {
   expect(await exists("images", "-q", "schwartz-worker")).toBe(false)
   expect(await exists("ps", "-aq", "--filter", "name=schwartz-worker")).toBe(false)
   expect(await exists("volume", "ls", "-q", "--filter", "name=schwartz-worker")).toBe(false)
+  expect(await exists("ps", "-aq", "--filter", `name=${MACHINE}`)).toBe(false)
+  ours = true
   scratch = await mkdtemp(join(tmpdir(), "schwartz-linux-"))
   browser = await launch()
 })
 
 afterAll(async () => {
+  if (!ours) return
   await transcript.write(
     "join-transcript.md",
     "docs/JOIN.md, followed in a Linux container",
@@ -113,7 +118,6 @@ afterAll(async () => {
   await browser?.close()
   await closeScenario?.()
   https?.server.close()
-  // Only what this test made: the checks above showed that none of it existed before.
   const quiet = (...args: Array<string>) => docker(...args).catch(() => "")
   await quiet("rm", "-f", MACHINE)
   const made = await images().catch(() => [])
