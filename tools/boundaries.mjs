@@ -52,7 +52,17 @@ const problems = (projects, catalog) => {
   ])
 }
 
-const patterns = [...section("packages").matchAll(/^ {2}- "?([^"\n]+)"?$/gm)].map((m) => m[1])
+/** Read strictly: a line that this does not understand would leave projects out without a word. */
+const patterns = section("packages")
+  .split("\n")
+  .slice(1)
+  .filter((line) => !/^\s*(#|$)/.test(line))
+  .map((line) => {
+    const pattern = /^ {2}- ("?)([\w*/.-]+)\1$/.exec(line)?.[2]
+    if (pattern === undefined || globSync(`${pattern}/package.json`, { cwd: root }).length === 0)
+      throw new Error(`pnpm-workspace.yaml: no projects read from "${line.trim()}"`)
+    return pattern
+  })
 const projects = globSync(
   patterns.map((pattern) => `${pattern}/package.json`),
   { cwd: root },
@@ -63,24 +73,28 @@ const projects = globSync(
   return { dir: file.replace("/package.json", ""), name, deps }
 })
 
+const catalog = section("catalog")
+/** The projects, with one more dependency in the one at `dir`. */
+const plant = (dir, dep, range = "workspace:*") =>
+  projects.map((p) => (p.dir === dir ? { ...p, deps: { ...p.deps, [dep]: range } } : p))
 /** The check itself, on every run: each of these must be found, or a rule above has stopped working. */
 const PLANTED = [
-  ["packages/contracts", "@schwartz/scorers", "workspace:*", "worker must never reach"],
-  ["packages/contracts", "@schwartz/db-schema", "workspace:*", "console must never reach"],
-  ["packages/contracts", "@schwartz/artifact-store", "workspace:*", "console must never reach"],
-  ["services/verifier", "@schwartz/coordinator", "workspace:*", "in packages/"],
-  ["packages/scorers", "@schwartz/contracts", "^0.0.0", "in packages/"],
-  ["packages/contracts", "effect", "^4.2.1", "Effect 4"],
-  ["packages/contracts", "@effect/platform", "catalog:", "Effect 4"],
+  ["worker must never reach", plant("packages/contracts", "@schwartz/scorers")],
+  ["console must never reach", plant("packages/contracts", "@schwartz/db-schema")],
+  ["console must never reach", plant("packages/contracts", "@schwartz/artifact-store")],
+  ["site must never reach", plant("apps/site", "@schwartz/db-schema")],
+  ["site must never reach", plant("apps/site", "@schwartz/artifact-store")],
+  ["in packages/", plant("services/verifier", "@schwartz/coordinator")],
+  ["in packages/", plant("packages/scorers", "@schwartz/contracts", "^0.0.0")],
+  ["Effect 4", plant("packages/contracts", "effect", "^4.2.1")],
+  ["Effect 4", plant("packages/contracts", "@effect/platform", "catalog:")],
+  ["Effect 4", projects, catalog.replace(/^ {2}effect: .*$/m, "  effect: ^3.19.0")],
+  ["not in SPEC §9.3", [...projects, { dir: "lib/x", name: "x", deps: {} }]],
 ]
-const catalog = section("catalog")
-const missed = PLANTED.filter(([dir, dep, range, found]) => {
-  const broken = projects.map((p) =>
-    p.dir === dir ? { ...p, deps: { ...p.deps, [dep]: range } } : p,
-  )
-  return !problems(broken, catalog).some((problem) => problem.includes(found))
+PLANTED.forEach(([rule, broken, versions = catalog], i) => {
+  if (!problems(broken, versions).some((problem) => problem.includes(rule)))
+    throw new Error(`violation ${i + 1} of PLANTED is no longer found: ${rule}`)
 })
-if (missed.length > 0) throw new Error(`these are no longer found: ${JSON.stringify(missed)}`)
 
 const found = problems(projects, catalog)
 for (const problem of found) console.error(problem)
