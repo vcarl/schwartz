@@ -263,7 +263,7 @@ const stopFollowingMain = Effect.fnUntraced(function* (dir: string) {
   if (here !== "" && (yield* mainContains(here))) return yield* checkOutForClones(here)
   yield* writeHead("symbolic-ref", "HEAD", NOTHING)
   yield* Effect.logWarning(
-    "a plain clone of the node's repository checks out nothing until the first release, because `main` does not contain the commit that this node runs (README, Worker updates)",
+    "a plain clone of the node's repository checks out nothing until the first release, because `main` does not contain the commit that this node runs (docs/NODE.md, Release to workers)",
   )
 })
 

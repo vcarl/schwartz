@@ -60,7 +60,7 @@ export class Updates extends Context.Service<
       const place = Option.getOrNull(yield* Config.option(offeredBundle))
       if (place !== null && releaseKey === null)
         yield* Effect.logWarning(
-          "RELEASE_KEY is not set, so this node offers its workers no release, and new workers get no release key to pin (README, Worker updates).",
+          "RELEASE_KEY is not set, so this node offers its workers no release, and new workers get no release key to pin (docs/NODE.md, Release to workers).",
         )
       if (place === null || releaseKey === null)
         return { releaseKey, current: Effect.succeed(null), bundleFile: "", refresh: Effect.void }

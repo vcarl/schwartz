@@ -114,7 +114,7 @@ const forward = async (to: number): Promise<{ port: number; close: () => Promise
   }
 }
 
-const freePort = () =>
+export const freePort = () =>
   new Promise<number>((resolve, reject) => {
     const probe = createServer()
     probe.once("error", reject)
@@ -233,7 +233,7 @@ export interface Scenario {
   readonly dir: string
   /**
    * Makes the node's repository from the one at `from`, in place of any it had, and returns the
-   * address at which the owner pushes to it, push token included (README, The node's code).
+   * address at which the owner pushes to it, push token included (docs/NODE.md, Release to workers).
    */
   hostCode(from: string): Promise<string>
   /** The owner's release key, which the node knows the public half of. */
