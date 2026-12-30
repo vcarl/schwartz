@@ -739,14 +739,9 @@ uninstall() {
     for each in $("$engine" images -q schwartz-worker); do
       "$engine" image rm -f "$each" > /dev/null 2>&1 || true
     done
-    # Every step of the build may have left an image, with the label that the Dockerfile gives them. One
-    # goes only after those that were made from it, so again until that changes nothing.
-    before=''
-    while each=$("$engine" images -aq --filter label=schwartz-worker | sort -u) && [ "$each" != "$before" ]; do
-      before=$each
-      # shellcheck disable=SC2086 # it is a list
-      "$engine" image rm -f $each > /dev/null 2>&1 || true
-    done
+    # What the steps of the build left behind, untagged. The label alone would also find an image that
+    # someone built on top of ours and named.
+    "$engine" image prune --force --filter label=schwartz-worker > /dev/null 2>&1 || true
     # What they were built on, unless something else uses it.
     for each in $bases; do "$engine" image rm "$each" > /dev/null 2>&1 || true; done
     [ -z "$("$engine" images -q schwartz-worker)" ] || fail "Some images could not be deleted: $engine images schwartz-worker"
