@@ -126,8 +126,8 @@ export type Pause = typeof Pause.Type
 
 /**
  * Reasons for which a worker releases a ticket through no fault of its own: they pause it for the job,
- * but do not count for `Pause` (SPEC §4.6). A worker that lies about them gains no more than its
- * operator can have with Resume.
+ * but do not count for `Pause`, nor among the job's attempts (SPEC §4.6). A worker that lies about them
+ * gains no more than its operator can have with Resume, and costs the job time but no attempt.
  */
 export const BLAMELESS = {
   input: "could not fetch an input",

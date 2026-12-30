@@ -585,6 +585,53 @@ layer(Live)("tickets and intake", (it) => {
       }),
   )
 
+  it.effect(
+    "an outage of storage abandons no job, and the owner is told why it goes round (SPEC §4.6)",
+    () =>
+      Effect.gen(function* () {
+        const { workers, jobs } = yield* setup(3, 1)
+        const jobId = jobs[0] ?? ""
+        for (let i = 0; i < 9; i++) {
+          const { worker, digest } = yield* leased(workers[i % 3])
+          yield* release(worker.workerId, digest, i < 8 ? BLAMELESS.upload : BLAMELESS.input)
+          yield* elapse(300)
+        }
+        expect(yield* showJob(jobId)).toMatchObject({
+          state: "queued",
+          attempts: 9,
+          reason: expect.stringMatching(
+            /\. It came back 9 times through no fault of a worker, the last time because of this: could not fetch an input$/,
+          ),
+        })
+        // It still stops after five that count.
+        yield* elapse(600)
+        for (const worker of [...workers, ...workers].slice(0, 5)) {
+          const { digest } = yield* leased(worker)
+          yield* release(worker.workerId, digest, "no memory")
+          yield* elapse(601)
+        }
+        expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 14 })
+      }),
+  )
+
+  it.effect("noting the end of an outage does not deadlock with polls (SPEC §5.5)", () =>
+    Effect.gen(function* () {
+      const { workers } = yield* setup(6, 6)
+      for (let round = 0; round < 25; round++) {
+        yield* Effect.forEach(workers, (worker) => leased(worker), { concurrency: "unbounded" })
+        yield* TestClock.adjust("7 hours")
+        yield* Effect.all([keepAlive, ...workers.map(poll), keepAlive], {
+          concurrency: "unbounded",
+          discard: true,
+        })
+        yield* sweep
+        const sql = yield* SqlClient.SqlClient
+        yield* sql`UPDATE jobs SET attempt_limit = attempts + 5, state = 'queued'
+          WHERE state = 'abandoned'`
+      }
+    }),
+  )
+
   it.effect("tickets that ran out while the node was down pause nobody (SPEC §4.6, §5.5)", () =>
     Effect.gen(function* () {
       const { workers, jobs } = yield* setup(1, 1)

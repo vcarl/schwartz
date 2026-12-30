@@ -8,6 +8,7 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto"
 import {
   type Advertisement,
+  BLAMELESS,
   decodeStrict,
   digestOf,
   type Execution,
@@ -23,7 +24,7 @@ import {
 import { JobItemRow, JobRow, ModelSpecRow, TicketRow, WorkerRow } from "@schwartz/db-schema"
 import { Effect, Schema } from "effect"
 import { SqlClient } from "effect/sql"
-import { conditions, usableBuilds } from "./matching.ts"
+import { conditions, currentPauses, usableBuilds } from "./matching.ts"
 import { CoordinatorKey, iso, now, Settings } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -77,10 +78,13 @@ export const keepAlive = Effect.gen(function* () {
             CASE WHEN accepted_at IS NULL THEN ${iso(at + acceptMs)}::timestamptz
               ELSE ${iso(at + leaseMs)}::timestamptz END,
             (ticket->>'expiresAt')::timestamptz))
-          WHERE state = 'live' AND lease_expires_at > ${iso(alive)}`
+          WHERE state = 'live' AND lease_expires_at > ${iso(alive)}
+            AND (ticket->>'expiresAt')::timestamptz > ${iso(at)}`
+        // Others than those above: to change a ticket twice in one transaction can deadlock with a poll
+        // that waits for it.
         const over = yield* rowsOf(TicketRow)(sql`SELECT * FROM tickets
           WHERE state = 'live' AND lease_expires_at > ${iso(alive)}
-            AND lease_expires_at <= ${iso(at)} FOR UPDATE`)
+            AND (ticket->>'expiresAt')::timestamptz <= ${iso(at)} ORDER BY id FOR UPDATE`)
         yield* Effect.forEach(over, (row) => expire(row, at, alive), { discard: true })
         yield* Effect.logWarning(`the coordinator was down for ${silence} ms from ${iso(alive)}`)
       }
@@ -298,13 +302,14 @@ const claim = Effect.fnUntraced(function* (worker: WorkerRow) {
   const key = yield* CoordinatorKey
   const settings = yield* Settings
   const [job] = yield* rowsOf(Candidate)(sql`
+    WITH pauses AS MATERIALIZED (${yield* currentPauses(worker.id)})
     SELECT j.*,
       (SELECT r.digest ${yield* usableBuilds} ORDER BY r.added_at DESC, r.digest LIMIT 1)
         AS runtime_build
     FROM jobs j
     JOIN model_specs m ON m.digest = j.model_spec_digest
     JOIN workers w ON w.id = ${worker.id}
-    WHERE j.state = 'queued' AND ${sql.and(Object.values(yield* conditions(worker.id)))}
+    WHERE j.state = 'queued' AND ${sql.and(Object.values(yield* conditions))}
     ORDER BY j.queued_at, j.id
     LIMIT 1
     FOR UPDATE OF j SKIP LOCKED`)
@@ -407,6 +412,9 @@ export const release = Effect.fnUntraced(function* (
   yield* sql.withTransaction(
     Effect.gen(function* () {
       const { row, at } = yield* lockLiveTicket(workerId, digest)
+      // SPEC §4.6: gives the attempt back, or an outage of storage would abandon every job.
+      if (Object.values<string>(BLAMELESS).includes(reason))
+        yield* sql`UPDATE jobs SET attempt_limit = attempt_limit + 1 WHERE id = ${row.jobId}`
       yield* endTicket(row, { outcome: "released", reason, at, result: null })
     }),
   )

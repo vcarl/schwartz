@@ -31,32 +31,37 @@ const COUNTED_MS = 30 * DAY_MS
  */
 export const resumedAt = new Map<string, number>()
 
-/** The pauses that hold now, of one worker or of all: `worker_id`, `model`, `failures` and `until`. */
-const currentPauses = Effect.fnUntraced(function* (workerId: string | null) {
+/**
+ * The pauses that hold now, of one worker or of all: `worker_id`, `model`, `failures` and `until`.
+ * ponytail: a machine that is broken for all its models fails three jobs of each before it is paused for
+ * all. A second limit per machine if machines ever hold about 20 models.
+ */
+export const currentPauses = Effect.fnUntraced(function* (workerId: string | null) {
   const sql = yield* SqlClient.SqlClient
   const { retryMs } = yield* Settings
   const at = yield* now
   const resumed = JSON.stringify(
     Object.fromEntries([...resumedAt].map(([id, time]) => [id, iso(time)])),
   )
+  const blameless = sql.in(Object.values(BLAMELESS))
   // The bound on the exponent only keeps the number finite.
   const until = sql`max(ended_at) + interval '1 millisecond' * least(
     ${LONGEST_PAUSE_MS}::double precision,
     ${retryMs}::double precision * 2 ^ (least(count(*), 100) - ${FAILURES}::integer))`
   return sql`SELECT worker_id, model, count(*)::integer AS failures, ${until} AS until
     FROM (
-      SELECT t.worker_id, j.model_spec_digest::text AS model, t.ended_at,
+      SELECT t.id, t.worker_id, j.model_spec_digest::text AS model, t.state, t.ended_at,
         count(*) FILTER (WHERE t.state = 'accepted') OVER (
           PARTITION BY t.worker_id, j.model_spec_digest ORDER BY t.issued_at DESC) AS accepted
       FROM tickets t JOIN jobs j ON j.id = t.job_id
       WHERE ${workerId === null ? sql`true` : sql`t.worker_id = ${workerId}`}
         AND t.issued_at > ${iso(at - COUNTED_MS)}
         AND t.state NOT IN ('live', 'cancelled')
-        AND NOT (t.state = 'released' AND coalesce((
-          SELECT u.record->>'reason' FROM usage_records u
-          WHERE u.ticket_id = t.id AND u.corrects IS NULL), '') IN ${sql.in(Object.values(BLAMELESS))})
     ) counted
     WHERE accepted = 0
+      AND NOT (state = 'released' AND coalesce((
+        SELECT u.record->>'reason' FROM usage_records u
+        WHERE u.ticket_id = counted.id AND u.corrects IS NULL), '') IN ${blameless})
       AND ended_at > coalesce((${resumed}::jsonb ->> worker_id)::timestamptz, '-infinity')
     GROUP BY worker_id, model
     HAVING count(*) >= ${FAILURES} AND ${until} > ${iso(at)}`
@@ -83,10 +88,10 @@ export const pausesOf = Effect.fnUntraced(function* (workerId: string | null) {
 })
 
 /**
- * Between a worker `w` and a job `j` with its model spec `m`. The worker may take it if all hold. Give
- * `workerId` if `w` is only that one: its past is then all that is read.
+ * Between a worker `w` and a job `j` with its model spec `m`. The worker may take it if all hold. The
+ * query names `currentPauses` as `pauses`, materialized: reading the tickets once is enough.
  */
-export const conditions = Effect.fnUntraced(function* (workerId: string | null) {
+export const conditions = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   const { retryMs } = yield* Settings
   const at = yield* now
@@ -98,9 +103,8 @@ export const conditions = Effect.fnUntraced(function* (workerId: string | null) 
     online: sql`(w.advertisement->'availability'->>'status' = 'online'
       AND w.last_seen_at > ${iso(at - OFFLINE_AFTER_MS)})`,
     undrained: sql`w.drained_at IS NULL`,
-    /** SPEC §4.6: one failing worker cannot use up the attempts of every job. Read once, not per job. */
-    trusted: sql`(w.id, j.model_spec_digest::text) NOT IN (
-      SELECT p.worker_id, p.model FROM (${yield* currentPauses(workerId)}) p)`,
+    /** SPEC §4.6: one failing worker cannot use up the attempts of every job. */
+    trusted: sql`(w.id, j.model_spec_digest::text) NOT IN (SELECT worker_id, model FROM pauses)`,
     /** SPEC §4.6: one worker cannot use up a job's attempts at once. */
     rested: sql`NOT EXISTS (
       SELECT 1 FROM tickets t WHERE t.job_id = j.id AND t.worker_id = w.id
@@ -114,6 +118,9 @@ const Tally = Schema.Struct({
   retired: Schema.Boolean,
   requiresAttestation: Schema.String,
   family: Schema.String,
+  /** How often it came back with its attempt (SPEC §4.6), and why the last time. */
+  returned: Schema.Int,
+  returnedFor: Schema.NullOr(Schema.String),
   /** How many workers meet the conditions that each name says, and those before it. */
   attested: Schema.Int,
   build: Schema.Int,
@@ -150,6 +157,12 @@ const sentence = (t: typeof Tally.Type, knowsResumes: boolean): string => {
     .join(", ")}`
 }
 
+/** A job whose input is missing goes round for ever: this is where the owner sees it. */
+const cameBack = (t: typeof Tally.Type): string =>
+  t.retired || t.returnedFor === null
+    ? ""
+    : `. It came back ${t.returned} time${t.returned === 1 ? "" : "s"} through no fault of a worker, the last time because of this: ${t.returnedFor}`
+
 export interface Reason {
   readonly text: string
   /** A worker can take it, so it only has to wait. */
@@ -166,9 +179,16 @@ export const reasonsFor = Effect.fnUntraced(function* (
   knowsResumes: boolean,
 ) {
   const sql = yield* SqlClient.SqlClient
-  const c = yield* conditions(null)
+  const c = yield* conditions
+  const returned = sql`FROM usage_records u WHERE u.job_id = j.id AND u.corrects IS NULL
+    AND u.record->>'outcome' = 'released'
+    AND u.record->>'reason' IN ${sql.in(Object.values(BLAMELESS))}`
   const rows = yield* rowsOf(Tally)(sql`
+    WITH pauses AS MATERIALIZED (${yield* currentPauses(null)})
     SELECT j.id AS job_id, m.retired, j.requires_attestation, m.spec->>'runtimeFamily' AS family,
+      (SELECT count(*)::integer ${returned}) AS returned,
+      (SELECT u.record->>'reason' ${returned} ORDER BY (u.record->>'attempt')::integer DESC LIMIT 1)
+        AS returned_for,
       count(w.id) FILTER (WHERE is_attested)::integer AS attested,
       count(w.id) FILTER (WHERE is_attested AND has_build)::integer AS build,
       count(w.id) FILTER (WHERE is_attested AND holds_model)::integer AS holds,
@@ -196,7 +216,7 @@ export const reasonsFor = Effect.fnUntraced(function* (
   return new Map(
     rows.map((t): [string, Reason] => [
       t.jobId,
-      { text: sentence(t, knowsResumes), ready: !t.retired && t.ready > 0 },
+      { text: sentence(t, knowsResumes) + cameBack(t), ready: !t.retired && t.ready > 0 },
     ]),
   )
 })
