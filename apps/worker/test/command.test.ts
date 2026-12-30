@@ -78,8 +78,8 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
   }
 }
 
-/** Docker that is there and does as it is told. */
-const docker = { docker: "exit 0" }
+/** Docker that is there and does as it is told. A container takes all of its input, as a real one. */
+const docker = { docker: "[ -t 0 ] || cat > /dev/null" }
 
 describe("install.sh", () => {
   it("pins the key in the code once: not over another, and not as an update", async () => {

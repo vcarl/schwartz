@@ -531,7 +531,8 @@ drain() {
 # Joins the node, step by step. The console's command is data here: no shell sees what was copied from
 # a page (SPEC §4.3).
 guide() {
-  call '' rw doctor --joining || fail "
+  # A container would take what was typed ahead.
+  call '' rw doctor --joining < /dev/null || fail "
 This machine cannot join yet. Do what is said above, then run this again."
   say "This machine can run the worker."
   printf '\nOpen your node in a browser, press "Add machine", and paste the command it shows here:\n> ' >&2
@@ -550,7 +551,7 @@ This machine cannot join yet. Do what is said above, then run this again."
   # shellcheck disable=SC2086 # only the characters above, split at spaces
   set -- ${line#schwartz-worker }
   set +f
-  join "$@"
+  join "$@" < /dev/null
   drain
   call '' rw model choose || true
   case $(service_state) in
