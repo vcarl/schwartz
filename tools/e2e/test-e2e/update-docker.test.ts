@@ -240,7 +240,7 @@ it("shows first what can run here, then the rest, and leaves nothing out (SPEC Â
   // U+212A, which a Mac's disk takes for a k. Git writes its bytes in octal.
   const odd = ["tools/b/pac\u212aage.json", "docs/\u212a/deep/new.txt"]
   const oddly = odd.map((f) => f.replace("\u212a", "\\342\\204\\252"))
-  const below = ["docs/new.md", "tools/a/new.ts", "packages/scorers/new.ts", "services/b/new.ts"]
+  const below = ["docs/new.md", "tools/a/new.ts", "packages/db-schema/new.ts", "services/b/new.ts"]
   await commit("many places", {
     ...Object.fromEntries([...above, ...below].map((f) => [f, `text of ${f}\n`])),
     ...Object.fromEntries([...read, ...odd].map((f) => [f, evil])),

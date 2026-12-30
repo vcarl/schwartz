@@ -6,13 +6,13 @@ This document describes schwartz as it is meant to be. It is authoritative: code
 
 schwartz is a mesh of small, geographically distributed machines that run inference workloads for the network. Every machine is run by an **operator** who has proven their identity and who runs the machine exactly as they advertised it. The network checks that claim continuously and enforces it: it quarantines and revokes machines that fail, and it publishes every failure.
 
-The first workload is LLM evaluation: frozen releases of public items, run against pinned model specs, graded by the network, published as snapshots. The design leaves room for agentic workloads (multi-step episodes with tools) without building them.
+The first workload is LLM evaluation: frozen releases of public items, run against pinned model specs, published as snapshots, and graded by whoever asked for them, not by the network (§3.5). The design leaves room for agentic workloads (multi-step episodes with tools) without building them.
 
 The trust model is **deter and detect**. On consumer hardware no software-only method proves that a given model produced a given output against a determined adversary. schwartz instead makes cheating expensive to attempt, checks for it, and makes it costly once caught: an operator's proven identity is on the line for every result their machines sign. What the checks can and cannot catch today is stated in §3.6.
 
 ### Nodes
 
-A **node** is one deployment of schwartz: a coordinator, a verifier, their stores, one transparency log, and the git repository of the code that it and its workers run. There will be more than one, run by different people. A node is self-contained: the coordinator, which hands out the work, is one part of it, and no other server has a say in its code.
+A **node** is one deployment of schwartz: a coordinator, its stores, one transparency log, and the git repository of the code that it and its workers run. There will be more than one, run by different people. A node is self-contained: the coordinator, which hands out the work, is one part of it, and no other server has a say in its code.
 
 - "Owner" always means the owner of that node, and "the network" means one node and the workers enrolled with it.
 - A worker takes its coordinator's URL and public key from configuration. Nothing in the worker, the contracts or the content names a particular node.
@@ -47,7 +47,7 @@ One definition each. Every other noun in this document is either ordinary Englis
 | **Attestation** | Hardware-rooted evidence about a worker's key and software. In v1 the only kind is Apple App Attest; a worker without it is unattested. Linux workers are admitted at the unattested tier with the 10% recheck floor. |
 | **Advertisement** | A worker's signed, current claim of what it offers: hardware class, runtime builds, model specs held on disk, coarse region, availability. |
 | **Model spec** | The content-addressed definition of what runs: weights digests, runtime family, chat template digest, sampling, system prompt text, and context size (the smallest window the runtime must provide). It says what the model is, not where it may run or how long it may answer: runtime builds (§4.5), download sources (§5.4) and the token limit (§7.2) are not in it. |
-| **Workload** | A kind of job with its own input schema, result schema and verifier: `eval` and `recheck` in v1. |
+| **Workload** | A kind of job with its own input schema and result schema: `eval` and `recheck` in v1. |
 | **Job** | One unit of work: a workload, a model spec, input blobs by digest, sample count, token limit and terms (§6.7). In the eval workload a job is one cell (§7.2). |
 | **Token limit** | The most tokens a model may write for one answer (one input, one sample), reasoning included. One value per job, set by the job and never by an operator (§7.2). It is not a budget shared by a job's answers. |
 | **Lease** | The coordinator's time-bounded assignment of a job to one worker, kept alive by heartbeats. |
@@ -57,17 +57,15 @@ One definition each. Every other noun in this document is either ordinary Englis
 | **Replica** | A second execution of a job's work by a different operator's worker, used to check the first. In v1 replicas are recheck jobs (§4.10). |
 | **Supplier account** | The account that would be paid for a worker's work. It defaults to the operator's and may differ from it. Private to the node. |
 | **Usage record** | The node's private, append-only account of one ticket: who, what, on which terms, how much, when, and how it ended (§6.7). |
-| **Verifier** | The network-side service that checks results, dispatches rechecks, evaluates canaries and plausibility, and grades. |
-| **Grade** | The verifier's score for one execution under one scorer digest, append-only. |
 | **Standing** | The record of a worker and its operator: counts of accepted results, recheck and canary outcomes, plausibility flags and abandonment, and the level derived from them. |
 | **Quarantine** | A worker receives no jobs and its unverified results are held out of publication until rechecked. |
 | **Revocation** | A machine key, or an operator with all their keys, is permanently barred; results since the last clean check are withdrawn and re-dispatched. |
 | **Transparency log** | The public, append-only, hash-chained record of enrollments, runtime builds, releases, enforcement actions and snapshots. |
-| **Release** | A frozen, public, versioned item set for the eval workload, with its scorers and errata. |
+| **Release** | A frozen, public, versioned item set for the eval workload, with its errata. |
 | **Update** | One commit of the worker's code that the node's owner signed for the node's workers (§4.16). Not to be confused with a release, which is an item set. |
 | **Release key** | The owner's key that signs updates. It is kept off the node; each worker's operator pins its public half on the worker (§4.16). |
 | **Push token** | The secret with which the owner pushes code to the node's repository (§5.9). It releases nothing: that takes the release key. |
-| **Snapshot** | A deterministic, content-addressed publication of graded, accepted results for one release at one eval version. |
+| **Snapshot** | A deterministic, content-addressed publication of accepted results for one release at one eval version. |
 
 ## 3. Guarantees
 
@@ -97,11 +95,11 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 - **Proves.** On attested workers, the named build ran (3.3). On every worker, the result names a published build whose source anyone can audit.
 - **Doesn't prove.** On unattested workers, that the named build is the one that ran. That is checked only by recheck and plausibility.
 
-### 3.5 Grades are the network's
+### 3.5 The network does not grade
 
-- **Mechanism.** Workers return outputs, never grades. The verifier grades every execution with the release's scorers, running code in an isolated sandbox with no network. Grades are append-only and keyed by (execution digest, scorer digest).
-- **Proves.** Every published grade was computed by the published scorer from the stored output. A worker cannot raise its own score except by changing outputs.
-- **Doesn't prove.** That the outputs came from the claimed model (see 3.6).
+- **Mechanism.** Workers return outputs, never grades, and the node stores them. Whoever requests an eval holds the expected answers and grades the outputs. A job file has no place for an answer, and the node never runs code that a model wrote.
+- **Proves.** Neither a worker nor the node can leak an answer that the requester kept, and a worker cannot raise its own score except by changing outputs.
+- **Doesn't prove.** That the outputs came from the claimed model (see 3.6), or that a requester's grades are right.
 
 ### 3.6 Results are checked for substituted models and fabricated outputs
 
@@ -123,7 +121,7 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 3.9 Releases and snapshots are reproducible
 
-- **Mechanism.** A release is committed by its item-set digest; it changes only through a published erratum. A snapshot carries no timestamp, is named by its digest and records the digests of every input (release, eval version, result list, scorer digests, builder version).
+- **Mechanism.** A release is committed by its item-set digest; it changes only through a published erratum. A snapshot carries no timestamp, is named by its digest and records the digests of every input (release, eval version, result list, builder version).
 - **Proves.** Anyone holding the inputs rebuilds the snapshot byte for byte, and anyone holding the release recomputes its digest.
 - **Doesn't prove.** Anything about execution; that is 3.2–3.7.
 
@@ -214,9 +212,9 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 ### 4.8 Canary items
 
 - A canary is an item from a private pool, mixed into eval jobs at a rate of about one per job, formatted exactly like a released item.
-- **Storage.** The pool never enters this repository, `content/` included: the repository is public. The owner keeps canaries in private storage and loads them through the owner API or CLI. Items, answers and reference logprobs live in the coordinator's Postgres, covered by its backups. Input blobs go to the artifact store beside every other input, and a ticket's inputs are all fetched through the same kind of presigned URL, so where a blob is stored does not reveal a canary. No log entry or public file names a canary or its digest.
+- **Storage.** The pool never enters this repository, `content/` included: the repository is public. The owner keeps canaries in private storage and loads them through the owner API or CLI. Items live in the coordinator's Postgres, covered by its backups. The answers and reference logprobs stay with whoever asks the questions, who compares the answers that come back. Input blobs go to the artifact store beside every other input, and a ticket's inputs are all fetched through the same kind of presigned URL, so where a blob is stored does not reveal a canary. No log entry or public file names a canary or its digest.
 - Each canary has a known answer that its model spec gets right on the owner's reference workers at least 95% of the time, and recorded reference logprobs for the reference answer.
-- Every canary output gets a mandatory recheck (4.10) and is graded. Canaries never appear in snapshots and leave the pool once used by 20 distinct workers.
+- Every canary output gets a mandatory recheck (4.10). Canaries never appear in snapshots and leave the pool once used by 20 distinct workers.
 - **Limit.** A worker can recognize a canary by checking whether the item is in the public release. Canaries catch lazy fabrication and skipped work; they do not catch an operator who special-cases them. Sampled rechecks of released items, which a worker cannot predict, cover that case.
 - A canary miss rate above the binomial bound (p < 0.01 against the reference rate) for that worker's model specs is a warn signal.
 
@@ -240,16 +238,17 @@ Each guarantee names its mechanism and states exactly what it proves and what it
 
 ### 4.10 Sampled cross-operator recheck
 
-- The verifier selects each accepted eval result for recheck with probability *r*, the worker's current rate, and always rechecks canaries and plausibility-flagged results. The worker cannot know at submission whether it will be sampled.
+- Where rechecks and plausibility (4.11) run is open (§10).
+- Each accepted eval result is selected for recheck with probability *r*, the worker's current rate; canaries and plausibility-flagged results always are. The worker cannot know at submission whether it will be sampled.
 - The recheck job goes to a worker of a **different operator**, chosen at random among eligible workers, preferring a different region.
 - One failed recheck triggers a second recheck on a third operator's worker. If the second confirms the failure, the failure is **confirmed** (4.13). If the second passes, the first rechecker's own result is sampled for recheck.
 - **Rate.** *r* starts at 0.20 for a new worker, halves after every 50 consecutive passed rechecks, and has a floor of 0.02 for attested workers and 0.10 for unattested workers. A warning resets *r* to 0.20. These are initial values, tuned against the recorded data.
-- Recheck jobs are themselves results, signed and checked like any other; they are a workload (`recheck`) with its own verifier (the comparison above). Rechecks are not graded and not published, except as counts.
+- Recheck jobs are themselves results, signed and checked like any other; they are a workload (`recheck`), compared as above. Rechecks are not published, except as counts.
 
 ### 4.11 Throughput plausibility per hardware class
 
 - A **hardware class** is (chip or GPU model, memory size band, backend). The advertisement claims one; attested workers' class comes from the app's probe.
-- For each (model spec, hardware class, runtime class) the verifier keeps the distribution of prefill and decode tokens per second and peak memory from accepted, rechecked results. The owner seeds each band with reference measurements.
+- For each (model spec, hardware class, runtime class) the network keeps the distribution of prefill and decode tokens per second and peak memory from accepted, rechecked results. The owner seeds each band with reference measurements.
 - A result outside the band (below the 1st percentile divided by 2, or above the 99th percentile times 1.5) is flagged: it gets a mandatory recheck and counts as a plausibility flag on the worker. Too fast suggests a proxy or a smaller model; too slow suggests different hardware than advertised.
 - On enrollment and after every re-enrollment, the worker runs a **calibration job** (a short throughput run on a small reference model spec) whose numbers must fall in its claimed class's band before it receives work.
 
@@ -333,8 +332,8 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
                                                          │   │  ▲                                  (Mac app or Linux image)
                                                          │   │  └── receipts, tickets                    │
                                                     Postgres │                                           │
-                                                             ▼                                           ▼
-                                        verifier (grading sandbox, rechecks) ◀───────── artifact store (R2, sha256-addressed)
+                                                             │                                           ▼
+                                                             ├───────────────────────── artifact store (R2, sha256-addressed)
                                                              │
                                                              └──▶ transparency log (hash chain in Postgres, checkpoints to R2 + site)
 ```
@@ -342,10 +341,9 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 | Component | Owns | Runs |
 |---|---|---|
 | **Coordinator** | Accounts, passkeys, identity outcomes, the worker registry, advertisements, model specs and their download sources, the runtime manifest, the job queue, leases and tickets, intake checks, receipts, usage records, standing, the enforcement ladder, the transparency log, the owner API, and access to the node's repository (§5.9). Signs tickets, receipts and log checkpoints. | Owner-run service |
-| **Verifier** | Grading (scorers in a sandbox with no network), recheck selection and comparison, canary evaluation, plausibility bands, erratum counts, snapshot building. Never talks to workers directly: it enqueues recheck jobs through the coordinator. | Owner-run service on a VM with a container runtime |
 | **Worker daemon** | Pulling tickets, fetching and verifying inputs and weights, supervising the runtime, executing jobs with resume, sealing results, signing envelopes, uploading. Never grades. | On operators' machines |
 | **Mac app** | The macOS shell around the daemon: Secure Enclave key, App Attest, Swift hardware probe, bundled signed runtimes, the operator's local view. | On operators' Macs |
-| **Artifact store** | Immutable objects by sha256: input blobs, results, grades, snapshots, log checkpoints, runtime images. | R2 |
+| **Artifact store** | Immutable objects by sha256: input blobs, results, snapshots, log checkpoints, runtime images. | R2 |
 | **Transparency log** | Append-only entries and signed checkpoints. | Inside the coordinator; mirrored to R2 and the site |
 | **Public site** | Read-only pages: snapshots, model and hardware views, the trust page, the log, each operator's public standing. | Static hosting |
 | **Operator console** | Signup, identity proof, enrollment, the operator's workers, standing, tickets and enforcement history; the owner's console views. | Static app on the coordinator's origin |
@@ -354,7 +352,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 
 1. **Worker → coordinator.** Everything a worker sends is hostile input: decoded with strict schemas, size-limited, checked against the ticket and registry. Workers have outbound HTTPS only; no inbound port.
 2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, checks the bytes it read and writes those same bytes to their content address, so a later overwrite of the upload changes nothing. Workers read inputs only through presigned GET URLs. A worker does not let a node steer it into its operator's network: it talks to the coordinator and to storage only over HTTPS, follows no redirect from storage, and refuses a storage or weights address that is private, loopback, link-local or in the shared range 100.64.0.0/10. The exceptions: a coordinator that is itself on such an address may name others of the same kind, and a coordinator on localhost may use plain HTTP. Nothing under `incoming/` is ever served.
-3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback. A grade is written only when the answer's code started, its whole output was received, and the container runtime confirms that it ended by itself or at one of the sandbox's own limits. A failure before the code starts is an outage: it is retried for as long as it lasts and never counts against the answer. A failure after that is retried, and becomes a `scorer_error` grade after 5 tries. The verifier gets the sandbox's image itself. A verifier that keeps running does so beside its grading, when it starts and whenever the image is gone; `run --once` does so first, for at most 10 minutes. While the image is missing, results that need the sandbox wait as in any outage, and the others are graded.
+3. **Model output → node.** Model output is untrusted code and text. The node checks and stores it, and never runs it.
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
 6. **Owner → coordinator.** The owner is an operator with the `owner` role. Owner actions (adding model specs, releases, runtime builds, confirming revocations) are logged. Pushes to the repository take the push token, which the owner makes on the node's command line (§5.9).
@@ -375,11 +373,11 @@ The coordinator runs these on every submitted result, in order. A submission tha
 8. Timestamps lie within the lease; telemetry is present and well-formed.
 9. Replay: no ticket, result or execution digest already accepted.
 
-After acceptance the verifier grades, selects for recheck, evaluates canaries and plausibility. Those outcomes update standing; they do not change the receipt.
+After acceptance come rechecks, canaries and plausibility. Those outcomes update standing; they do not change the receipt.
 
 ### 5.4 One eval job, from release to snapshot
 
-1. **Release.** The owner cuts release `2027.1` from the authoring tree: the item set, input blobs, scorer configs and item-set digest are uploaded and logged.
+1. **Release.** The owner cuts release `2027.1` from the authoring tree: the item set, input blobs and item-set digest are uploaded and logged.
 2. **Expansion.** The coordinator expands `release × active model specs × challenges` into jobs, each with the release's sample count, the challenge's token limit and coordinator-chosen seeds, and adds canaries. A job whose token limit is not below its model spec's context size is refused.
 3. **Matching.** A worker polls. The coordinator picks a queued job whose model spec the worker advertises as held, for whose runtime family the worker has a registered build, and whose attestation requirement the worker meets, from a worker that is online, not drained, not paused for that model spec and not in the retry pause for that job (§4.6), preferring operators and regions under-represented for that cell. The coordinator does not judge whether a model fits in a worker's memory, and an operator sets no cap: a machine that can complete a job may, and a model that does not load withdraws itself (§5.6).
 4. **Ticket.** The coordinator records the lease and returns a signed ticket. A Mac worker asserts over it.
@@ -387,9 +385,9 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 6. **Execution.** The worker boots the runtime build, verifies the chat template digest, runs every input × sample, heartbeating, appending executions to an open result it can resume after a crash under the same ticket.
 7. **Seal and submit.** It seals the result (content-addressed), builds and signs the envelope, asks for a presigned URL, uploads, and calls finalize.
 8. **Intake.** The coordinator runs §5.3 and returns a signed receipt; the receipt is logged.
-9. **Verification.** The verifier grades every execution under the release's scorer digests, rolls the recheck dice, and dispatches any recheck job to another operator's worker. Canary outputs are graded and rechecked. Throughput is checked against the band.
+9. **Verification.** Results are selected for recheck, and any recheck job goes to another operator's worker. Canary outputs are rechecked, and whoever asked the questions compares their answers. Throughput is checked against the band.
 10. **Standing.** Outcomes update the worker's standing; any ladder step is logged and pushed to the operator's console.
-11. **Snapshot.** When the owner publishes, the verifier selects every accepted, unwithdrawn, complete result for the release, builds a snapshot from them and their grades, writes it to the artifact store, and the coordinator logs its digest. The site picks up the new index.
+11. **Snapshot.** When the owner publishes, a snapshot is built from every accepted, unwithdrawn, complete result for the release and written to the artifact store, and the coordinator logs its digest. The site picks up the new index.
 
 ### 5.5 Operations
 
@@ -415,14 +413,13 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 
 ### 5.7 Workload interface (the agentic hook)
 
-A workload is defined by four things, and the coordinator core knows nothing else about it:
+A workload is defined by three things, and the coordinator core knows nothing else about it:
 
 - an **input schema** (what blobs a job references),
 - a **result schema** (what executions look like),
-- an **executor** in the worker core,
-- a **verifier** in the verifier service (grading, recheck comparison, or both).
+- an **executor** in the worker core.
 
-v1 ships `eval` (single or scripted multi-turn chat completions, graded) and `recheck` (prefill-only logprob scoring, compared). An agentic workload later adds a worker-side sandbox policy, an egress policy and a per-step digest chain in its result schema; none of these fields exist in v1 contracts, and the ticket's `workload` field is the only extension point.
+v1 ships `eval` (single or scripted multi-turn chat completions) and `recheck` (prefill-only logprob scoring, compared). An agentic workload later adds a worker-side sandbox policy, an egress policy and a per-step digest chain in its result schema; none of these fields exist in v1 contracts, and the ticket's `workload` field is the only extension point.
 
 ### 5.8 Updating a worker
 
@@ -526,7 +523,7 @@ A recheck execution replaces `output`/`tokens` with `claimedLogprobs` and `claim
 | `logIndex` | The transparency log entry recording it |
 | `coordinatorKeyId`, `signature` | |
 
-Grades, recheck outcomes and withdrawals are later log entries that reference the receipt's result digest; the receipt never changes.
+Recheck outcomes and withdrawals are later log entries that reference the receipt's result digest; the receipt never changes.
 
 ### 6.4 Enrollment record (signed by the coordinator, logged)
 
@@ -617,28 +614,26 @@ An update's **id** is the digest of all fields but `signature`. The bundle is at
 
 ### 7.1 Content
 
-- **Item:** one prompt (or scripted multi-turn conversation) with its scorer config, addressed by the digest of its input blob.
+- **Item:** one prompt (or scripted multi-turn conversation), addressed by the digest of its input blob.
 - **Challenge:** a named group of items scored and reported together, with one token limit for every answer in it. No item has a limit of its own.
-- **Release** `YYYY.N`: a frozen set of challenges, input blobs and scorer configs, committed by an item-set digest over sorted `(item key, input digest, scorer digest)` triples and each challenge's token limit. A limit changes only with a new release, not by erratum. Releases are public; items are public; outputs are published with snapshots.
+- **Release** `YYYY.N`: a frozen set of challenges and input blobs, committed by an item-set digest over sorted `(item key, input digest)` pairs and each challenge's token limit. A limit changes only with a new release, not by erratum. Releases are public; items are public; outputs are published with snapshots.
 - **Release candidate** `YYYY.N-rcK`: a frozen release dispatched only to the owner's workers and never published. It is how the owner tests a release on the mesh before cutting it.
-- **Erratum** `YYYY.N.n`: a published change to a released item's scorer (re-grade only) or input (re-run). Each erratum states the counts of grades it changed (results and model specs), which the verifier computes. The eval version of a release is its latest erratum.
-- **Scorer digest** = digest of `{ scorer config, scoring rules version, sandbox image digest }`. A scoring-rules change bumps the rules version; a golden corpus fails the build otherwise.
+- **Erratum** `YYYY.N.n`: a published change to a released item's input. Each erratum states how many results and model specs it affects. The eval version of a release is its latest erratum.
 
-### 7.2 Mapping to jobs and verifiers
+### 7.2 Mapping to jobs
 
 - **Cell** = (model spec, challenge, release). **One eval job is one cell**: every item of the challenge × the release's sample count, plus canaries, under the challenge's token limit.
-- **The token limit belongs to the job, not to the model or the machine.** It is a condition of the test: an operator who could lower it would lower scores. The ticket signs it. An answer that reaches it is cut off there and graded as it stands.
-- A **complete result** holds every item and sample of its cell. An incomplete result never counts; failures inside a complete result (errors, malformed output, timeouts) are score 0, never filtered out.
-- The **eval verifier** grades every execution under the release's scorer digest at its current eval version. Format flaws earn 0.75. No LLM judge. Code-executing scorers run in the grading sandbox. A run that exceeds its time limit is run once more before it is graded, because a paused host looks the same as slow code. Grading one result yields to others after 60 seconds and continues later, so no result can hold up the rest.
-- **Errata**: a scorer erratum makes the verifier re-grade all stored results under the new scorer digest and rebuild snapshots; no job is re-dispatched. An input erratum invalidates the affected cells' results for the new eval version and re-queues those jobs.
-- **Grading never trusts the worker.** Workers have no scorer code and no expected answers, and the result schema has no score field.
+- **The token limit belongs to the job, not to the model or the machine.** It is a condition of the test: an operator who could lower it would lower scores. The ticket signs it. An answer that reaches it is cut off there and returned as it stands.
+- A **complete result** holds every item and sample of its cell. An incomplete result never counts; failures inside a complete result (errors, malformed output, timeouts) stay in it, never filtered out.
+- **Errata**: an erratum invalidates the affected cells' results for the new eval version and re-queues those jobs.
+- **Grading is the requester's** (§3.5). Neither the node nor a worker has the expected answers, and the result schema has no score field.
 
 ### 7.3 Selection and publication
 
 - A snapshot row is (model spec, release, eval version), filterable by hardware class and attestation tier.
-- A row pools every accepted, unwithdrawn, complete result of that model spec for each cell, each result counting equally. Results held by a quarantine are excluded until restored. Each result's own pass rate, worker id, operator handle, hardware class, attestation tier and recheck status is published alongside.
+- A row pools every accepted, unwithdrawn, complete result of that model spec for each cell, each result counting equally. Results held by a quarantine are excluded until restored. Each result's worker id, operator handle, hardware class, attestation tier and recheck status is published alongside.
 - Rows are comparable: a cell's token limit is fixed by its release, so every result in it was allowed the same length. Results from different runtime builds of one model spec pool together; each result's build is published alongside, like its hardware class.
-- Weighted pass rate, uncertainty, tiers and efficiency follow the scoring rules shipped with the scorers; snapshots record the builder version.
+- Snapshots hold no grades and record the builder version.
 - The site's default view shows all tiers; a filter shows attested-only rows.
 
 ## 8. User journeys
@@ -665,22 +660,22 @@ An update's **id** is the digest of all fields but `signature`. The bundle is at
 
 ### 8.3 Verify
 
-1. Every accepted result gets grades within minutes; the operator console shows the receipt.
+1. The operator console shows the receipt of every accepted result.
 2. Sampled rechecks appear on the original worker's console as pending, then passed or failed, with the rechecker's operator handle.
 3. A failure starts the confirmation recheck; a confirmed failure quarantines the worker and the console says so, with the evidence and what happens next.
 
 ### 8.4 Publish
 
 1. The owner console shows, per release, the pending snapshot: rows that would change, held results, and unrechecked runtime classes.
-2. The owner presses *Publish*. The verifier builds the snapshot, the log records its digest, and the site serves it.
+2. The owner presses *Publish*. The snapshot is built, the log records its digest, and the site serves it.
 3. Snapshots are never rewritten; a revocation or erratum produces a new snapshot at a new eval version.
 
 ### 8.5 Owner authoring
 
-1. Items are authored in git, in `content/`, mostly by generators. The owner edits a generator, regenerates, and runs the tests (schema, coverage, scorer golden corpus).
-2. The owner cuts a release candidate from the tree and dispatches it to their own workers; the console reports per-item stats (headroom, saturation, scorer errors).
+1. Items are authored in git, in `content/`, mostly by generators. The owner edits a generator, regenerates, and runs the tests (schema, coverage).
+2. The owner cuts a release candidate from the tree, dispatches it to their own workers, and grades the answers for headroom and saturation.
 3. The owner cuts the release: the tree is frozen into an uploaded, logged release. Released items change only by erratum.
-4. For an erratum the owner edits the generator or scorer and runs `erratum add`; the verifier re-grades or re-queues and fills in the measured counts; the owner publishes.
+4. For an erratum the owner edits the generator and runs `erratum add`; the affected jobs are queued again; the owner publishes.
 
 ### 8.6 An operator's view of their standing
 
@@ -704,7 +699,6 @@ The same numbers, minus rejection reasons, are on the operator's public page.
 - **API:** Effect `HttpApi`. The OpenAPI document is generated from it, checked in, and is the normative wire contract for the Swift app.
 - **Objects:** Cloudflare R2, content-addressed.
 - **Mac app:** Swift (SwiftUI, CryptoKit Secure Enclave, DeviceCheck App Attest).
-- **Graders:** containers (gVisor runtime on the verifier VM) with `--network none`.
 - **Frontends:** React with Vite, static builds.
 
 ### 9.2 No sync engine (day-1 decision)
@@ -720,11 +714,9 @@ apps/
   worker/          worker daemon entrypoint and Linux image
 services/
   coordinator/     HttpApi, queue, leases, intake, standing, log, git repository
-  verifier/        grading, rechecks, canaries, plausibility, snapshots
 packages/
   contracts/       Schemas for every wire object and the HttpApi definition
   worker-core/     runtime supervisor, inference client, executors, result writer
-  scorers/         scorers, rules version, golden corpus
   db-schema/       tables, migrations, row codecs
   artifact-store/  S3/R2 client and presigned URLs; used by services only
 ```
@@ -741,7 +733,6 @@ These components are copied from the predecessor project (`testbench/llms`) and 
 |---|---|---|
 | Runtime supervisor (scoped spawn, health gate, SIGTERM → SIGKILL, PID safety net), llama.cpp and MLX launch, chat-template verification, OpenAI-compatible client, reasoning split, loop detector, hardware probe | `main`: `src/llm/`, `src/orchestration/` (run loop, hardware) | `packages/worker-core` |
 | Content-addressed result idea: canonical JSON, sealed JSONL with header, verifying reader, open-then-seal resume | `main`: `src/store/` | `packages/worker-core`, `packages/contracts` (format redesigned per §6.2) |
-| Scorers, scoring rules version, golden corpus, sandbox runner | `main`: `src/scoring/` | `packages/scorers`, `services/verifier` |
 | Challenge-authoring generators | `main`: `scripts/author/` | `content/generators` (not copied yet) |
 | Hostile-input checks (size and entry limits, strict decoding, per-result all-or-nothing checks, host-path refusal, replay index) | `main`: `src/contribute/`; `community-curated`: `server/src/ingest/` | `services/coordinator` |
 | Coordinator seed: passkeys, sessions, nonces, presigned uploads, ingest queue with retry, allowlist, App Attest verifier, HttpApi with OpenAPI, R2 store, migrations | `community-curated`: `server/` | `services/coordinator`, `packages/db-schema` |
@@ -752,3 +743,4 @@ Nothing else is imported: no data, formats, digests or URLs.
 ## 10. Open questions
 
 1. **Logprob tolerance.** The first spike (§4.9) is too narrow to set a tolerance and found cheats the recheck misses. Open: calibration on more models and on NVIDIA and AMD hardware, and a check for claimed-model logprobs attached to another model's output. Until then no enforcement depends on rechecks (§4.13).
+2. **Where rechecks, plausibility and snapshots run.** Choosing and comparing rechecks (§4.10), the plausibility bands (§4.11) and building snapshots (§5.4) have no place yet.

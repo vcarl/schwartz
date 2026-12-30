@@ -393,7 +393,7 @@ in_update() {
 
 # What neither the build of the worker nor its program uses. Whatever is not named here is shown first.
 elsewhere='.github apps/console apps/site docs packages/artifact-store packages/contracts/test
-packages/db-schema packages/scorers packages/worker-core/test services tools'
+packages/db-schema packages/worker-core/test services tools'
 
 difference() { # <option or path>...
   in_update diff --no-color --no-ext-diff --no-textconv --no-renames "$@"
