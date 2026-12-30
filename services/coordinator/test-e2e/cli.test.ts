@@ -66,6 +66,14 @@ afterAll(async () => {
   await Effect.runPromise(Scope.close(scope, Exit.void))
 })
 
+it("says in --help what every command does", async () => {
+  for (const group of [[], ["account"], ["runtime"], ["model"], ["job"], ["repository"]]) {
+    const { stdout } = await execCli(env, ...group, "--help")
+    const commands = (stdout.split("SUBCOMMANDS\n")[1] ?? "").trimEnd().split("\n")
+    for (const line of commands) expect(line).toMatch(/^ +\w+ {2,}\w+ \w+/)
+  }
+})
+
 it("keygen writes a private file once", async () => {
   expect(statSync(keyFile).mode & 0o777).toBe(0o600)
   const before = readFileSync(keyFile, "utf8")
