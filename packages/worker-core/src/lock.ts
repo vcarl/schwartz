@@ -1,6 +1,6 @@
 /** One daemon at a time uses a worker home (SPEC §5.6), and one process at a time downloads into it. */
 import { execFileSync } from "node:child_process"
-import { chmodSync, rmSync } from "node:fs"
+import { chmodSync, lstatSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Effect } from "effect"
@@ -20,7 +20,8 @@ class Held extends Error {}
 const take = (path: string): DatabaseSync => {
   const db = new DatabaseSync(path)
   try {
-    db.exec("BEGIN EXCLUSIVE")
+    // In memory: taking the lock must not need room, as a bad version may have filled the disk.
+    db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE")
   } catch (e) {
     db.close()
     // 5 is SQLITE_BUSY.
@@ -36,15 +37,23 @@ const take = (path: string): DatabaseSync => {
 const lock = (home: string, name: string, held: string) =>
   Effect.acquireRelease(
     Effect.sync(() => {
+      const path = join(home, name)
+      const clear = () => {
+        for (const end of ["", "-journal", "-wal", "-shm"]) remove(path + end)
+      }
       try {
-        return take(join(home, name))
+        // SQLite reads only a file that is empty, as ours always is: whatever else is here is no lock.
+        const stat = lstatSync(path, { throwIfNoEntry: false })
+        if (stat !== undefined && !(stat.isFile() && stat.size === 0)) clear()
+        for (const end of ["-journal", "-wal", "-shm"]) remove(path + end)
+        return take(path)
       } catch (e) {
         if (e instanceof Held) throw new Error(held)
         // No lock at all, so nobody holds it: what a bad version left must not stop the one before it
         // (SPEC §5.8).
         chmodSync(home, 0o700)
-        for (const end of ["", "-journal", "-wal", "-shm"]) remove(join(home, name + end))
-        return take(join(home, name))
+        clear()
+        return take(path)
       }
     }),
     (db) => Effect.sync(() => db.close()),

@@ -23,6 +23,7 @@ import { Effect, Fiber, Logger } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { fakeRuntimeLayer, maxBodySize, runForever, type WorkerConfig } from "../src/index.ts"
 import { lockHome } from "../src/lock.ts"
+import { readNode } from "../src/settings.ts"
 import {
   askForUpdate,
   askRestart,
@@ -325,6 +326,23 @@ describe("the worker's data during a trial (SPEC §5.8)", () => {
     expect(readlinkSync(join(dir, "weights"))).toBe(disk)
     expect(readdirSync(disk)).toEqual(["big"])
   })
+})
+
+it("waits for no pipe that an update put in the data (SPEC §5.2)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "schwartz-home-"))
+  execFileSync("mkfifo", [join(dir, "restart"), join(dir, "node.json")])
+  askRestart(dir, "mark")
+  expect(readFileSync(join(dir, "restart"), "utf8")).toBe("mark")
+  const node = {
+    coordinatorUrl: "https://node.example.org",
+    coordinatorPublicKey: owner.publicKey,
+  }
+  expect(
+    readNode(dir, {
+      COORDINATOR_URL: node.coordinatorUrl,
+      COORDINATOR_PUBLIC_KEY: node.coordinatorPublicKey,
+    }),
+  ).toEqual(node)
 })
 
 it("a restart counts once, and only if the command did not know of it", () => {

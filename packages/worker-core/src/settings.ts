@@ -37,14 +37,16 @@ export const saveNode = (home: string, node: NodeAddress): void => {
   renameSync(`${pathOf(home)}.tmp`, pathOf(home))
 }
 
-/** `COORDINATOR_URL` and `COORDINATOR_PUBLIC_KEY` win over what pairing saved. Null if neither. */
+/** `COORDINATOR_URL` and `COORDINATOR_PUBLIC_KEY` win over what pairing saved, which is not even read then. Null if neither. */
 export const readNode = (
   home: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): NodeAddress | null => {
-  const saved = existsSync(pathOf(home))
-    ? Schema.decodeUnknownSync(NodeAddress)(JSON.parse(readFileSync(pathOf(home), "utf8")))
-    : undefined
+  const given = env["COORDINATOR_URL"] && env["COORDINATOR_PUBLIC_KEY"]
+  const saved =
+    !given && existsSync(pathOf(home))
+      ? Schema.decodeUnknownSync(NodeAddress)(JSON.parse(readFileSync(pathOf(home), "utf8")))
+      : undefined
   const coordinatorUrl = env["COORDINATOR_URL"] || saved?.coordinatorUrl
   const coordinatorPublicKey = env["COORDINATOR_PUBLIC_KEY"] || saved?.coordinatorPublicKey
   return coordinatorUrl === undefined || coordinatorPublicKey === undefined

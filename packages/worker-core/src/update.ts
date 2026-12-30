@@ -311,8 +311,11 @@ export const restoreHome = (home: string): void => {
 const restartPath = (home: string) => join(home, "restart")
 
 /** Asks the running worker to end after its job, so that the command starts anew. */
-export const askRestart = (home: string, mark: string): void =>
-  writeFileSync(restartPath(home), mark)
+export const askRestart = (home: string, mark: string): void => {
+  // A new file: writing into a pipe that someone put there would wait for ever.
+  remove(restartPath(home))
+  writeFileSync(restartPath(home), mark, { flag: "wx" })
+}
 
 /**
  * Whether that was asked after the command looked, when it knew the mark `seen`. No clock is involved,
