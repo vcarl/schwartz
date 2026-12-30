@@ -142,7 +142,7 @@ guard() {
   return 1
 }
 
-# call <exec or nothing> <rw or ro: the worker's data> <arguments of the program>...
+# call <exec or nothing> <rw or none: the worker's data> <arguments of the program>...
 # shellcheck disable=SC2046,SC2086 # some are lists, or nothing
 call() {
   how=$1
@@ -156,13 +156,19 @@ call() {
   # Another version may have what this one lacked.
   case $UPDATE_HELD in *" $commit") UPDATE_HELD=${UPDATE_HELD%% *} ;; *) UPDATE_HELD='' ;; esac
   WORKER_COMMIT=$commit
+  # What was kept at `join` comes before what the worker's data says, which an update can change.
+  address=$(get node)
+  if [ -n "$engine" ] && [ -n "$address" ]; then
+    COORDINATOR_URL=${address% *} COORDINATOR_PUBLIC_KEY=${address##* }
+    export COORDINATOR_URL COORDINATOR_PUBLIC_KEY
+  fi
   export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED UPDATE_HELD WORKER_COMMIT
   if [ -z "$engine" ]; then
     $how "$node" "$root/apps/worker/src/main.ts" "$@"
     return
   fi
-  extra=$gpus from=$image dir=$app llama=$runtime
-  [ "$access" = rw ] || extra=''
+  extra='' from=$image dir=$app llama=$runtime
+  [ "$access" != rw ] || extra="$gpus --volume schwartz-worker:/data"
   # Whatever this command acts on, by what it prints or how it ends, never comes from an update.
   case "$1 ${2:-}" in
     'offer '* | 'bundle '* | 'release-key '* | 'home '* | 'restart '* | 'enroll '* | 'doctor --joining')
@@ -186,7 +192,7 @@ call() {
   $how "$engine" run --rm --interactive $limits $(program "$dir" "$llama") $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
     --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env UPDATE_HELD \
-    --env WORKER_COMMIT --volume "schwartz-worker:/data:$access" \
+    --env WORKER_COMMIT --env COORDINATOR_URL --env COORDINATOR_PUBLIC_KEY \
     "$from" "$dir/apps/worker/src/main.ts" "$@"
 }
 
@@ -273,7 +279,12 @@ accept() {
 
 # What the node offers, checked. Fails if the node does not answer; says itself what is wrong.
 ask() {
-  line=$(call '' ro offer) || return 1
+  # Never from the worker's data: an update could name another node there, or a pipe that never ends.
+  [ -z "$engine" ] || [ -n "$(get node)" ] || {
+    say "This machine has not joined a node since its schwartz-worker command was installed, so it asks for no updates. To join, also again: schwartz-worker join"
+    return 1
+  }
+  line=$(call '' none offer) || return 1
   describe "$line" || {
     say "What is offered as an update has an odd form, so it is left alone. Tell the node's owner."
     return 1
@@ -284,7 +295,7 @@ ask() {
 unpack() { # <directory>
   format=sha1
   [ ${#next_commit} -eq 40 ] || format=sha256
-  call '' ro bundle "$bundle" "$size" > "$1/bundle" &&
+  call '' none bundle "$bundle" "$size" > "$1/bundle" &&
     git_ init --quiet --bare --template= --object-format=$format "$1/repo.git" &&
     mkdir -p "$1/repo.git/info" &&
     # Over the update's own .gitattributes, so that git changes or leaves out nothing on the way to the
@@ -294,7 +305,8 @@ unpack() { # <directory>
     git_ --git-dir="$1/repo.git" -c transfer.fsckObjects=true \
       fetch --quiet --no-tags "$1/bundle" '+refs/heads/update:refs/heads/update' &&
     [ "$(git_ --git-dir="$1/repo.git" rev-parse --verify 'refs/heads/update^{commit}')" = "$next_commit" ] || return 1
-  # A few bytes can name files without end, or hold huge ones. In blocks: 128 MiB, or 256 on some systems.
+  # A few bytes can name files without end, or hold huge ones. 128 MiB, or 256 where the shell's blocks count
+  # double.
   if ! (ulimit -f 262144 && git_ --git-dir="$1/repo.git" ls-tree -r --full-tree update > "$1/repo.git/files"); then
     say "The update holds too many files."
     put failed "$id" || true
@@ -604,9 +616,11 @@ run() {
   # Approvals from now on are for the next start.
   export RESTART_SEEN
   [ "$(get mode)" = "$mode" ] || [ -n "$engine" ] || say "$no_automatic"
+  # What a build that was stopped left behind. Without --force one that runs stays.
+  [ -z "$engine" ] || "$engine" rm "$build_name" > /dev/null 2>&1 || true
   settle
   if due; then install_update; fi
-  call exec rw run
+  call exec rw run < /dev/null
 }
 
 page() {
@@ -755,7 +769,7 @@ set_mode() { # <mode>
 
 trust() { # <key>
   case $1 in '' | *[!A-Za-z0-9_-]*) fail "That is not a release key. It is one word of 122 letters, digits, - and _." ;; esac
-  call '' ro release-key "$1" || exit 1
+  call '' none release-key "$1" || exit 1
   if [ "$key" = "$1" ]; then
     # Repeated, perhaps because it was stopped before it told the running worker.
     restart
@@ -780,7 +794,7 @@ status() {
   fi
   if [ -n "$key" ]; then
     say "It takes updates signed with the release key that has these words:"
-    call '' ro release-key "$key"
+    call '' none release-key "$key"
   fi
   ask || exit 1
   case $state in
@@ -836,11 +850,12 @@ private_node() { # <its url>
 }
 
 join() {
-  offered='' url=''
+  offered='' url='' node_key=''
   for each in "$@"; do
     case $each in
       --release-key=*) offered=${each#*=} ;;
       --coordinator=*) url=${each#*=} ;;
+      --coordinator-key=*) node_key=${each#*=} ;;
     esac
   done
   pinned=$key
@@ -862,6 +877,7 @@ join() {
     say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
     only=''
   fi
+  put node "$url $node_key" || fail "The node's address could not be saved. Run this again."
   if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi
   # In one step that never replaces: the operator may have pinned a key meanwhile (SPEC §4.16).
   put key.offered "$offered"
@@ -916,7 +932,12 @@ This machine cannot join yet. Do what is said above, then run this again."
   set +f
   (join "$@") < /dev/null
   drain
-  call '' rw model choose || true
+  # Not from an update: it could ask for a password where a real question for one may follow.
+  if [ "$image" = "$base" ]; then
+    call '' rw model choose || true
+  else
+    say "To choose models: schwartz-worker model choose"
+  fi
   case $(service_state) in
     none) say "
 Last step, to run the worker now and whenever this machine is on: schwartz-worker service install" ;;
@@ -1142,7 +1163,11 @@ case "${1:-} ${2:-}" in
   'service '*) service "${2:-}" ;;
   'uninstall ') uninstall ;;
   'network '*) network "${2:-}" "${3:-}" ;;
-  'doctor '*) call exec rw "$@" "--service=$(service_state)" ;;
+  'doctor '*) call exec rw "$@" "--service=$(service_state)" < /dev/null ;;
+  'model choose')
+    [ "$image" = "$base" ] || say "The worker never asks for a password. If you are asked for one below, do not type it, and tell the node's owner."
+    call exec rw "$@"
+    ;;
   'enroll '*) join "$@" ;;
   'update ') status ;;
   'update show') show ;;
@@ -1158,5 +1183,6 @@ case "${1:-} ${2:-}" in
     if [ -n "$engine" ] && [ $# -eq 2 ]; then with_file "$2" "$1"; fi
     call exec rw "$@"
     ;;
-  *) call exec rw "$@" ;;
+  # Only the one above has a question, so nothing else gets what is typed.
+  *) call exec rw "$@" < /dev/null ;;
 esac

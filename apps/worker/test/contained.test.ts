@@ -66,10 +66,11 @@ case "$1 $2" in
     case "$*" in
       *--detach*) if fails guard; then echo 'no guard for you' >&2; exit 1; fi; touch "$FAKE/guard" ;;
       *schwartz-worker-build*) cat > "$FAKE/built.tar"; ! fails build ;;
-      *'main.ts offer') cat "$FAKE/offer" ;;
+      *'main.ts offer') echo "$COORDINATOR_URL $COORDINATOR_PUBLIC_KEY" > "$FAKE/asked"; cat "$FAKE/offer" ;;
       *'main.ts bundle '*) cat "$FAKE/bundle" ;;
       *'main.ts run --trial') ! fails trial ;;
       *'main.ts enroll '*) ! fails enroll ;;
+      *'main.ts '*) case "$*" in *--interactive*) cat >> "$FAKE/typed" ;; esac ;;
     esac ;;
 esac
 `
@@ -99,9 +100,14 @@ const machine = async () => {
     PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
     GIT_CONFIG_GLOBAL: "/dev/null",
   }
-  const start = (file: string, args: ReadonlyArray<string>, more: NodeJS.ProcessEnv = {}) => {
+  const start = (
+    file: string,
+    args: ReadonlyArray<string>,
+    more: NodeJS.ProcessEnv = {},
+    input = "",
+  ) => {
     const running = run(file, [...args], { cwd: dir, env: { ...env, ...more } })
-    running.child.stdin?.end()
+    running.child.stdin?.on("error", () => {}).end(input)
     return running.then(
       ({ stdout, stderr }) => ({ code: 0, out: stdout + stderr }),
       (e: { code: number; stdout: string; stderr: string }) => ({
@@ -178,6 +184,7 @@ const machine = async () => {
   return {
     ...{ dir, data, command, fake, install, offers, offersBomb, calls, first },
     worker: (...args: Array<string>) => start(command, args),
+    typing: (input: string, ...args: Array<string>) => start(command, args, {}, input),
     /** Those that started a container with a version's code, since the last call of `forget`. */
     programs: async () =>
       (await calls()).filter((c) => c.some((a) => /^\S+\/src\/main\.ts$/.test(a))),
@@ -191,11 +198,15 @@ const machine = async () => {
       ),
   }
 }
+const NODE = `https://first.example.org ${key}`
 type Machine = Awaited<ReturnType<typeof machine>>
 const installed = async () => {
   const it = await machine()
   const done = await it.install()
   expect(done.code, done.out).toBe(0)
+  // As `join` leaves it.
+  await mkdir(join(it.data, "update"), { recursive: true })
+  await writeFile(join(it.data, "update/node"), `${NODE}\n`)
   await it.forget()
   return it
 }
@@ -308,7 +319,9 @@ describe("an update (SPEC §5.8)", () => {
     expect((await it.worker("run")).out).toContain("Ask the node's owner")
     // The worker is told, so that it does not end for it over and over.
     expect(await it.state(`${key}/held`)).toBe(`${ID} ${it.first}`)
-    expect((await it.calls()).filter((c) => c.includes("schwartz-worker-build"))).toEqual([])
+    expect(
+      (await it.calls()).filter((c) => c[0] === "run" && c.includes("schwartz-worker-build")),
+    ).toEqual([])
     expect((await it.programs()).at(-1)).toContain("run")
   })
 
@@ -323,7 +336,7 @@ describe("an update (SPEC §5.8)", () => {
     const notes = ["newest", "held", "failed", "approved", "shown"].map((n) => `${key}/${n}`)
     for (const note of notes)
       await writeFile(join(it.data, "update", note), `9999-12-31T00:00:00.000Z ${ID}\n`)
-    const kept = ["key", "mode", "network"]
+    const kept = ["key", "mode", "network", "node"]
     const before = await Promise.all(kept.map(it.state))
     expect(before).not.toContain(null)
     await it.forget()
@@ -339,6 +352,16 @@ describe("an update (SPEC §5.8)", () => {
     await it.forget()
     await it.worker("run")
     expect((await it.programs()).at(-1)).toContain("schwartz-worker")
+  })
+
+  it("leaves no container of a build that was stopped, and stops none (SPEC §5.8)", async () => {
+    const it = await installed()
+    await it.worker("run")
+    const removed = (await it.calls()).filter(
+      (c) => c[0] === "rm" && c.includes("schwartz-worker-build"),
+    )
+    // With --force it would end one that runs.
+    expect(removed).toEqual([["rm", "schwartz-worker-build"]])
   })
 
   it("never costs the image that all are made from", async () => {
@@ -416,6 +439,47 @@ describe("a version that lies (SPEC §5.2)", () => {
     }
   })
 
+  it("cannot name another node, as updates are asked for without its data", async () => {
+    const it = await lying("nothing\n")
+    await it.offers(NEXT, { "b.txt": "b" })
+    await approve(it, NEXT)
+    expect((await readFile(join(it.fake, "asked"), "utf8")).trim()).toBe(NODE)
+    await it.worker("update")
+    const asked = (await it.programs()).filter((c) =>
+      ["offer", "bundle", "release-key"].some((name) => c.includes(name)),
+    )
+    expect(asked.length).toBeGreaterThan(3)
+    for (const call of asked) expect(call.join(" ")).not.toMatch(/--volume|--mount/)
+    // Nor does this command fall back on it.
+    await unlink(join(it.data, "update/node"))
+    await it.forget()
+    const { code, out } = await it.worker("update", "show")
+    expect(code).toBe(1)
+    expect(out).toContain("schwartz-worker join")
+    expect(await it.calls()).toEqual([])
+  })
+
+  it("gets nothing of what is typed, but for the choice of a model", async () => {
+    const it = await lying("nothing\n")
+    const typed = () => readFile(join(it.fake, "typed"), "utf8").catch(() => "")
+    for (const args of [["model", "list"], ["doctor"], ["run"], ["weights", "pull"]])
+      await it.typing("secret\n", ...args)
+    expect(await typed()).toBe("")
+    const chose = await it.typing("1\n", "model", "choose")
+    expect(chose.out).toContain("never asks for a password")
+    expect(await typed()).toBe("1\n")
+
+    // While joining, where a real question for a password may follow, it is not even started.
+    await it.forget()
+    const joined = await it.typing(
+      `schwartz-worker enroll --coordinator=https://node.example.org --coordinator-key=${key} --token=${"A".repeat(22)}\n`,
+      "join",
+    )
+    expect(joined.code, joined.out).toBe(0)
+    expect(joined.out).toContain("To choose models")
+    for (const call of await it.programs()) expect(call).toContain("schwartz-worker")
+  }, 60_000)
+
   const good = ["waiting", ID, NOW, "c".repeat(40), "b".repeat(64), "10"]
   const odd = (at: number, value: string) => good.with(at, value).join(" ")
   it.each([
@@ -458,7 +522,9 @@ describe("a version that lies (SPEC §5.2)", () => {
       expect((await it.worker("update", "approve", id)).code).toBe(1)
     await it.forget()
     if (!answer.startsWith("approved-by") && !answer.startsWith("nothing")) await it.worker("run")
-    expect((await it.calls()).filter((c) => c.includes("schwartz-worker-build"))).toEqual([])
+    expect(
+      (await it.calls()).filter((c) => c[0] === "run" && c.includes("schwartz-worker-build")),
+    ).toEqual([])
     expect(existsSync(join(it.data, "versions"))).toBe(false)
   })
 })
@@ -641,6 +707,7 @@ Local:
     await it.set("dns-node.example.org", "100.64.0.9 STREAM\n10.0.0.1 STREAM\n")
     const joined = await it.worker("enroll", ...enroll)
     expect(joined.code, joined.out).toBe(0)
+    expect(await it.state("node")).toBe(`https://node.example.org:8443 ${key}`)
     expect(joined.out).toContain("The node is at 100.64.0.9")
     expect(await it.state("network")).toBe("100.64.0.9")
     // While it enrolled, nothing but that address, on a network apart from the running worker's.
@@ -663,6 +730,7 @@ Local:
     await it.set("fail-enroll")
     expect((await it.worker("enroll", ...enroll)).code).toBe(1)
     expect(await it.state("network")).toBe(null)
+    expect(await it.state("node")).toBe(NODE)
   })
 
   it.each(["93.184.216.34", "172.32.0.1", "100.128.0.1", "127.0.1.1"])(
