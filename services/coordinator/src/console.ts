@@ -98,7 +98,7 @@ const drain = Effect.fnUntraced(function* (workerId: string) {
 })
 
 /**
- * Ends a drain, and a pause after failures (SPEC §4.6). One statement, so that an operator cannot undo
+ * Ends a drain, and all pauses after failures (SPEC §4.6). One statement, so that an operator cannot undo
  * a drain that the owner is just making.
  */
 const resume = Effect.fnUntraced(function* (workerId: string) {

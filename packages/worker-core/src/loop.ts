@@ -2,6 +2,7 @@
 import { existsSync, writeFileSync } from "node:fs"
 import {
   type Assignment,
+  BLAMELESS,
   digestOf,
   type Receipt,
   type RequestRefused,
@@ -128,6 +129,16 @@ const leased = <A, E, R>(
 const log = (message: string, fields: Record<string, unknown>) =>
   Effect.logInfo(message).pipe(Effect.annotateLogs(fields))
 
+/** How a ticket ended, and why: a pause sends the operator here (SPEC §4.6). */
+const logEnd = (end: Outcome) =>
+  log("ticket finished", {
+    ticketId: end.ticketId,
+    outcome: end.outcome,
+    ...(end.outcome === "receipt"
+      ? { verdict: end.receipt.verdict, failedCheck: end.receipt.failedCheck }
+      : { reason: end.reason }),
+  })
+
 /** Runs one assignment to its end. A SIGTERM during it releases the ticket. */
 export const handleAssignment = (
   config: WorkerConfig,
@@ -158,7 +169,7 @@ export const handleAssignment = (
       )
     if (verified._tag === "Failure") {
       yield* release(verified.failure.reason)
-      return { outcome: "released", ticketId, reason: verified.failure.reason }
+      return { outcome: "released", ticketId, reason: verified.failure.reason } as const
     }
 
     // Only this ticket is live, so any other open result can never be sent (SPEC §5.6).
@@ -194,9 +205,7 @@ export const handleAssignment = (
         (e) => e._tag === "StorageFailure" && e.refused && ++refusals >= 3,
       ).pipe(
         Effect.mapError((e) =>
-          e._tag === "StorageFailure" && e.refused
-            ? new Refuse({ reason: "could not upload the result" })
-            : e,
+          e._tag === "StorageFailure" && e.refused ? new Refuse({ reason: BLAMELESS.upload }) : e,
         ),
       )
       yield* Ref.set(finalizing, true)
@@ -239,14 +248,14 @@ export const handleAssignment = (
       // The ticket ends here either way. Only a crash leaves its file for the next run.
       Effect.tap(() => Effect.sync(() => discardOthers(config.home, null))),
       Effect.onInterrupt(() =>
-        release("worker shutting down").pipe(
+        release(BLAMELESS.stopping).pipe(
+          Effect.andThen(logEnd({ outcome: "released", ticketId, reason: BLAMELESS.stopping })),
           Effect.andThen(Effect.sync(() => discardOthers(config.home, null))),
         ),
       ),
     )
-    yield* log("ticket finished", { ticketId, outcome: result.outcome })
     return result
-  })
+  }).pipe(Effect.tap((end) => logEnd(end)))
 
 const JOIN_AGAIN =
   "stop the worker, press Add machine in the console, run the command it shows, then start the worker"
@@ -371,20 +380,19 @@ const watchModels = (config: WorkerConfig, runtime: Runtime["Service"]) => {
 }
 
 /**
- * Run it after a poll that gave nothing: says that the node pauses this machine because its tickets
- * kept failing (SPEC §4.6). Asks only if one may have failed since the last answer.
+ * Says for which models the node pauses this machine because its tickets kept failing (SPEC §4.6). True
+ * if there was no answer, so that it has to be asked again.
  */
-const tellPaused = (coordinator: Coordinator) =>
-  coordinator.pause.pipe(
-    Effect.tap((pause) =>
-      pause === null
-        ? Effect.void
-        : Effect.logWarning(
-            `The node gives this machine no work until ${pause.until}, because its last ${pause.failures} jobs ended without an accepted result. The lines above say why they failed, and \`schwartz-worker doctor\` checks the machine. It goes on by itself then; once the cause is fixed, press Resume in the console to go on at once.`,
-          ),
+const tellPauses = (coordinator: Coordinator) =>
+  coordinator.pauses.pipe(
+    Effect.flatMap((pauses) =>
+      Effect.forEach(pauses, ({ model, failures, until }) =>
+        Effect.logWarning(
+          `The node gives this machine no jobs for ${model.name} until ${until}: its last ${failures} jobs for it ended without an accepted result. For each job that ended while the worker ran, its log has a line "ticket finished" that says how. \`schwartz-worker doctor\` checks the machine. It gets such jobs again by itself then; once the cause is fixed, press Resume in the console to go on at once.`,
+        ),
+      ),
     ),
     Effect.as(false),
-    // Asked again after the next poll.
     Effect.catch(() => Effect.succeed(true)),
   )
 
@@ -488,8 +496,7 @@ export const runForever = (config: WorkerConfig) =>
         if (assignment !== null) done = yield* handleAssignment(config, coordinator, assignment)
       }
       if (done !== null) mayBePaused = !accepted(done)
-      if (assignment === null && answered && mayBePaused)
-        mayBePaused = yield* tellPaused(coordinator)
+      if (answered && mayBePaused) mayBePaused = yield* tellPauses(coordinator)
       if (assignment === null && !lockedOut) yield* tellIdle
       // Not before the node has answered: where it is decides where weights may be.
       if (!lockedOut) downloads ??= yield* startDownloads

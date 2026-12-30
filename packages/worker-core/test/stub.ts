@@ -67,7 +67,11 @@ export interface Options {
   readonly refusePoll?: RequestRefused["reason"]
   /** The poll assigns nothing. */
   readonly idle?: () => boolean
-  readonly pause?: () => Pause | null
+  readonly pauses?: () => ReadonlyArray<Pause>
+  /** A node of this version of the contracts from before it had `pause`. */
+  readonly noPause?: boolean
+  /** Intake rejects every result. */
+  readonly rejects?: boolean
 }
 
 export const makeStub = (options: Options = {}) => {
@@ -173,7 +177,7 @@ export const makeStub = (options: Options = {}) => {
       })
       .handle("pause", ({ payload }) => {
         requests.push({ kind: "pause", body: payload })
-        return Effect.succeed({ pause: options.pause?.() ?? null })
+        return Effect.succeed({ pauses: options.pauses?.() ?? [] })
       })
       .handle("heartbeat", ({ payload }) => {
         requests.push({ kind: "heartbeat", body: payload })
@@ -200,10 +204,10 @@ export const makeStub = (options: Options = {}) => {
               kind: "receipt" as const,
               resultDigest: payload.envelope.resultDigest,
               ticketDigest: payload.envelope.ticketDigest,
-              verdict: "accepted" as const,
+              verdict: options.rejects ? ("rejected" as const) : ("accepted" as const),
               checks: [...INTAKE_CHECKS],
-              failedCheck: null,
-              reason: null,
+              failedCheck: options.rejects ? ("runtime" as const) : null,
+              reason: options.rejects ? "another build" : null,
               requester: "owner" as const,
               receivedAt: iso(0),
               logIndex: 1,
@@ -251,6 +255,10 @@ export const makeStub = (options: Options = {}) => {
     }
     if (options.oldNode && pathname !== "/") return new Response(null, { status: 404 })
     const kind = pathname.split("/").at(-1) ?? ""
+    if (options.noPause && kind === "pause") {
+      requests.push({ kind, body: {} })
+      return new Response(null, { status: 404 })
+    }
     if (take(hangs, kind)) return new Promise<Response>(() => {})
     if (take(failures, kind)) throw new TypeError("fetch failed")
     const response = await handler(request)

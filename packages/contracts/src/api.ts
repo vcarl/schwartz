@@ -38,7 +38,7 @@ export type EnrollmentStatusRequest = typeof EnrollmentStatusRequest.Type
 /** Which model specs could this worker serve on these builds? For choosing what to download. */
 export const ModelsRequest = request("models", { runtimeBuilds: ListOf(Digest, 64) })
 export type ModelsRequest = typeof ModelsRequest.Type
-/** Does the node pause this worker? For a worker whose poll gave nothing. */
+/** For which model specs does the node pause this worker? */
 export const PauseRequest = request("pause", {})
 export type PauseRequest = typeof PauseRequest.Type
 export const PollRequest = request("poll", { advertisement: Advertisement })
@@ -132,7 +132,7 @@ export const WorkerGroup = HttpApiGroup.make("worker")
     /** Newer than the rest of this version: a node without it answers 404, and pauses nobody. */
     HttpApiEndpoint.post("pause", "/pause", {
       payload: PauseRequest,
-      success: Schema.Struct({ pause: Schema.NullOr(Pause) }),
+      success: Schema.Struct({ pauses: ListOf(Pause, 1_000) }),
       error: RequestRefused,
     }),
     HttpApiEndpoint.post("heartbeat", "/heartbeat", {

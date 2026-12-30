@@ -348,7 +348,7 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
       return { jobId: id }
     }),
   )
-  const reason = (yield* reasonsFor([jobId])).get(jobId)
+  const reason = (yield* reasonsFor([jobId], false)).get(jobId)
   if (reason !== undefined && !reason.ready)
     yield* Effect.logWarning(`job ${jobId} cannot start yet: ${reason.text}`)
   return { jobId }
@@ -386,7 +386,7 @@ const GradeOfItem = Schema.Struct({
 export const showJob = Effect.fnUntraced(function* (id: string) {
   const sql = yield* SqlClient.SqlClient
   const { state, attempts } = yield* jobOf(id)
-  const reason = (yield* reasonsFor([id])).get(id)?.text ?? null
+  const reason = (yield* reasonsFor([id], false)).get(id)?.text ?? null
   const receipts = yield* rowsOf(ReceiptRow)(
     sql`SELECT r.* FROM receipts r JOIN tickets t ON t.id = r.ticket_id
       WHERE t.job_id = ${id} ORDER BY t.attempt`,

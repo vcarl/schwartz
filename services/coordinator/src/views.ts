@@ -25,7 +25,7 @@ import { JobState, StoredTicket, TicketState } from "@schwartz/db-schema"
 import { type Cause, Context, Effect, Layer, Queue, Schedule, Schema, Stream } from "effect"
 import { SqlClient } from "effect/sql"
 import { liveSessions, sessionSha } from "./access.ts"
-import { pauseOf, reasonsFor } from "./matching.ts"
+import { pausesOf, reasonsFor } from "./matching.ts"
 import { iso, now } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -53,8 +53,6 @@ const WorkerView = Schema.Struct({
   ticket: Schema.NullOr(StoredTicket),
   progress: Schema.NullOr(Schema.Int),
   leaseExpiresAt: Schema.NullOr(Time),
-  failures: Schema.NullOr(Schema.Int),
-  until: Schema.NullOr(Time),
   accepted: Schema.Int,
   rejected: Schema.Int,
   expired: Schema.Int,
@@ -65,12 +63,11 @@ export const workers = Effect.gen(function* () {
   const rows = yield* rowsOf(WorkerView)(sql`
     SELECT o.handle AS operator_handle, w.enrollment, w.advertisement,
       w.last_seen_at, w.drained_at, d.handle AS drained_by, w.revoked_at,
-      w.update_status, t.ticket, t.progress, t.lease_expires_at, p.*, ended.*
+      w.update_status, t.ticket, t.progress, t.lease_expires_at, ended.*
     FROM workers w
     JOIN operators o ON o.id = w.operator_id
     LEFT JOIN operators d ON d.id = w.drained_by
     LEFT JOIN tickets t ON t.worker_id = w.id AND t.state = 'live'
-    LEFT JOIN LATERAL (${yield* pauseOf}) p ON p.until > ${iso(yield* now)}
     CROSS JOIN LATERAL (
       SELECT count(*) FILTER (WHERE e.state = 'accepted')::integer AS accepted,
         count(*) FILTER (WHERE e.state = 'rejected')::integer AS rejected,
@@ -79,6 +76,7 @@ export const workers = Effect.gen(function* () {
     ) ended
     WHERE ${yield* visible}
     ORDER BY w.revoked_at IS NOT NULL, o.handle, w.id`)
+  const pauses = yield* pausesOf(null)
   const digests = rows.flatMap((r) => [
     ...(r.advertisement?.modelSpecs ?? []),
     ...(r.ticket === null ? [] : [r.ticket.modelSpecDigest]),
@@ -101,10 +99,7 @@ export const workers = Effect.gen(function* () {
       lastSeenAt: time(r.lastSeenAt),
       drainedAt: time(r.drainedAt),
       drainedBy: r.drainedBy,
-      pause:
-        r.failures === null || r.until === null
-          ? null
-          : { failures: r.failures, until: r.until.toISOString() },
+      pauses: pauses.flatMap((p) => (p.workerId === enrollment.workerId ? [p.pause] : [])),
       revokedAt: time(r.revokedAt),
       advertisement:
         ad === null
@@ -220,7 +215,10 @@ export const jobs = Effect.gen(function* () {
       (SELECT count(*) FROM job_items i WHERE i.job_id = j.id)::integer * j.samples AS executions
     FROM jobs j JOIN model_specs m ON m.digest = j.model_spec_digest
     ORDER BY j.queued_at DESC, j.id LIMIT ${NEWEST}`)
-  const reasons = yield* reasonsFor(rows.map((r) => r.jobId))
+  const reasons = yield* reasonsFor(
+    rows.map((r) => r.jobId),
+    true,
+  )
   return rows.map(
     ({ modelSpecDigest: digest, modelName: name, queuedAt, ...job }): JobSummary => ({
       ...job,

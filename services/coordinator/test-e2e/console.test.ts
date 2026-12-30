@@ -803,20 +803,26 @@ describe("workers and work", () => {
     for (let i = 0; i < 4; i++) await cli("job", "add", file(jobFor(model)))
     const paused = async () => (await send(worker, "pause", {})).body
     for (let i = 0; i < 3; i++) {
-      expect(await paused()).toEqual({ pause: null })
+      expect(await paused()).toEqual({ pauses: [] })
       const { ticket } = (await poll(worker)).body.assignment
       await send(worker, "release", { ticketDigest: digestOf(ticket), reason: "no memory" })
     }
     expect((await poll(worker)).body).toEqual({ assignment: null })
-    const { pause } = await paused()
-    expect(pause).toEqual({ failures: 3, until: expect.any(String) })
+    const { pauses } = await paused()
+    expect(pauses).toEqual([
+      {
+        model: { digest: digestOf(model), name: model.name },
+        failures: 3,
+        until: expect.any(String),
+      },
+    ])
     for (const u of [ann, owner])
       expect((await u.get("workers")).body).toContainEqual(
-        expect.objectContaining({ workerId: worker.workerId, drainedAt: null, pause }),
+        expect.objectContaining({ workerId: worker.workerId, drainedAt: null, pauses }),
       )
     expect((await ann.post(`workers/${worker.workerId}/resume`)).status).toBe(204)
-    expect(await paused()).toEqual({ pause: null })
-    expect((await ann.get("workers")).body[0].pause).toBeNull()
+    expect(await paused()).toEqual({ pauses: [] })
+    expect((await ann.get("workers")).body[0].pauses).toEqual([])
     expect((await poll(worker)).body.assignment).not.toBeNull()
   })
 

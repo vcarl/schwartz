@@ -3,7 +3,7 @@
  * (SPEC §6.7).
  *
  * Every transaction takes its locks in one order: worker, ticket, log, job. Only `keepAlive` locks
- * several tickets, and it takes no other lock that a ticket's holder waits for.
+ * several tickets, and then the jobs of those it ends: whoever holds a job never waits for a ticket.
  */
 import { randomBytes, randomInt, randomUUID } from "node:crypto"
 import {
@@ -23,7 +23,7 @@ import {
 import { JobItemRow, JobRow, ModelSpecRow, TicketRow, WorkerRow } from "@schwartz/db-schema"
 import { Effect, Schema } from "effect"
 import { SqlClient } from "effect/sql"
-import { conditions, pauseOf, usableBuilds } from "./matching.ts"
+import { conditions, usableBuilds } from "./matching.ts"
 import { CoordinatorKey, iso, now, Settings } from "./node.ts"
 import { rowsOf } from "./sql.ts"
 
@@ -53,10 +53,10 @@ const lapsed = Effect.fnUntraced(function* (row: TicketRow, at: number) {
 })
 
 /**
- * Records that the coordinator is up at the time `at` that it returns, with the one recorded before
- * (`alive`). If it was silent in between, first extends every lease that was live when it went silent
- * by the length of the silence (SPEC §5.5). The record is in Postgres, so this covers a restart and a
- * Postgres outage alike.
+ * Records that the coordinator is up at the time it returns. If it was not, first extends every
+ * lease that was live when it went silent by the length of the silence (SPEC §5.5). A ticket that
+ * reached its hard expiry meanwhile ends here, while the outage is still known: it is no failure of the
+ * worker. The record is in Postgres, so this covers a restart and a Postgres outage alike.
  *
  * No lease comes out longer than one granted now. That shortens nothing it owes: a lease granted
  * before the outage had at most a full grant left when it began. It matters for a lease granted
@@ -78,11 +78,15 @@ export const keepAlive = Effect.gen(function* () {
               ELSE ${iso(at + leaseMs)}::timestamptz END,
             (ticket->>'expiresAt')::timestamptz))
           WHERE state = 'live' AND lease_expires_at > ${iso(alive)}`
+        const over = yield* rowsOf(TicketRow)(sql`SELECT * FROM tickets
+          WHERE state = 'live' AND lease_expires_at > ${iso(alive)}
+            AND lease_expires_at <= ${iso(at)} FOR UPDATE`)
+        yield* Effect.forEach(over, (row) => expire(row, at, alive), { discard: true })
         yield* Effect.logWarning(`the coordinator was down for ${silence} ms from ${iso(alive)}`)
       }
       yield* sql`INSERT INTO coordinator_alive ${sql.insert({ at: iso(at) })}
         ON CONFLICT (only_row) DO UPDATE SET at = excluded.at`
-      return { at, alive }
+      return at
     }),
   )
 })
@@ -268,14 +272,14 @@ const expire = (row: TicketRow, at: number, alive: number | null) =>
  */
 export const sweep = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
-  const { at, alive } = yield* keepAlive
+  const at = yield* keepAlive
   const expired = sql.withTransaction(
     Effect.gen(function* () {
       const [row] = yield* rowsOf(TicketRow)(
         sql`SELECT * FROM tickets WHERE state = 'live' AND lease_expires_at <= ${iso(at)}
           ORDER BY lease_expires_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
       )
-      if (row !== undefined) yield* expire(row, at, alive)
+      if (row !== undefined) yield* expire(row, at, at)
       return row !== undefined
     }),
   )
@@ -300,7 +304,7 @@ const claim = Effect.fnUntraced(function* (worker: WorkerRow) {
     FROM jobs j
     JOIN model_specs m ON m.digest = j.model_spec_digest
     JOIN workers w ON w.id = ${worker.id}
-    WHERE j.state = 'queued' AND ${sql.and(Object.values(yield* conditions))}
+    WHERE j.state = 'queued' AND ${sql.and(Object.values(yield* conditions(worker.id)))}
     ORDER BY j.queued_at, j.id
     LIMIT 1
     FOR UPDATE OF j SKIP LOCKED`)
@@ -349,16 +353,6 @@ const claim = Effect.fnUntraced(function* (worker: WorkerRow) {
     leaseExpiresAt: ticket.acceptBy,
   })}`
   return ticket
-})
-
-/** Whether this worker is paused after failures in a row (SPEC §4.6), for it and for people to see. */
-export const pausedNow = Effect.fnUntraced(function* (workerId: string) {
-  const sql = yield* SqlClient.SqlClient
-  const [pause] = yield* rowsOf(Schema.Struct({ failures: Schema.Int, until: Schema.Date }))(
-    sql`SELECT p.* FROM workers w CROSS JOIN LATERAL (${yield* pauseOf}) p
-      WHERE w.id = ${workerId} AND p.until > ${iso(yield* now)}`,
-  )
-  return pause === undefined ? null : { failures: pause.failures, until: pause.until.toISOString() }
 })
 
 /** The ticket this worker holds, or a new one, or null (SPEC §6.8). */

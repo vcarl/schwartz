@@ -199,31 +199,70 @@ it("the daemon outlives a disk that takes no new sources, and says so once (SPEC
   expect(knownSources(home, digest)).toEqual([source("old.example")])
 })
 
-it("the daemon says once that the node pauses it, and asks again only after a failure (SPEC §4.6)", async () => {
-  const { logs, layer } = captured()
-  const until = "2027-01-01T00:00:00.000Z"
-  let failures = 3
-  const stub = makeStub({ idle: () => true, pause: () => ({ failures: failures++, until }) })
-  // The first question gets no answer.
-  stub.fail("pause", 1)
-  const count = (kind: string) => stub.kinds().filter((k) => k === kind).length
+/** Runs the daemon until `done`, and returns its log with the fields of each line. */
+const daemonLog = async (stub: ReturnType<typeof makeStub>, done: () => boolean) => {
+  const lines: Array<string> = []
+  const logger = Logger.map(Logger.formatLogFmt, (line) => void lines.push(line))
   await Effect.runPromise(
     Effect.gen(function* () {
       const daemon = yield* Effect.forkChild(runForever({ ...stub.config, pollSeconds: 0.02 }))
-      while (count("pause") < 1) yield* Effect.sleep(10)
-      const then = count("poll")
-      while (count("poll") < then + 5) yield* Effect.sleep(10)
+      while (!done()) yield* Effect.sleep(10)
       yield* Fiber.interrupt(daemon)
     }).pipe(
       Effect.provide(fakeRuntimeLayer({ delayMs: 0 })),
       Effect.provide(stub.client),
-      Effect.provide(layer),
+      Effect.provide(Logger.layer([logger])),
       maxBodySize,
     ),
   )
+  return lines
+}
+const counting = (stub: { kinds: () => ReadonlyArray<string> }) => (kind: string) =>
+  stub.kinds().filter((k) => k === kind).length
+
+it("asks for pauses at the start and after a failure, and says each with why (SPEC §4.6)", async () => {
+  const until = "2027-01-01T00:00:00.000Z"
+  const pause = (name: string) => ({ model: { digest: weights, name }, failures: 3, until })
+  let count = (_: string) => 0
+  // One ticket, once the first question got its answer. It fails.
+  const stub = makeStub({
+    tamperInput: true,
+    idle: () => count("pause") === 0 || count("release") > 0,
+    pauses: () => (count("release") === 0 ? [] : [pause("one"), pause("two")]),
+  })
+  count = counting(stub)
+  // The first question gets no answer, so it is asked again.
+  stub.fail("pause", 1)
+  let then = Number.POSITIVE_INFINITY
+  const lines = await daemonLog(stub, () => {
+    if (count("release") > 0) then = Math.min(then, count("poll"))
+    return count("poll") >= then + 5
+  })
+  expect(count("pause")).toBe(2)
+  const said = lines.filter((l) => l.includes("gives this machine no jobs"))
+  expect(said).toEqual([
+    expect.stringContaining(`for one until ${until}: its last 3 jobs`),
+    expect.stringContaining(`for two until ${until}: its last 3 jobs`),
+  ])
+  expect(lines.filter((l) => l.includes('message="ticket finished"'))).toEqual([
+    expect.stringMatching(/outcome=released.*reason="?input digest mismatch/),
+  ])
+})
+
+it("asks a node that knows no pauses only once (SPEC §6.8)", async () => {
+  const stub = makeStub({ idle: () => true, noPause: true })
+  const count = counting(stub)
+  await daemonLog(stub, () => count("poll") >= 6)
   expect(count("pause")).toBe(1)
-  expect(logs.filter((l) => l.includes("gives this machine no work"))).toEqual([
-    expect.stringMatching(new RegExp(`until ${until}, because its last 3 jobs`)),
+})
+
+it("logs which check a rejected result failed (SPEC §4.6)", async () => {
+  let count = (_: string) => 0
+  const stub = makeStub({ rejects: true, idle: () => count("finalize") > 0 })
+  count = counting(stub)
+  const lines = await daemonLog(stub, () => count("pause") > 0)
+  expect(lines.filter((l) => l.includes('message="ticket finished"'))).toEqual([
+    expect.stringMatching(/outcome=receipt.*verdict=rejected.*failedCheck=runtime/),
   ])
 })
 

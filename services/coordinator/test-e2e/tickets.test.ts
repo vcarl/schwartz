@@ -7,6 +7,7 @@ import { NodeServices } from "@effect/platform-node"
 import { expect, layer } from "@effect/vitest"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
+  BLAMELESS,
   digestOf,
   type Execution,
   encodeResult,
@@ -29,7 +30,7 @@ import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { finalize, Intake } from "../src/intake.ts"
 import { logCoordinatorKey } from "../src/log.ts"
-import { resumedAt } from "../src/matching.ts"
+import { pausesOf, resumedAt } from "../src/matching.ts"
 import { CoordinatorKey, iso, now, Settings } from "../src/node.ts"
 import {
   addJob,
@@ -42,7 +43,7 @@ import {
   usageOf,
 } from "../src/owner.ts"
 import { rowsOf } from "../src/sql.ts"
-import { heartbeat, keepAlive, pausedNow, release, sweep, ticketFor } from "../src/tickets.ts"
+import { heartbeat, keepAlive, release, sweep, ticketFor } from "../src/tickets.ts"
 import { jobFor, newModel, newWorker, run, s3, type TestWorker } from "./support.ts"
 
 const coordinator = generateKeyPair()
@@ -466,8 +467,10 @@ layer(Live)("tickets and intake", (it) => {
       const [bad, good] = workers
       if (bad === undefined || good === undefined) return
       const pause = Effect.gen(function* () {
-        const paused = yield* pausedNow(bad.workerId)
-        return paused && [paused.failures, (Date.parse(paused.until) - (yield* now)) / 1_000]
+        const [first] = yield* pausesOf(bad.workerId)
+        if (first === undefined) return null
+        const { failures, until } = first.pause
+        return [failures, (Date.parse(until) - (yield* now)) / 1_000]
       })
       const fail = Effect.gen(function* () {
         const { digest } = yield* leased(bad)
@@ -489,7 +492,7 @@ layer(Live)("tickets and intake", (it) => {
       // It gets none of the jobs that it has not touched, and the owner is told why.
       expect(yield* poll(bad)).toBeNull()
       expect((yield* showJob(jobs[4] ?? "")).reason).toBe(
-        "every worker that could take it is unavailable: 1 paused because its last tickets all failed",
+        "every worker that could take it is unavailable: 1 paused because its last tickets for this model all failed, unless it was resumed in the console since",
       )
       expect(yield* poll(good)).not.toBeNull()
 
@@ -523,7 +526,63 @@ layer(Live)("tickets and intake", (it) => {
         yield* elapse(Math.max(seconds, 600))
       }
       expect(longest).toBe(86_399)
+
+      // What failed long ago does not count.
+      yield* elapse(31 * 86_400)
+      yield* queued(model)
+      yield* fail
+      expect(yield* pause).toBeNull()
     }),
+  )
+
+  it.effect("a broken model stops no machine's other models (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { model: broken, workers } = yield* setup(2, 0)
+      const sound = newModel()
+      yield* addModel(file(sound))
+      for (let i = 0; i < 4; i++) yield* queued(broken)
+      const both = Effect.fnUntraced(function* (worker: TestWorker) {
+        const ad = worker.advertisement(iso(yield* now))
+        const modelSpecs = [digestOf(broken), digestOf(sound)]
+        return yield* ticketFor(worker.workerId, { ...ad, modelSpecs })
+      })
+      for (const worker of workers)
+        for (let i = 0; i < 3; i++) {
+          const ticket = yield* both(worker)
+          expect(ticket?.modelSpecDigest).toBe(digestOf(broken))
+          yield* release(worker.workerId, digestOf(ticket), "it does not load")
+          yield* elapse(1)
+        }
+      for (const worker of workers) {
+        expect(yield* both(worker)).toBeNull()
+        const { digest, name } = { digest: digestOf(broken), name: broken.name }
+        expect((yield* pausesOf(worker.workerId)).map((p) => p.pause)).toEqual([
+          { model: { digest, name }, failures: 3, until: expect.any(String) },
+        ])
+        const job = yield* queued(sound)
+        expect((yield* both(worker))?.jobId).toBe(job)
+      }
+    }),
+  )
+
+  it.effect(
+    "what is not the machine's fault rests the job, but does not pause it (SPEC §4.6)",
+    () =>
+      Effect.gen(function* () {
+        const { workers, jobs } = yield* setup(1, 4)
+        const reasons = [...Object.values(BLAMELESS), BLAMELESS.input]
+        for (const reason of reasons) {
+          const { worker, digest } = yield* leased(workers[0])
+          yield* release(worker.workerId, digest, reason)
+          yield* elapse(1)
+        }
+        expect(yield* pausesOf(workers[0]?.workerId ?? "")).toEqual([])
+        // It had each job once, and gets none of them again yet.
+        expect((yield* Effect.forEach(jobs, outcomes)).flat()).toEqual(Array(4).fill("1 released"))
+        expect(yield* poll(workers[0])).toBeNull()
+        yield* elapse(600)
+        expect(yield* poll(workers[0])).not.toBeNull()
+      }),
   )
 
   it.effect("tickets that ran out while the node was down pause nobody (SPEC §4.6, §5.5)", () =>
@@ -533,8 +592,10 @@ layer(Live)("tickets and intake", (it) => {
         const { worker, digest } = yield* leased(workers[0])
         yield* heartbeat(worker.workerId, digest, 1)
         yield* TestClock.adjust("7 hours")
-        // The worker may ask before the next sweep, or after it: it gets the same job again.
-        if (i % 2 === 0) yield* sweep
+        // The worker may ask before the coordinator notes that it is up again, or after that and
+        // before the sweep, or after both: it gets the same job again.
+        if (i % 3 === 1) yield* keepAlive
+        if (i % 3 === 2) yield* sweep
       }
       expect(yield* outcomes(jobs[0] ?? "")).toEqual(["1 cancelled", "2 cancelled", "3 cancelled"])
     }),

@@ -11,7 +11,7 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
     .handle("enrollment", () => Effect.die("unused"))
     .handle("models", () => Effect.die("unused"))
     .handle("poll", () => Effect.succeed({ assignment: null }))
-    .handle("pause", () => Effect.succeed({ pause: null }))
+    .handle("pause", () => Effect.succeed({ pauses: [] }))
     .handle("heartbeat", () => Effect.succeed({ leaseExpiresAt: now }))
     .handle("release", () => Effect.void)
     .handle("upload", () => Effect.succeed({ url: "https://example.com/x" }))
