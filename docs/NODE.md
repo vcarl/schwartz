@@ -26,9 +26,9 @@ export S3_ENDPOINT=http://127.0.0.1:9000
 export S3_BUCKET=schwartz
 export S3_ACCESS_KEY_ID=schwartz
 export S3_SECRET_ACCESS_KEY=$s3
-export COORDINATOR_KEY_FILE=$HOME/schwartz-node/coordinator.key
-export REPOSITORY_DIR=$HOME/schwartz-node/repository.git
-export CONSOLE_DIR=$PWD/apps/console/dist
+export COORDINATOR_KEY_FILE=\$HOME/schwartz-node/coordinator.key
+export REPOSITORY_DIR=\$HOME/schwartz-node/repository.git
+export CONSOLE_DIR=apps/console/dist
 export PORT=8080
 END
 ```
@@ -49,7 +49,7 @@ until docker exec schwartz-postgres pg_isready -q -h 127.0.0.1 -U schwartz; do s
 until curl -fs http://127.0.0.1:9000/healthz > /dev/null; do sleep 1; done
 ```
 
-Any other Postgres or S3-compatible store will do too: put its address in the settings.
+Another Postgres or S3-compatible store will do too: put its address in the settings. **Not Amazon S3:** the node signs its requests for the region `auto`, as Cloudflare R2 wants it, and Amazon refuses that.
 
 **The node.** The first two lines get pnpm, checked against the hash that this repository pins.
 
@@ -127,7 +127,14 @@ git remote add node https://owner@node.example.org/schwartz.git
 node tools/update/src/main.ts keygen ~/schwartz-release.key
 ```
 
-The last line prints the public key and its twelve words. On the node, add `export RELEASE_KEY=<the public key>` to the settings and start `serve` again. Store the file in your password manager, as a document or a secure note with all its lines, and delete it. Never paste it anywhere else, the console included.
+The last line prints the public key and its twelve words. On the node, add `export RELEASE_KEY=<the public key>` to the settings and start `serve` again. Never paste the key itself into anything but your password manager, the console included. With 1Password, store the file under the title that the command below reads, and delete it:
+
+```sh
+op document create ~/schwartz-release.key --title "schwartz release key" &&
+rm ~/schwartz-release.key
+```
+
+With another password manager, copy the whole file, all its lines, into a secure note, and then delete it.
 
 **For each release,** check out what workers should run. If it changes the node too, [update that](#update-the-node) first. Then:
 
@@ -145,11 +152,11 @@ It asks for the push token, pushes the commit to `main` if it is not there yet, 
 
 **In your copy, never pull from the node** or run what others may have pushed there. Whatever you fetch, from anywhere, compare its full commit id with one you learned elsewhere, or read what changed, before you run anything, `pnpm install` included.
 
-**To go back,** use `release node --key - <commit>`: every machine asks its operator first. To avoid that, `git revert` the change and release. To offer nothing, `git push node :refs/schwartz/release`.
+**To go back,** use `release node --key - <commit>`: every machine asks its operator first. To avoid that, `git revert` the change and release. To make machines retry an update that failed, release it again. To offer nothing, `git push node :refs/schwartz/release`.
 
 **A lost or stolen release key:** make another, set it as `RELEASE_KEY`, restart `serve`, release with it, and send every operator the new public key: `schwartz-worker update trust <key>`. If it was stolen, tell them at once.
 
-Anyone who can reach the node can clone its whole history: **push no commit that ever held a secret.** Tags are refused; use `git push --no-follow-tags node main` if you have set `push.followTags`.
+Anyone who can reach the node can clone its whole history: **push no commit that ever held a secret.** Tags are refused; use `git push --no-follow-tags node main` if you have set `push.followTags`. No push can rewrite `main`: to begin again with another history, stop `serve`, move `~/schwartz-node/repository.git` away and run `repository create` from a clone that has it.
 
 ## What to tell operators
 
@@ -293,25 +300,50 @@ If no machine can take the job, `job add` says why. `job show` and the console's
 
 ## Back up
 
-Four things make the node: Postgres, the object store, which holds the results themselves, the repository, and the signing key. The last two are in `~/schwartz-node`. Postgres goes first, so that every result it names is in the copy of the store.
+Four things make the node: Postgres, the object store, which holds the results themselves, the repository, and the signing key. The last two are in `~/schwartz-node`. Run this in the directory that the node runs from, and not while you push to it. Each backup gets a new directory. Postgres goes first, so that every result it names is in the copy of the store.
 
 ```sh
-mkdir -p -m 700 ~/schwartz-backup
-docker exec schwartz-postgres pg_dump -U schwartz -Fc schwartz > ~/schwartz-backup/postgres.dump
-docker cp schwartz-s3:/data - > ~/schwartz-backup/store.tar
-cp -R ~/schwartz-node ~/schwartz-backup/
+backup=~/schwartz-backup/$(date +%Y-%m-%d-%H%M%S)
+mkdir -p -m 700 ~/schwartz-backup &&
+mkdir -m 700 "$backup" &&
+docker exec schwartz-postgres pg_dump -U schwartz -Fc schwartz > "$backup/postgres.dump" &&
+docker cp schwartz-s3:/data - > "$backup/store.tar" &&
+cp -R ~/schwartz-node "$backup/node" &&
+git rev-parse HEAD > "$backup/commit" &&
+echo "Complete: $backup"
 ```
 
-Keep the copy on another machine, and private: it holds the node's key and passwords. The release key is not in it.
-
-To restore, put `schwartz-node` back, run the storage step of [First start](#first-start) for two new, empty containers, and then, before you start the services:
-
-```sh
-docker exec -i schwartz-postgres pg_restore -U schwartz -d schwartz < ~/schwartz-backup/postgres.dump
-docker cp - schwartz-s3:/ < ~/schwartz-backup/store.tar
-```
+A backup that did not say `Complete` is none. Keep the copies on another machine, and private: they hold the node's key and passwords. The release key is not in them.
 
 The node deletes one kind of object itself: an upload of a try that failed, after 7 days ([SPEC §5.5](SPEC.md#55-operations)).
+
+### Restore
+
+On a machine with Docker, Git and the Node.js version in `.node-version`, but without a `~/schwartz-node`, or containers or volumes called `schwartz-postgres` and `schwartz-s3`. **Do not run `keygen`, `migrate` or `repository create`:** the key, the tables and the repository come from the backup, and new ones would stand in their way.
+
+First the node's directory, and its code at the commit that it ran. Put the backup's name in place of `BACKUP`:
+
+```sh
+backup=~/schwartz-backup/BACKUP
+[ ! -e ~/schwartz-node ] &&
+cp -R "$backup/node" ~/schwartz-node &&
+git clone --no-checkout ~/schwartz-node/repository.git schwartz &&
+cd schwartz &&
+git checkout --detach "$(cat "$backup/commit")" &&
+npm ci --prefix apps/worker/image/pnpm &&
+export PATH="$PWD/apps/worker/image/pnpm/node_modules/.bin:$PATH" &&
+pnpm install &&
+pnpm --filter @schwartz/console build
+```
+
+Then the **Storage** step of [First start](#first-start), for two empty containers, and into them, in the same terminal:
+
+```sh
+docker exec -i schwartz-postgres pg_restore -U schwartz -d schwartz < "$backup/postgres.dump" &&
+docker cp - schwartz-s3:/ < "$backup/store.tar"
+```
+
+Start both services as in [First start](#first-start). If the machine is a new one, set up the [proxy](#let-others-reach-it) there and point the node's names at it. Keep the names, or passkeys and workers no longer find the node. If you put absolute paths into `~/schwartz-node/settings`, check them.
 
 ## Update the node
 

@@ -1,11 +1,11 @@
 /**
  * docs/NODE.md, followed literally on this machine: "First start" and the example files must lead to
- * a graded job, and "Back up" to a node that comes back. The commands come from the file itself, so a
+ * a graded job, and "Back up" and "Restore" to a node that comes back on a machine without one. The commands come from the file itself, so a
  * step that is wrong or missing fails here. Only names, ports and directories are replaced, so that it
  * runs beside anything else.
  */
 import { randomUUID } from "node:crypto"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { FAKE_RUNTIME, fakeModelSpec } from "@schwartz/contracts/fixtures"
@@ -151,13 +151,40 @@ it("its first start grades a job, and its backup brings the node back", async ()
   await ok(storage)
   expect(await cli(`job show ${jobId}`)).toEqual(graded)
 
-  // And so do new volumes, from the backup.
-  await ok(block("Back up", "sh"))
+  // Two backups. Between them there is another job, and main moves on; git then packs its refs, so
+  // that a copy laid over the first one would keep the old main.
+  const backUp = block("Back up", "sh")
+  await ok(backUp)
+  const later = await cli(
+    `job add ${await write("later.json", { ...job, requesterReference: "later" })}`,
+  )
+  const repository = join(scratch, "node", "repository.git")
+  const main = (
+    await ok(`cd '${repository}'
+new=$(git -c user.name=Owner -c user.email=owner@example.org commit-tree -p main -m later main^{tree})
+git update-ref refs/heads/main "$new"
+git pack-refs --all
+echo "$new"`)
+  ).trim()
+  await ok(backUp)
+
+  // Another machine, with nothing but the second backup.
   await removeStorage(true)
+  await rm(join(scratch, "node"), { recursive: true })
+  await rm(checkout, { recursive: true })
+  const [, second, ...others] = (await readdir(join(scratch, "backup"))).sort()
+  if (second === undefined || others.length > 0) throw new Error("expected two backups")
+  const [files = "", data = ""] = blocks("Restore", "sh")
+  const named = files.replace("BACKUP", second)
+  if (named === files) throw new Error(`${GUIDE} no longer says BACKUP`)
+  await ok(named, scratch)
+  expect((await ok(`git -C '${repository}' rev-parse main`)).trim()).toBe(main)
   await ok(storage)
-  await ok(block("Back up", "sh", 1))
+  await ok(`${named.split("\n")[0]}\n${data}`)
   services = await inOrder()
   expect(await cli(`job show ${jobId}`)).toEqual(graded)
+  expect(await cli(`job show ${later.jobId}`)).toMatchObject({ state: "queued" })
+  expect(await (await fetch(origin)).text()).toContain("<script")
   // The verifier reads the result again when a grade is missing, so ask for one.
   const [{ executionDigest }] = graded.grades
   await docker(
