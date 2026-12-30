@@ -1,7 +1,7 @@
 export { maxBodySize } from "./coordinator.ts"
 export { type Check, checkService, doctor, formatReport } from "./doctor.ts"
 export { DownloadError, downloadWeights, missingWeights, pullWeights } from "./download.ts"
-export { type EnrollOutcome, enroll } from "./enroll.ts"
+export { confirmNode, type EnrollOutcome, enroll } from "./enroll.ts"
 export { fakeRuntimeLayer } from "./fake-runtime.ts"
 export { readGgufHeader } from "./gguf.ts"
 export { llamacppRuntimeLayer } from "./llamacpp.ts"

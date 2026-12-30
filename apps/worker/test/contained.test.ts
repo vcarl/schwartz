@@ -70,6 +70,7 @@ case "$1 $2" in
       *'main.ts bundle '*) cat "$FAKE/bundle" ;;
       *'main.ts run --trial') ! fails trial ;;
       *'main.ts enroll '*) ! fails enroll ;;
+      *'main.ts node '*) ! fails node ;;
       *'main.ts '*) case "$*" in *--interactive*) cat >> "$FAKE/typed" ;; esac ;;
     esac ;;
 esac
@@ -749,6 +750,56 @@ Local:
       expect((await lastRules(it))?.at(-4)).toBe("all")
     },
   )
+
+  describe("a node that moves (SPEC §4.3)", () => {
+    const joinedAt = async (address: string) => {
+      const it = await installed()
+      await it.set("dns-node.example.org", `${address} STREAM\n`)
+      expect((await it.worker("enroll", ...enroll)).code).toBe(0)
+      await it.worker("network", "allow", "192.168.1.20")
+      await it.forget()
+      return it
+    }
+
+    it("is asked at its new address, which takes the place of the old one", async () => {
+      const it = await joinedAt("100.64.0.9")
+      await it.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      const moved = await it.worker("node", "https://new.example.org/")
+      expect(moved.code, moved.out).toBe(0)
+      expect(await it.state("node")).toBe(`https://new.example.org ${key}`)
+      expect(await it.state("network")).toBe("10.0.0.7\n192.168.1.20")
+      const [asked, restart] = await it.programs()
+      // By the program that was installed by hand, through a guard for this address alone.
+      expect(asked?.slice(-2)).toEqual(["node", "https://new.example.org"])
+      expect(after(asked, "--network")).toEqual(["container:schwartz-worker-joining"])
+      expect(asked).toContain("schwartz-worker")
+      expect((await lastRules(it))?.slice(-4, -2)).toEqual(["only", "10.0.0.7"])
+      expect(restart?.at(-2)).toBe("restart")
+      expect((await it.worker("node")).out).toContain("https://new.example.org")
+    })
+
+    it("changes nothing if the node does not answer there", async () => {
+      const it = await joinedAt("100.64.0.9")
+      await it.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      await it.set("fail-node")
+      expect((await it.worker("node", "https://new.example.org")).code).toBe(1)
+      for (const odd of ["https://x.example.org $(id)", "https://x.example.org;id"])
+        expect((await it.worker("node", odd)).code).toBe(1)
+      expect(await it.state("node")).toBe(`https://node.example.org:8443 ${key}`)
+      expect(await it.state("network")).toBe("100.64.0.9\n192.168.1.20")
+      expect((await it.programs()).filter((c) => c.includes("restart"))).toEqual([])
+    })
+
+    it("keeps an address that the old and the new name share, and needs none on the internet", async () => {
+      const same = await joinedAt("100.64.0.9")
+      await same.set("dns-new.example.org", "100.64.0.9 STREAM\n")
+      expect((await same.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await same.state("network")).toBe("100.64.0.9\n192.168.1.20")
+      await same.set("dns-public.example.org", "93.184.216.34 STREAM\n")
+      expect((await same.worker("node", "https://public.example.org")).code).toBe(0)
+      expect(await same.state("network")).toBe("192.168.1.20")
+    })
+  })
 
   it("lets the node through under an update too, as the installed image enrolls", async () => {
     const it = await installed()

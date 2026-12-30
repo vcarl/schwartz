@@ -171,7 +171,7 @@ call() {
   [ "$access" != rw ] || extra="$gpus --volume schwartz-worker:/data"
   # Whatever this command acts on, by what it prints or how it ends, never comes from an update.
   case "$1 ${2:-}" in
-    'offer '* | 'bundle '* | 'release-key '* | 'home '* | 'restart '* | 'enroll '* | 'doctor --joining')
+    'offer '* | 'bundle '* | 'release-key '* | 'home '* | 'restart '* | 'enroll '* | 'node '* | 'doctor --joining')
       from=$base dir=/app llama=/opt/runtime
       ;;
   esac
@@ -833,7 +833,7 @@ network() {
 
 # The node's address, if it is one that the guard forbids and can be allowed from here: a private one, or
 # this machine's own.
-private_node() { # <its url>
+private_address() { # <its url>
   [ -n "$engine" ] || return 0
   name=${1#*://}
   name=${name%%/*}
@@ -846,7 +846,52 @@ private_node() { # <its url>
     127.*) return 0 ;;
     *) case " $(own_addresses)" in *" $address "*) ;; *) return 0 ;; esac ;;
   esac
-  get network | grep -qxF "$address" || echo "$address"
+  echo "$address"
+}
+
+# Runs a command of the program that succeeds only if the node is at <url>, and then lets the worker
+# reach that address, if it is a private one.
+reach() { # <url> <arguments of the program>...
+  url=$1
+  shift
+  only=$(private_address "$url")
+  if [ -z "$only" ] || get network | grep -qxF "$only"; then
+    only=''
+    call '' rw "$@"
+    return
+  fi
+  # Over a guard of its own that lets through this address alone, so that success means that the node is
+  # there. A name could lead elsewhere at the next look, and to the operator's router now.
+  reached=0
+  # shellcheck disable=SC2030 # on purpose
+  (guard=schwartz-worker-joining && call '' rw "$@") || reached=$?
+  "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
+  [ "$reached" = 0 ] || exit "$reached"
+  allow "$only"
+  say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
+  only=''
+}
+
+# The node that this machine belongs to has another address (SPEC §4.3).
+move() { # <address, or nothing to see it>
+  known=$(get node)
+  [ -n "$known" ] || [ -z "$engine" ] ||
+    fail "This machine has not joined a node since its schwartz-worker command was installed. To join, also again: schwartz-worker join"
+  [ -n "$1" ] || {
+    say "The node is at ${known% *}. If it moved: schwartz-worker node <address>"
+    return
+  }
+  to=${1%/}
+  case $to in *[!A-Za-z0-9.:/-]*) fail "Give an address such as https://node.example.org. Nothing was changed." ;; esac
+  before=$(private_address "${known% *}")
+  reach "$to" node "$to"
+  [ -z "$known" ] || put node "$to ${known##* }" || fail "The address could not be saved. Run this again."
+  if [ -n "$before" ] && [ "$before" != "$(private_address "$to")" ]; then
+    put network "$(get network | grep -vxF "$before")"
+    say "The old address, $before, is forbidden again. If something of the node is still there: schwartz-worker network allow $before"
+  fi
+  restart
+  say "The node is at $to now. A running worker finishes its job first, then goes on there."
 }
 
 join() {
@@ -862,21 +907,7 @@ join() {
   if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
     fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message. Perhaps they changed the key: then run \`schwartz-worker update trust <key>\` with the one they give you, and this command again. Perhaps the line you installed with belongs to another node: then they have to send you theirs. If neither is so, the node may have been taken over."
   fi
-  only=$(private_node "$url")
-  if [ -z "$only" ]; then
-    call '' rw "$@"
-  else
-    # Over a guard of its own that lets through this address alone, so that success means that the node
-    # is there. A name could lead elsewhere at the next look, and to the operator's router now.
-    enrolled=0
-    # shellcheck disable=SC2030 # on purpose
-    (guard=schwartz-worker-joining && call '' rw "$@") || enrolled=$?
-    "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
-    [ "$enrolled" = 0 ] || exit "$enrolled"
-    allow "$only"
-    say "The node is at $only, in your own network or on this machine. The worker may reach that address, on all its ports, and no other there."
-    only=''
-  fi
+  reach "$url" "$@"
   put node "$url $node_key" || fail "The node's address could not be saved. Run this again."
   if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi
   # In one step that never replaces: the operator may have pinned a key meanwhile (SPEC §4.16).
@@ -1169,6 +1200,7 @@ case "${1:-} ${2:-}" in
     call exec rw "$@"
     ;;
   'enroll '*) join "$@" ;;
+  'node '*) move "${2:-}" ;;
   'update ') status ;;
   'update show') show ;;
   'update approve') approve "${3:-}" ;;
