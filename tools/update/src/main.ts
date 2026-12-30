@@ -35,8 +35,8 @@ const USAGE = `usage: node tools/update/src/main.ts <command>
                                              current directory, and push it to the node's repository
                                              as what its workers should run. <node> is a git remote
                                              or an address; with \`--key -\` the key comes from stdin
-  line <node> [<commit>]                     print the line that installs a worker again, for a commit
-                                             (default: HEAD) that is released`
+  line <node> --key <file> [<commit>]        print the line that installs a worker again, for a commit
+                                             (default: HEAD) that is released with that key`
 
 /**
  * Stopped by the person at the keyboard: ends the git that runs, so that what follows cleans up. Its
@@ -84,11 +84,6 @@ const git = (
     child.stdin.on("error", () => {}).end(input)
   })
 
-/** Whoever installs a worker by hand pins the key that is here (SPEC §4.16). */
-const KEY_FILE = "apps/worker/release.pub"
-const putKey = (publicKey: string) =>
-  `  echo ${publicKey} > ${KEY_FILE}\n  git add ${KEY_FILE}\n  git commit -m "chore: our release key" ${KEY_FILE}\n`
-
 /** The address of a node's repository, which may be given as a git remote. */
 const addressOf = async (remote: string) => {
   const url = await git(["ls-remote", "--get-url", "--", remote])
@@ -109,23 +104,24 @@ const offeredBy = async (url: string) =>
  * id: `git checkout <id>` would prefer it, hence `reset`. In a repository with the other hash the id is
  * no id, and any command would take the branch, hence `rev-parse`, which prints the commit behind it. For
  * a name it does not know it prints that and fails, unseen, but then `reset` fails too. `./`: a person's
- * CDPATH could lead `cd` to another clone.
+ * CDPATH could lead `cd` to another clone. The key comes last: a line that is cut before it runs nothing,
+ * or an installation that says that it got no key.
  */
-const installLine = (address: string, commit: string): string => {
+const installLine = (address: string, commit: string, releaseKey: string): string => {
   const url = new URL(address)
   url.username = ""
   url.password = ""
   const plain = /^[\w.:/~%-]+$/.test(url.href) ? url.href : `'${url.href.replaceAll("'", "%27")}'`
-  return `git clone -n ${plain} schwartz && cd ./schwartz && test $(git rev-parse ${commit}) = ${commit} && git reset -q --hard ${commit} && sh apps/worker/install.sh`
+  return `git clone -n ${plain} schwartz && cd ./schwartz && test $(git rev-parse ${commit}) = ${commit} && git reset -q --hard ${commit} && sh apps/worker/install.sh --release-key=${releaseKey}`
 }
 
-const showLine = (address: string, commit: string) => {
-  const line = installLine(address, commit)
+const showLine = (address: string, commit: string, releaseKey: string) => {
+  const line = installLine(address, commit, releaseKey)
   const here = /^(localhost|127\..*|\[::1\])$/.test(new URL(address).hostname)
   process.stderr.write(
-    `\nTo let someone install a worker, send them this line by phone or message. Never through the node or its console: whoever takes over the node could put another in its place. The guide, for them to read on, is docs/JOIN.md in the folder that it makes.\n\n${line}\n\n${
+    `\nTo let someone install a worker, send them this line by phone or message. Never through the node or its console: whoever takes over the node could put another in its place. It names the exact code, and your key for updates; send it as one line, without a break. The guide, for them to read on, is docs/JOIN.md in the folder that it makes.\n\n${line}\n\n${
       here
-        ? `Its address reaches the node only from this computer. For others, put the node's own there: line https://<node>/schwartz.git ${commit}\n\n`
+        ? `Its address reaches the node only from this computer. For others, put the node's own there: line https://<node>/schwartz.git --key <file> ${commit}\n\n`
         : ""
     }`,
   )
@@ -186,11 +182,6 @@ const release = async (remote: string, keyFile: string, name: string) => {
   const commit = await git(["rev-parse", "--verify", "--end-of-options", `${name}^{commit}`])
   // The version before this one calls it (SPEC §5.8).
   await git(["cat-file", "-e", `${commit}:apps/worker/install.sh`])
-  const held = await git(["cat-file", "blob", `${commit}:${KEY_FILE}`]).catch(() => null)
-  if (held !== pair.publicKey)
-    throw new Error(
-      `Nothing was released. ${KEY_FILE} in commit ${commit.slice(0, 12)} ${held === null ? "is missing" : "holds another key than the one you sign with"}. A worker that is installed from this commit trusts the key in that file, and would refuse your updates. If this is a fork, its first release needs your own key there; so does the first one after you changed the key. In your copy, on the branch you release from:\n\n${putKey(pair.publicKey)}\nThen release again. If you wanted to go back to an earlier commit, undo what came after it with \`git revert\`, and release that.`,
-    )
   if ((await hostOf(commit)) === null)
     throw new Error(
       `Nothing was released. ${HOST_FILE} in commit ${commit.slice(0, 12)} is missing or holds no number, so no Linux worker would install it.`,
@@ -268,7 +259,7 @@ const release = async (remote: string, keyFile: string, name: string) => {
       throw new Error(
         "The release was pushed, but the node does not offer it. Its log says why. Is this key the node's RELEASE_KEY?",
       )
-    return { id, installLine: showLine(url, commit), ...update }
+    return { id, installLine: showLine(url, commit, pair.publicKey), ...update }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -286,27 +277,27 @@ const main = async (): Promise<unknown> => {
       throw new Error(`${resolve(file)} is inside a clone. Name a place outside it.`)
     const pair = generateKeyPair()
     writeFileSync(file, exportPrivateKey(pair), { flag: "wx", mode: 0o600 })
-    process.stderr.write(
-      `Now put its public half into the code, in your copy, on the branch you release from:\n\n${putKey(pair.publicKey)}\n`,
-    )
     return describe(pair.publicKey)
   }
   if (command === "release" && args[2] === "--key" && args.length <= 5) {
     const [remote, key, commit = "HEAD"] = [args[1], args[3], args[4]]
     if (remote !== undefined && key !== undefined) return release(remote, key, commit)
   }
-  if (command === "line" && file !== undefined && args.length <= 3) {
+  if (command === "line" && file !== undefined && args[2] === "--key" && args.length <= 5) {
+    // From the private half, which is the owner's for certain. The node could name another.
+    const { publicKey } = readKey(args[3] ?? "")
     const url = await addressOf(file)
     const commit = await git([
       ...["rev-parse", "--verify", "--end-of-options"],
-      `${args[2] ?? "HEAD"}^{commit}`,
+      `${args[4] ?? "HEAD"}^{commit}`,
     ])
     // Only to compare: what the node says never chooses the commit.
-    if (!(await offeredBy(url)).includes(`"${commit}"`))
+    const offered = await offeredBy(url)
+    if (!offered.includes(`"${commit}"`) || !offered.includes(`"${publicKey}"`))
       throw new Error(
-        `The node does not offer commit ${commit} now, so nobody could install it. Name the one you released last.`,
+        `The node does not offer commit ${commit} now, signed with this key. Name the one you released last, and the key you released it with.`,
       )
-    return { installLine: showLine(url, commit) }
+    return { installLine: showLine(url, commit, publicKey) }
   }
   throw new Error(USAGE)
 }

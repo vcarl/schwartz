@@ -43,6 +43,7 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 command=\${SCHWARTZ_COMMAND:-$TEST_BIN/schwartz-worker}
 echo "installed $SCHWARTZ_COMMIT" >> "$TEST_DATA/ran"
+echo "$*" > "$TEST_DATA/arguments"
 {
   echo '#!/bin/sh'
   echo "self='$TEST_BIN/schwartz-worker' data='$TEST_DATA' root='${ROOT}' node='${process.execPath}'"
@@ -114,7 +115,6 @@ export const repository = async (name: string, format = "sha1") => {
   }
   const first = await commit("first", {
     "apps/worker/install.sh": INSTALL,
-    "apps/worker/release.pub": `${s.releaseKey.releaseKey}\n`,
     "apps/worker/host": "1\n",
     "flavor.sh": "",
   })

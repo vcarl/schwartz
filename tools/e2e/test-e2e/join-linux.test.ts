@@ -139,7 +139,7 @@ describe("Linux on CPU", () => {
     closeScenario = started.close
     const s = scenario
     const releaseKey = s.releaseKey.file
-    const copy = await ownersCopy(join(scratch, "copy"), s.releaseKey.releaseKey)
+    const copy = await ownersCopy(join(scratch, "copy"))
     const pushTo = await s.hostCode(copy)
     const { commit, installLine } = await publishUpdate(copy, releaseKey, pushTo)
 
@@ -165,6 +165,7 @@ describe("Linux on CPU", () => {
     const install = example
       .replace("https://node.example.org", node)
       .replaceAll("FULL_COMMIT_ID", commit)
+      .replace("OWNERS_KEY", s.releaseKey.releaseKey)
     // The tool prints what the guide shows. It knows only the address that the owner pushes to.
     expect(installLine.replace(s.coordinatorUrl, node)).toBe(install)
     const installed = await ok(await logged("Install", install, inMachine(install, false)))
@@ -241,7 +242,7 @@ describe("Linux on CPU", () => {
     expect(proc.stderr()).toContain(
       `The node is at ${await containerHostIp()}, in your own network`,
     )
-    // The code held the key.
+    // The line held the key.
     expect(proc.stderr()).not.toContain("twelve words")
     const workerId = (await workerRows(s))[0]?.id ?? ""
 
