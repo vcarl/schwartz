@@ -47,7 +47,7 @@ const userName = (): string => {
 export class HardwareChanged extends Error {
   constructor() {
     super(
-      "the hardware or the runtime's backend changed since this machine was enrolled; press Add machine in the console and run the command it shows (or use a new WORKER_HOME)",
+      "the hardware or the runtime's backend changed since this machine was enrolled, so it has to join again: `schwartz-worker join`. Its models stay",
     )
   }
 }

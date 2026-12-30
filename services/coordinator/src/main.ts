@@ -11,6 +11,7 @@ import {
   addJob,
   addModel,
   addRuntime,
+  addSupportedRuntimes,
   enroll,
   inviteWithLink,
   requeueJob,
@@ -79,6 +80,11 @@ const runtime = Command.make("runtime").pipe(
         "Register a runtime build, by its digest, for a family such as llamacpp",
       ),
     ),
+    Command.make("add-supported", {}, () => printed(addSupportedRuntimes).pipe(database)).pipe(
+      Command.withDescription(
+        "Register every llama.cpp build that the worker's installer can install",
+      ),
+    ),
   ]),
 )
 const model = Command.make("model").pipe(
@@ -110,9 +116,7 @@ const job = Command.make("job").pipe(
     ),
     Command.make("show", jobId, ({ jobId }) =>
       printed(showJob(jobId)).pipe(database, settings),
-    ).pipe(
-      Command.withDescription("Show a job's state, why it waits, its receipts and its grades"),
-    ),
+    ).pipe(Command.withDescription("Show a job's state, why it waits, and its receipts")),
   ]),
 )
 const repository = Command.make("repository").pipe(

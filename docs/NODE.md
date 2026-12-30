@@ -1,8 +1,8 @@
 # Run a node
 
-A node is the coordinator, the verifier, Postgres, an S3-compatible store and a git repository with the code it runs. Operators join it with their machines, and you give those machines work.
+A node is the coordinator, Postgres, an S3-compatible store and a git repository with the code it runs. Operators join it with their machines, and you give those machines work. The node stores the answers and does not grade them: whoever asks the questions does.
 
-It is an early prototype. You need a machine that stays on, with Docker, Git and the Node.js version in [`.node-version`](../.node-version). **Docker is not optional:** the verifier runs code that models wrote, and only ever in a container. The commands are for bash or zsh.
+It is an early prototype. You need a machine that stays on, with Git, the Node.js version in [`.node-version`](../.node-version), and Docker for Postgres and the store. The commands are for bash or zsh.
 
 1. [First start](#first-start), on one machine, for yourself.
 2. [Let others reach it](#let-others-reach-it) over HTTPS.
@@ -60,6 +60,7 @@ pnpm install
 pnpm --filter @schwartz/console build
 node services/coordinator/src/main.ts keygen
 node services/coordinator/src/main.ts migrate
+node services/coordinator/src/main.ts runtime add-supported  # the llama.cpp builds that workers install
 node services/coordinator/src/main.ts repository create .    # the node's own copy of this code
 ```
 
@@ -67,15 +68,14 @@ node services/coordinator/src/main.ts repository create .    # the node's own co
 
 ```sh
 node services/coordinator/src/main.ts serve                  # the coordinator, with the console
-node services/verifier/src/main.ts run                       # the verifier: without it nothing is graded
 node services/coordinator/src/main.ts invite --role owner    # prints a link: open it and sign up
 ```
 
-For a node that is to last, let a service manager run the first two and start them again when they end. Both need the settings, `git` and `docker` on their `PATH`, and this directory.
+For a node that is to last, let a service manager run `serve` and start it again when it ends. It needs the settings, `git` on its `PATH`, and this directory.
 
 ## Let others reach it
 
-The coordinator speaks plain HTTP on one local port, for the console, the workers and git alike. An HTTPS proxy goes in front of it, and in front of the store, from which workers fetch and to which they upload. Add this to `~/schwartz-node/settings`, with your own names, and start both services again:
+The coordinator speaks plain HTTP on one local port, for the console, the workers and git alike. An HTTPS proxy goes in front of it, and in front of the store, from which workers fetch and to which they upload. Add this to `~/schwartz-node/settings`, with your own names, and start `serve` again:
 
 ```sh
 export ORIGIN=https://node.example.org
@@ -127,7 +127,9 @@ git remote add node https://owner@node.example.org/schwartz.git
 node tools/update/src/main.ts keygen ~/schwartz-release.key
 ```
 
-The last line prints the public key and its twelve words. On the node, add `export RELEASE_KEY=<the public key>` to the settings and start `serve` again. Never paste the key itself into anything but your password manager, the console included. With 1Password, store the file under the title that the command below reads, and delete it:
+The last line prints the public key, its twelve words, and three commands that put the key into the code, as `apps/worker/release.pub`. Run those in your copy, on the branch that you release from. Whoever installs a worker from a commit trusts the key in it, so a release without yours is refused. A fork has the key of the project it came from there, or none.
+
+On the node, add `export RELEASE_KEY=<the public key>` to the settings and start `serve` again. Never paste the key itself into anything but your password manager, the console included. With 1Password, store the file under the title that the command below reads, and delete it:
 
 ```sh
 op document create ~/schwartz-release.key --title "schwartz release key" &&
@@ -146,15 +148,15 @@ That is for 1Password. With another password manager, copy the note and put `pbp
 
 It asks for the push token, pushes the commit to `main` if it is not there yet, and fails if the node does not offer the result. Then:
 
-- A plain `git clone` from the node gets this commit until the next release. `commitToCompare` is its first 20 characters.
-- Workers ask every 10 minutes. Operators approve each update on their machine; the Machines page shows which ones wait, or undid one. On your own machines, `schwartz-worker update mode automatic` takes them unasked.
-- New runtime builds in it need a [`runtime add`](#models-and-jobs) each.
+- It prints the line that [installs a worker](#what-to-tell-operators).
+- Workers ask every 10 minutes. Operators read each update with `update show`, which puts first what can run on their machine, and approve it there; the Machines page shows which ones wait, or undid one. On your own machines, `schwartz-worker update mode automatic` takes them unasked.
+- If it brings other runtime builds, run `runtime add-supported` on the updated node.
 
 **In your copy, never pull from the node** or run what others may have pushed there. Whatever you fetch, from anywhere, compare its full commit id with one you learned elsewhere, or read what changed, before you run anything, `pnpm install` included.
 
-**To go back,** use `release node --key - <commit>`: every machine asks its operator first. To avoid that, `git revert` the change and release. To make machines retry an update that failed, release it again. To offer nothing, `git push node :refs/schwartz/release`.
+**To go back,** use `release node --key - <commit>`, if that commit holds your present key: every machine asks its operator first. To avoid that, `git revert` the change and release. To make machines retry an update that failed, release it again. To offer nothing, `git push node :refs/schwartz/release`.
 
-**A lost or stolen release key:** make another, set it as `RELEASE_KEY`, restart `serve`, release with it, and send every operator the new public key: `schwartz-worker update trust <key>`. If it was stolen, tell them at once.
+**A lost or stolen release key:** make another, put it into the code, set it as `RELEASE_KEY`, restart `serve`, release with it, and send every operator the new public key: `schwartz-worker update trust <key>`. If it was stolen, tell them at once.
 
 Anyone who can reach the node can clone its whole history: **push no commit that ever held a secret.** Tags are refused; use `git push --no-follow-tags node main` if you have set `push.followTags`. No push can rewrite `main`: to begin again with another history, stop `serve`, move `~/schwartz-node/repository.git` away and run `repository create` from a clone that has it.
 
@@ -162,10 +164,15 @@ Anyone who can reach the node can clone its whole history: **push no commit that
 
 Make an invite on the console's Owner page, or with `invite --role operator`. It works once, for 7 days. Send it with a link to [JOIN.md](JOIN.md) ([more detail](JOIN-REFERENCE.md)).
 
-**Send these two yourself, by phone or message and not through the node.** They are all that protects a new operator if the node was taken over:
+**Send one line with it, by phone or message, and never through the node:** the one that `release` prints. It installs the worker and names the exact commit, which holds your release key. Whoever names the commit chooses the code, so the console does not show the line. This prints it again, for the address that others use:
 
-- **The commit:** `commitToCompare` of your last release. Before the first release, `git rev-parse --short=20 HEAD` in the copy that you made the node from.
-- **The release key's twelve words,** from `keygen`. Before you have a release key there are none, and the machine needs the public key later, for `update trust`.
+```sh
+node tools/update/src/main.ts line https://node.example.org/schwartz.git
+```
+
+If you can only say it, read out the first 20 characters of the commit id ([how](JOIN-REFERENCE.md#the-owners-line)). There is no line before your first release.
+
+Operators whose machine was installed before the key was in the code need the public key from you, by the same way, for `schwartz-worker update trust <key>`.
 
 Also tell them what they take on: you choose which model files their machine loads and write the next version of its program. [TRUST.md](TRUST.md) says what that means.
 
@@ -173,7 +180,7 @@ Also tell them what they take on: you choose which model files their machine loa
 
 ### A build
 
-Each platform's runtime has a digest, which `schwartz-worker doctor` prints on a machine. Register it, for the family that models name:
+A build is one platform's runtime. A model runs on every build registered for its family. `runtime add-supported` in [First start](#first-start) registered those that the installer knows. For any other, `schwartz-worker doctor` prints the digest on a machine:
 
 ```sh
 node services/coordinator/src/main.ts runtime add llamacpp <digest>
@@ -216,7 +223,7 @@ Operators then choose the model on their machine. It gets work only once a machi
 
 ### A job
 
-A job asks one model a list of questions and grades the answers. `job.json`:
+A job asks one model a list of questions. It holds no right answers: keep those yourself. `job.json`:
 
 ```json
 {
@@ -239,16 +246,14 @@ A job asks one model a list of questions and grades the answers. `job.json`:
       "input": {
         "kind": "input",
         "messages": [{ "role": "user", "content": "What is 17 + 25? End with 'Answer: ' and the number." }]
-      },
-      "scorer": { "kind": "exact-match", "expected": "42", "extract": "Answer:\\s*(\\d+)" }
+      }
     },
     {
       "key": "python/double",
       "input": {
         "kind": "input",
         "messages": [{ "role": "user", "content": "Write a Python function double(n) that returns 2 * n." }]
-      },
-      "scorer": { "kind": "code-exec", "language": "python", "testCode": "assert double(21) == 42" }
+      }
     }
   ]
 }
@@ -262,8 +267,6 @@ A job asks one model a list of questions and grades the answers. `job.json`:
 | `samples` | How often each question is asked: up to 100 times, and 10,000 answers in one job |
 | `maxTokens` | The most tokens for each answer, reasoning included. Below the model's `contextSize`. |
 | `items` | Up to 2,000 questions, no two the same, each with a `key` of its own. `messages` may be a whole conversation that ends with `user`. |
-| `scorer`, `exact-match` | Compares the answer with `expected`, or what the pattern `extract` last found in it. Optional: `ignoreCase` and `aliases`, other right answers. |
-| `scorer`, `code-exec` | Runs the Python in the answer, then `testCode`, in a container without a network. Optional: `timeoutMs`, up to 30,000. |
 
 Leave the other fields as they are. `deadline` and `serviceClass` are recorded, and change nothing yet.
 
@@ -272,7 +275,18 @@ node services/coordinator/src/main.ts job add job.json
 node services/coordinator/src/main.ts job show <jobId>
 ```
 
-If no machine can take the job, `job add` says why. `job show` and the console's Jobs page say it for as long as it waits.
+If no machine can take the job, `job add` says why. `job show` and the console's Jobs page say it for as long as it waits. A machine whose last three tickets for a model all failed gets no more work for that model for a while, longer each time. The Machines page shows that, and **Resume** ends it.
+
+### The answers
+
+No command prints them yet. They are in the store, at `results/<resultDigest>`, with the digest from the accepted receipt that `job show` prints:
+
+```sh
+curl -fsS --aws-sigv4 aws:amz:auto:s3 --user "$S3_ACCESS_KEY_ID:$S3_SECRET_ACCESS_KEY" \
+  "$S3_ENDPOINT/$S3_BUCKET/results/<resultDigest>" > result.jsonl
+```
+
+The first line describes the run, and each line after it holds one answer ([SPEC §6.2](SPEC.md#62-result-body-and-envelope-signed-by-the-machine-key)). `inputDigest` says to which question: it is the SHA-256 of the item's `input`, as JSON with sorted keys and no spaces. If a model wrote code, run it only where it can do no harm.
 
 ## Commands
 
@@ -288,13 +302,11 @@ If no machine can take the job, `job add` says why. `job show` and the console's
 | `account reset <handle>` | Removes an account's passkeys and sessions, if one was lost or stolen. Its machines stay. |
 | `revoke <workerId>` | Bars a machine's key for good. The job it holds goes back to the queue when its lease ends. |
 | `enroll <request.json> --operator <handle>` | Enrolls a machine without the console. Nobody compares its words then. |
-| `runtime add`, `model add`, `job add`, `job show` | [Above](#models-and-jobs) |
+| `runtime add-supported`, `runtime add`, `model add`, `job add`, `job show` | [Above](#models-and-jobs) |
 | `job requeue <jobId>` | Gives a job that was tried 5 times in vain 5 more tries |
 | `usage <jobId>` | Prints who ran each try of a job, how much and how it ended |
 | `repository create <from>` | Makes the node's repository from what is checked out in a clone |
 | `repository token`, `repository revoke` | Makes a push token, which ends the one before; or ends it |
-
-`node services/verifier/src/main.ts run` grades until it is stopped; with `--once`, until nothing is left.
 
 **After a stolen passkey,** `account reset` lists the account's machines and the accounts it invited. Go through both with its holder, `revoke` and `reset` what nobody recognizes, then send a link from `invite --for`.
 
@@ -343,11 +355,11 @@ docker exec -i schwartz-postgres pg_restore -U schwartz -d schwartz < "$backup/p
 docker cp - schwartz-s3:/ < "$backup/store.tar"
 ```
 
-Start both services as in [First start](#first-start). If the machine is a new one, set up the [proxy](#let-others-reach-it) there and point the node's names at it. Keep the names, or passkeys and workers no longer find the node. If you put absolute paths into `~/schwartz-node/settings`, check them.
+Start `serve` as in [First start](#first-start). If the machine is a new one, set up the [proxy](#let-others-reach-it) there and point the node's names at it. Keep the names, or passkeys and workers no longer find the node. If you put absolute paths into `~/schwartz-node/settings`, check them.
 
 ## Update the node
 
-[Back up](#back-up) first. In your own copy, with the new version checked out, `git push node HEAD:main` sends it and `git rev-parse HEAD` prints its full commit id. Stop both services. Then, in the directory that the node runs from, with the settings loaded and that id in place of `FULL_COMMIT_ID`:
+[Back up](#back-up) first. In your own copy, with the new version checked out, `git push node HEAD:main` sends it and `git rev-parse HEAD` prints its full commit id. Stop `serve`. Then, in the directory that the node runs from, with the settings loaded and that id in place of `FULL_COMMIT_ID`:
 
 ```sh
 git fetch "$REPOSITORY_DIR" main &&
@@ -359,23 +371,25 @@ pnpm --filter @schwartz/console build &&
 node services/coordinator/src/main.ts migrate
 ```
 
-Never check out `main` itself: someone else may have added to it. Start both services again.
+Never check out `main` itself: someone else may have added to it. Start `serve` again.
+
+**From a version that graded:** stop the verifier for good before `migrate`, and remove its service. Take `scorer` out of every item in your job files, or `job add` refuses them. Jobs, results and receipts stay, and so do old grades and expected answers in Postgres, which nothing reads any more. Then run `runtime add-supported` once.
 
 ## Settings
 
-| Setting | Used by | Meaning |
-|---|---|---|
-| `DATABASE_URL` | both | Postgres, `postgres://user:password@host/database` |
-| `S3_ENDPOINT` | both | The store, as these services reach it |
-| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | both | The bucket, which `migrate` creates if it is missing, and its credentials |
-| `S3_PUBLIC_ENDPOINT` | coordinator | The store as workers reach it. Default: `S3_ENDPOINT`. Must be https, except on localhost. |
-| `COORDINATOR_KEY_FILE` | coordinator | The node's signing key, which `keygen` creates |
-| `ORIGIN` | coordinator | The console's address, such as `https://node.example.org`. Default: `http://localhost:<PORT>`. Must be https, except on `localhost`. |
-| `PUBLIC_URL` | coordinator | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
-| `TRUSTED_PROXY` | coordinator | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
-| `CONSOLE_DIR` | coordinator | The console's build, `apps/console/dist`. Without it only the API is served. |
-| `RELEASE_KEY` | coordinator | The public half of your release key. The node offers only releases signed with it, and gives it to new workers. Without it, it does neither. |
-| `REPOSITORY_DIR` | coordinator | The node's git repository. It cannot be a mounted volume itself, only a directory inside one. Without it the node hosts no code and offers no updates. |
-| `HOST`, `PORT` | coordinator | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
-| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | coordinator | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it gave up (600) |
-| `ALLOW_HTTP` | coordinator | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |
+| Setting | Meaning |
+|---|---|
+| `DATABASE_URL` | Postgres, `postgres://user:password@host/database` |
+| `S3_ENDPOINT` | The store, as the coordinator reaches it |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | The bucket, which `migrate` creates if it is missing, and its credentials |
+| `S3_PUBLIC_ENDPOINT` | The store as workers reach it. Default: `S3_ENDPOINT`. Must be https, except on localhost. |
+| `COORDINATOR_KEY_FILE` | The node's signing key, which `keygen` creates |
+| `ORIGIN` | The console's address, such as `https://node.example.org`. Default: `http://localhost:<PORT>`. Must be https, except on `localhost`. |
+| `PUBLIC_URL` | The coordinator as workers reach it. Default: `ORIGIN`. Must be https, except on localhost. |
+| `TRUSTED_PROXY` | The IP address your proxy connects from (`127.0.0.1` on the same machine), or `none`. Required when `ORIGIN` is https. The coordinator limits requests by address and shows you where a new machine is; only this proxy is believed about either. |
+| `CONSOLE_DIR` | The console's build, `apps/console/dist`. Without it only the API is served. |
+| `RELEASE_KEY` | The public half of your release key. The node offers only releases signed with it, and gives it to new workers. Without it, it does neither. |
+| `REPOSITORY_DIR` | The node's git repository. It cannot be a mounted volume itself, only a directory inside one. Without it the node hosts no code and offers no updates. |
+| `HOST`, `PORT` | Where to listen. Default: `127.0.0.1` and any free port, so set `PORT`. |
+| `ACCEPT_SECONDS`, `LEASE_SECONDS`, `TICKET_SECONDS`, `RETRY_SECONDS` | How long a worker has to accept a ticket (120), how long a lease lasts between heartbeats (60), how long a ticket lives (21600), and how long a worker is not offered a job it failed (600), which is also its first pause for a model that keeps failing |
+| `ALLOW_HTTP` | `1` drops the https rule for `PUBLIC_URL` and `S3_PUBLIC_ENDPOINT`. For development only; it logs a warning at every start. |

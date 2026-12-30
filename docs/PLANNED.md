@@ -18,7 +18,7 @@ Nothing in this document exists yet, though much of it is written in the present
 
 ### 3.9 Releases and snapshots are reproducible
 
-- **Mechanism.** A release is committed by its item-set digest; it changes only through a published erratum. A snapshot carries no timestamp, is named by its digest and records the digests of every input (release, eval version, result list, scorer digests, builder version).
+- **Mechanism.** A release is committed by its item-set digest; it changes only through a published erratum. A snapshot carries no timestamp, is named by its digest and records the digests of every input (release, eval version, result list, builder version).
 - **Proves.** Anyone holding the inputs rebuilds the snapshot byte for byte, and anyone holding the release recomputes its digest.
 - **Doesn't prove.** Anything about execution; that is 3.2–3.7.
 
@@ -35,9 +35,9 @@ Nothing in this document exists yet, though much of it is written in the present
 ### 4.8 Canary items
 
 - A canary is an item from a private pool, mixed into eval jobs at a rate of about one per job, formatted exactly like a released item.
-- **Storage.** The pool never enters this repository, `content/` included: the repository is public. The owner keeps canaries in private storage and loads them through the owner API or CLI. Items, answers and reference logprobs live in the coordinator's Postgres, covered by its backups. Input blobs go to the artifact store beside every other input, and a ticket's inputs are all fetched through the same kind of presigned URL, so where a blob is stored does not reveal a canary. No log entry or public file names a canary or its digest.
+- **Storage.** The pool never enters this repository, `content/` included: the repository is public. The owner keeps canaries in private storage and loads them through the owner API or CLI. Items live in the coordinator's Postgres, covered by its backups. The answers and reference logprobs stay with whoever asks the questions, who compares the answers that come back. Input blobs go to the artifact store beside every other input, and a ticket's inputs are all fetched through the same kind of presigned URL, so where a blob is stored does not reveal a canary. No log entry or public file names a canary or its digest.
 - Each canary has a known answer that its model spec gets right on the owner's reference workers at least 95% of the time, and recorded reference logprobs for the reference answer.
-- Every canary output gets a mandatory recheck (4.10) and is graded. Canaries never appear in snapshots and leave the pool once used by 20 distinct workers.
+- Every canary output gets a mandatory recheck (4.10). Canaries never appear in snapshots and leave the pool once used by 20 distinct workers.
 - **Limit.** A worker can recognize a canary by checking whether the item is in the public release. Canaries catch lazy fabrication and skipped work; they do not catch an operator who special-cases them. Sampled rechecks of released items, which a worker cannot predict, cover that case.
 - A canary miss rate above the binomial bound (p < 0.01 against the reference rate) for that worker's model specs is a warn signal.
 
@@ -60,15 +60,16 @@ Nothing in this document exists yet, though much of it is written in the present
 
 ### 4.10 Sampled cross-operator recheck
 
-- The verifier selects each accepted eval result for recheck with probability *r*, the worker's current rate, and always rechecks canaries and plausibility-flagged results. The worker cannot know at submission whether it will be sampled.
+- Where rechecks and plausibility (4.11) run is open (§10).
+- Each accepted eval result is selected for recheck with probability *r*, the worker's current rate; canaries and plausibility-flagged results always are. The worker cannot know at submission whether it will be sampled.
 - The recheck job goes to a worker of a **different operator**, chosen at random among eligible workers, preferring a different region.
 - One failed recheck triggers a second recheck on a third operator's worker. If the second confirms the failure, the failure is **confirmed** (4.13). If the second passes, the first rechecker's own result is sampled for recheck.
 - **Rate.** *r* starts at 0.20 for a new worker, halves after every 50 consecutive passed rechecks, and has a floor of 0.02 for attested workers and 0.10 for unattested workers. A warning resets *r* to 0.20. These are initial values, tuned against the recorded data.
-- Recheck jobs are themselves results, signed and checked like any other; they are a workload (`recheck`) with its own verifier (the comparison above). Rechecks are not graded and not published, except as counts.
+- Recheck jobs are themselves results, signed and checked like any other; they are a workload (`recheck`), compared as above. Rechecks are not published, except as counts.
 
 ### 4.11 Throughput plausibility per hardware class
 
-- For each (model spec, hardware class, runtime class) the verifier keeps the distribution of prefill and decode tokens per second and peak memory from accepted, rechecked results. The owner seeds each band with reference measurements.
+- For each (model spec, hardware class, runtime class) the network keeps the distribution of prefill and decode tokens per second and peak memory from accepted, rechecked results. The owner seeds each band with reference measurements.
 - A result outside the band (below the 1st percentile divided by 2, or above the 99th percentile times 1.5) is flagged: it gets a mandatory recheck and counts as a plausibility flag on the worker. Too fast suggests a proxy or a smaller model; too slow suggests different hardware than advertised.
 - On enrollment and after every re-enrollment, the worker runs a **calibration job** (a short throughput run on a small reference model spec) whose numbers must fall in its claimed class's band before it receives work.
 
@@ -114,9 +115,9 @@ The owner operates at least one worker per runtime class that has live jobs, enr
 ### 7.3 Selection and publication
 
 - A snapshot row is (model spec, release, eval version), filterable by hardware class and attestation tier.
-- A row pools every accepted, unwithdrawn, complete result of that model spec for each cell, each result counting equally. Results held by a quarantine are excluded until restored. Each result's own pass rate, worker id, operator handle, hardware class, attestation tier and recheck status is published alongside.
+- A row pools every accepted, unwithdrawn, complete result of that model spec for each cell, each result counting equally. Results held by a quarantine are excluded until restored. Each result's worker id, operator handle, hardware class, attestation tier and recheck status is published alongside.
 - Rows are comparable: a cell's token limit is fixed by its release, so every result in it was allowed the same length. Results from different runtime builds of one model spec pool together; each result's build is published alongside, like its hardware class.
-- Weighted pass rate, uncertainty, tiers and efficiency follow the scoring rules shipped with the scorers; snapshots record the builder version.
+- Snapshots hold no grades and record the builder version.
 - The site's default view shows all tiers; a filter shows attested-only rows.
 
 ## User journeys
@@ -124,15 +125,15 @@ The owner operates at least one worker per runtime class that has live jobs, enr
 ### 8.4 Publish
 
 1. The owner console shows, per release, the pending snapshot: rows that would change, held results, and unrechecked runtime classes.
-2. The owner presses *Publish*. The verifier builds the snapshot, the log records its digest, and the site serves it.
+2. The owner presses *Publish*. The snapshot is built, the log records its digest, and the site serves it.
 3. Snapshots are never rewritten; a revocation or erratum produces a new snapshot at a new eval version.
 
 ### 8.5 Owner authoring
 
-1. Items are authored in git, in `content/`, mostly by generators. The owner edits a generator, regenerates, and runs the tests (schema, coverage, scorer golden corpus).
-2. The owner cuts a release candidate from the tree and dispatches it to their own workers; the console reports per-item stats (headroom, saturation, scorer errors).
+1. Items are authored in git, in `content/`, mostly by generators. The owner edits a generator, regenerates, and runs the tests (schema, coverage).
+2. The owner cuts a release candidate from the tree, dispatches it to their own workers, and grades the answers for headroom and saturation.
 3. The owner cuts the release: the tree is frozen into an uploaded, logged release. Released items change only by erratum.
-4. For an erratum the owner edits the generator or scorer and runs `erratum add`; the verifier re-grades or re-queues and fills in the measured counts; the owner publishes.
+4. For an erratum the owner edits the generator and runs `erratum add`; the affected jobs are queued again; the owner publishes.
 
 ### 8.6 An operator's view of their standing
 
@@ -149,3 +150,4 @@ The same numbers, minus rejection reasons, are on the operator's public page.
 ## 10. Open questions
 
 1. **Logprob tolerance.** The first spike (§4.9) is too narrow to set a tolerance and found cheats the recheck misses. Open: calibration on more models and on NVIDIA and AMD hardware, and a check for claimed-model logprobs attached to another model's output. Until then no enforcement depends on rechecks (§4.13).
+2. **Where rechecks, plausibility and snapshots run.** Choosing and comparing rechecks (§4.10), the plausibility bands (§4.11) and building snapshots (§5.4) have no place yet.

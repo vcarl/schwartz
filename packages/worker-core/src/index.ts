@@ -1,5 +1,5 @@
 export { maxBodySize } from "./coordinator.ts"
-export { type Check, doctor, formatReport } from "./doctor.ts"
+export { type Check, checkService, doctor, formatReport } from "./doctor.ts"
 export { DownloadError, downloadWeights, missingWeights, pullWeights } from "./download.ts"
 export { type EnrollOutcome, enroll } from "./enroll.ts"
 export { fakeRuntimeLayer } from "./fake-runtime.ts"
@@ -14,7 +14,14 @@ export {
   type Machine,
   retireKey,
 } from "./machine.ts"
-export { idleModels, offeredModels, pick, sizeOf } from "./models.ts"
+export {
+  idleModels,
+  nothingOffered,
+  type Offer,
+  offeredModels,
+  pick,
+  sizeOf,
+} from "./models.ts"
 export { makeNetwork, type Network } from "./network.ts"
 export { Runtime } from "./runtime.ts"
 export { type NodeAddress, parsePairing, readNode, saveNode } from "./settings.ts"

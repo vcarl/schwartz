@@ -1,6 +1,6 @@
 /**
  * The M0 harness: compose stack on its own project and ports, then the real coordinator,
- * verifier and worker as separate processes, driven through the CLI contract only.
+ * and worker as separate processes, driven through the CLI contract only.
  */
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -74,6 +74,10 @@ const connect = (database: string) =>
     ),
   )
 
+/** What stands in for a machine with Docker in these tests: `docker:29.10.2-cli`. */
+export const DOCKER_CLI =
+  "docker@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439"
+
 /**
  * The address at which a container reaches this host: what Docker itself says `host-gateway` is,
  * which is the bridge's gateway on native Linux and the VM's host address on Docker Desktop. A name
@@ -83,7 +87,7 @@ let hostIp: Promise<string> | undefined
 export const containerHostIp = (): Promise<string> =>
   (hostIp ??= run("docker", [
     ...["run", "--rm", "--add-host", "probe.invalid:host-gateway", "--entrypoint", "grep"],
-    ...["docker:cli", "probe.invalid", "/etc/hosts"],
+    ...[DOCKER_CLI, "probe.invalid", "/etc/hosts"],
   ]).then(({ stdout }) => {
     const ip = stdout.trim().split(/\s+/)[0]
     if (ip === undefined || ip === "") throw new Error(`no host-gateway address in: ${stdout}`)
@@ -240,7 +244,6 @@ export interface Scenario {
   readonly releaseKey: { readonly file: string; readonly releaseKey: string }
   /** The coordinator's `enroll` for a request the caller built. */
   enroll(request: unknown, operator: string): Promise<unknown>
-  startVerifier(): Proc
 }
 
 /** A fresh database, bucket and coordinator key, with a coordinator serving on a free port. */
@@ -303,6 +306,8 @@ export const startScenario = async (
       ...(options.console ? { CONSOLE_DIR: `${ROOT}apps/console/dist` } : {}),
       ACCEPT_SECONDS: String(options.acceptSeconds ?? ACCEPT_SECONDS),
       LEASE_SECONDS: String(options.leaseSeconds ?? LEASE_SECONDS),
+      // The only worker gets a job that it failed again at once, or a test would wait ten minutes.
+      RETRY_SECONDS: "1",
     }
     const coordinator = (args: Array<string>) =>
       spawnProc("services/coordinator/src/main.ts", args, env)
@@ -395,6 +400,7 @@ export const startScenario = async (
           // Relative, as an operator may well give it.
           WORKER_HOME: relative(ROOT, home),
           POLL_SECONDS: "1",
+          RUNTIME: "fake",
           ...kit?.env,
           ...extra,
         })
@@ -468,6 +474,7 @@ export const startScenario = async (
           PATH: `${bin}:${process.env["PATH"]}`,
           WORKER_HOME: home,
           POLL_SECONDS: "1",
+          RUNTIME: "fake",
           ...kit?.env,
           ...extra,
         })
@@ -495,12 +502,6 @@ export const startScenario = async (
         )
         if (!response.ok) throw new Error(`reading result ${resultDigest}: ${response.status}`)
         return new Uint8Array(await response.arrayBuffer())
-      },
-      startVerifier: () => {
-        const proc = spawnProc("services/verifier/src/main.ts", ["run"], env)
-        procs.push(proc)
-        named.push(["verifier", proc])
-        return proc
       },
     }
     return { scenario, close }

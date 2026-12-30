@@ -1,5 +1,6 @@
 /** What the owner does from the command line (SPEC §5.2): the registry, the manifest and jobs. */
 import { randomUUID } from "node:crypto"
+import { fileURLToPath } from "node:url"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
   canonicalBytes,
@@ -19,7 +20,6 @@ import {
 import type { Role } from "@schwartz/contracts/console"
 import { JobFile } from "@schwartz/contracts/job-file"
 import {
-  GradeRow,
   JobRow,
   ModelSpecRow,
   OperatorRow,
@@ -27,7 +27,7 @@ import {
   UsageRecordRow,
   WorkerRow,
 } from "@schwartz/db-schema"
-import { Effect, FileSystem, Option, Schema } from "effect"
+import { Effect, FileSystem, Option, type Schema } from "effect"
 import { SqlClient } from "effect/sql"
 import { admitWorker, machineOf } from "./enrollment.ts"
 import { appendLog, requireLoggedKey } from "./log.ts"
@@ -226,6 +226,22 @@ export const addRuntime = Effect.fnUntraced(function* (familyInput: string, dige
   return { digest, family }
 })
 
+/**
+ * Adds every llama.cpp build that this version's workers install (SPEC §4.5), so that nobody has to
+ * wait for a digest from the first machine of a platform.
+ */
+export const addSupportedRuntimes = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const table = fileURLToPath(new URL("../../../apps/worker/image/runtimes.txt", import.meta.url))
+  const lines = (yield* fs.readFileString(table)).split("\n")
+  const added: Array<{ variant: string; family: string; digest: string }> = []
+  for (const [, variant = "", digest = ""] of lines.flatMap((l) => [
+    ...l.matchAll(/^build (\S+) (\S+)$/g),
+  ]))
+    added.push({ variant, ...(yield* addRuntime("llamacpp", digest)) })
+  return added
+})
+
 /** Builds that serve nothing: migration 2 could not tell what they run. The owner has to say. */
 export const warnOfBuildsWithoutFamily = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
@@ -276,7 +292,18 @@ const TYPICAL_BYTES_PER_TOKEN = 160
 export const addJob = Effect.fnUntraced(function* (path: string) {
   const sql = yield* SqlClient.SqlClient
   const store = yield* ArtifactStore
-  const job = yield* readJson(JobFile, path)
+  const job = yield* readJson(JobFile, path).pipe(
+    Effect.catchTag("SchemaError", (e) =>
+      Effect.fail(
+        e.message.includes('["scorer"]')
+          ? new OwnerError({
+              message:
+                "this node does not grade: take `scorer` out of every item, and keep the answers yourself",
+            })
+          : e,
+      ),
+    ),
+  )
   const inputs = job.items.map((item) => ({
     digest: digestOf(item.input),
     bytes: canonicalBytes(item.input),
@@ -341,14 +368,16 @@ export const addJob = Effect.fnUntraced(function* (path: string) {
             position,
             itemKey: item.key,
             inputDigest: digestOf(item.input),
-            scorer: JSON.stringify(item.scorer),
+            // ponytail: NOT NULL, so an empty object, never an answer (SPEC §3.5). The column and the
+            // tables `grades` and `scorer_tries` go when the migrations are folded.
+            scorer: "{}",
           })),
         ),
       )}`
       return { jobId: id }
     }),
   )
-  const reason = (yield* reasonsFor([jobId])).get(jobId)
+  const reason = (yield* reasonsFor([jobId], false)).get(jobId)
   if (reason !== undefined && !reason.ready)
     yield* Effect.logWarning(`job ${jobId} cannot start yet: ${reason.text}`)
   return { jobId }
@@ -376,30 +405,15 @@ const jobOf = Effect.fnUntraced(function* (id: string) {
   return job ?? (yield* new OwnerError({ message: `no job ${id}` }))
 })
 
-const GradeOfItem = Schema.Struct({
-  ...GradeRow.fields,
-  ticketId: Schema.String,
-  itemKey: Schema.String,
-  sample: Schema.Int,
-})
-
 export const showJob = Effect.fnUntraced(function* (id: string) {
   const sql = yield* SqlClient.SqlClient
   const { state, attempts } = yield* jobOf(id)
-  const reason = (yield* reasonsFor([id])).get(id)?.text ?? null
+  const reason = (yield* reasonsFor([id], false)).get(id)?.text ?? null
   const receipts = yield* rowsOf(ReceiptRow)(
     sql`SELECT r.* FROM receipts r JOIN tickets t ON t.id = r.ticket_id
       WHERE t.job_id = ${id} ORDER BY t.attempt`,
   )
-  const grades = yield* rowsOf(GradeOfItem)(
-    sql`SELECT g.*, e.ticket_id, e.sample, i.item_key
-      FROM grades g
-      JOIN executions e ON e.digest = g.execution_digest
-      JOIN tickets t ON t.id = e.ticket_id
-      JOIN job_items i ON i.job_id = t.job_id AND i.input_digest = e.input_digest
-      WHERE t.job_id = ${id} ORDER BY t.attempt, i.position, e.sample, g.scorer_digest`,
-  )
-  return { jobId: id, state, attempts, reason, receipts: receipts.map((r) => r.receipt), grades }
+  return { jobId: id, state, attempts, reason, receipts: receipts.map((r) => r.receipt) }
 })
 
 export const usageOf = Effect.fnUntraced(function* (id: string) {

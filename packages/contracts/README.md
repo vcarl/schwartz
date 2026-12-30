@@ -8,10 +8,10 @@ Schemas for every object on the wire (SPEC §6), and the functions both sides mu
 |---|---|---|
 | `@schwartz/contracts` | Everything below | Everyone |
 | `@schwartz/contracts/console` | `ConsoleApi` and what it carries. Reaches no `node:` module, so a browser can load it. | The console and the coordinator |
-| `@schwartz/contracts/job-file` | `JobFile`, `JobItem`, `ScorerConfig`: expected answers | Services, scorers and the owner CLI. Never worker code (SPEC §3.5). |
+| `@schwartz/contracts/job-file` | `JobFile`, `JobItem`: what `job add` takes, with the job's purpose | Services and the owner CLI. Never worker code (SPEC §6.7). |
 | `@schwartz/contracts/fixtures` | `FAKE_RUNTIME`, `FAKE_WORKER_BUILD`, `fakeModelSpec`, `fakeJobFile`, `fakeCompletion` | The fake runtime and tests |
 
-`fakeCompletion(requestBytes)` is the fake runtime's whole answer. It gets one item of `fakeJobFile` right and one wrong, so a correct grade run gives two 1s and two 0s.
+`fakeCompletion(requestBytes)` is the fake runtime's whole answer. It answers one item of `fakeJobFile` with the word asked for and the other with "I do not know".
 
 ## Exports
 
@@ -55,7 +55,7 @@ const { bytes, digest } = encodeResult({ header, executions })
 const bounds = { executions: ticket.inputs.length * ticket.samples, maxTokens: ticket.maxTokens }
 const result = yield* decodeResult(bytes, bounds) // fails with DecodeError
 result.digest // the resultDigest
-result.executionDigests[i] // replay index and grade key for result.executions[i]
+result.executionDigests[i] // replay index for result.executions[i]
 ```
 
 `decodeResult` holds every execution. For a body of any size, use `readResult(bytes, bounds, each)`: it hands each `{ execution, digest, index }` to `each` and keeps none of them. What `each` learns counts only once `readResult` succeeds. Pass `ANY_TICKET` when the ticket is not at hand.

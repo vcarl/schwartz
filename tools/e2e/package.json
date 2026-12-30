@@ -2,7 +2,7 @@
   "name": "@schwartz/tool-e2e",
   "private": true,
   "license": "AGPL-3.0-only",
-  "description": "The M0 acceptance test: the real coordinator, worker and verifier against the compose stack.",
+  "description": "The M0 acceptance test: the real coordinator and worker against the compose stack.",
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

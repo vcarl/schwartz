@@ -10,7 +10,7 @@ import { fakeCompletion, fakeJobFile, fakeModelSpec } from "@schwartz/contracts/
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { type Scenario, startScenario } from "../src/harness.ts"
 import { EXECUTIONS, runOneJob } from "../src/job.ts"
-import { grades, logEntries, only, receipts, tickets, usage } from "../src/queries.ts"
+import { answers, logEntries, only, receipts, tickets, usage } from "../src/queries.ts"
 
 let s: Scenario
 let close: (() => Promise<void>) | undefined
@@ -27,7 +27,7 @@ beforeAll(async () => {
 afterAll(() => close?.())
 
 describe("one queued job, start to finish", () => {
-  it("is leased, executed, sealed, uploaded, accepted, receipted and graded", async () => {
+  it("is leased, executed, sealed, uploaded, accepted and receipted", async () => {
     const { ticket, state, attempt, workerId: holder } = only(await tickets(s))
     expect(state).toBe("accepted")
     expect(attempt).toBe(1)
@@ -71,19 +71,13 @@ describe("one queued job, start to finish", () => {
       },
     })
 
-    // Grades: fake/repeat is answered right, fake/sum wrong, for every sample.
-    const repeat = digestOf(fakeJobFile.items[0]?.input)
-    const rank = (g: { inputDigest: string; sample: number }) => `${g.inputDigest}/${g.sample}`
-    const expected = fakeJobFile.items.flatMap((item) =>
-      Array.from({ length: fakeJobFile.samples }, (_, sample) => ({
-        inputDigest: digestOf(item.input),
-        sample,
-        score: digestOf(item.input) === repeat ? 1 : 0,
-      })),
-    )
-    expect((await grades(s)).toSorted((a, b) => rank(a).localeCompare(rank(b)))).toEqual(
-      expected.toSorted((a, b) => rank(a).localeCompare(rank(b))),
-    )
+    // The stored result: every answer to every item and sample, as the runtime gave it.
+    expect(await answers(s, receipt.resultDigest)).toEqual([
+      ["tangerine", 0],
+      ["tangerine", 1],
+      ["I do not know", 0],
+      ["I do not know", 1],
+    ])
     expect(JSON.stringify(await s.cli("job", "show", jobId))).toContain("accepted")
   })
 

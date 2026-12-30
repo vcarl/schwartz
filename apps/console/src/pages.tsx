@@ -10,9 +10,11 @@ import { call } from "./api.ts"
 import {
   ago,
   canResume,
+  commandUsable,
   ENDED,
   inviteLink,
   msUntilNextExpiry,
+  pausesNow,
   remaining,
   ticketsByOutcome,
   updateNotice,
@@ -65,8 +67,8 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
       </ol>
       <p>
         <strong>Confirm only if all six words match, in this order.</strong> If any differ, do not
-        confirm: discard it. Someone else may have used your command, so press Add machine again and
-        run the new one.
+        confirm: discard it. Someone else may have used your command, so run{" "}
+        <code>schwartz-worker join</code> again with a new one.
       </p>
       <p>
         {p.platform}, {hw.chip}, {hw.cpuCores} cores, {(hw.memoryBytes / GiB).toFixed(0)} GiB memory
@@ -111,13 +113,29 @@ const Pending = ({ p }: { p: PendingEnrollment }) => {
   )
 }
 
-const AddMachine = () => {
+/**
+ * The line that installs a worker is never shown here, nor anything of it. Whoever names the commit
+ * chooses the code, and this page belongs to the node, which may have been taken over (SPEC §4.16).
+ */
+const AddMachine = ({ machines }: { machines: ReadonlyArray<PendingEnrollment> }) => {
   const [token, setToken] = useState<{ command: string; expiresAt: string } | null>(null)
   const { error, busy, run } = useAction()
   const now = useNow(1000)
   return (
     <section aria-labelledby="add-h">
       <h2 id="add-h">Add a machine</h2>
+      <ol>
+        <li>
+          <strong>Install the worker first.</strong> The owner of this node sent you a line for
+          that, by phone or message. It never comes from this page: if a page shows you one, do not
+          use it. No line yet? Ask the owner. The guide is in the folder that the line makes:{" "}
+          <code>docs/JOIN.md</code>.
+        </li>
+        <li>
+          Then run <code>schwartz-worker join</code> on the machine. When it asks for a command,
+          press Add machine here.
+        </li>
+      </ol>
       <button
         type="button"
         disabled={busy}
@@ -131,14 +149,11 @@ const AddMachine = () => {
         Add machine
       </button>
       <Problem text={error} />
-      {token !== null && (
+      {token !== null && commandUsable(token, machines, now) && (
         <div>
           <p>
-            Paste this on the machine. It works once, and{" "}
-            {remaining(token.expiresAt, now) === "expired"
-              ? "has expired"
-              : `expires ${remaining(token.expiresAt, now)}`}{" "}
-            ({when(token.expiresAt)}).
+            Paste this where <code>schwartz-worker join</code> asks for it. Keep it private. It
+            works once, and expires {remaining(token.expiresAt, now)} ({when(token.expiresAt)}).
           </p>
           <label>
             Enrollment command
@@ -174,6 +189,7 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
   const t = w.currentTicket
   const id = w.workerId
   const notice = updateNotice(w)
+  const pauses = pausesNow(w, now)
   const post = (done: string, f: Parameters<typeof call<unknown, unknown>>[0]) =>
     run(done, () => call(f))
   return (
@@ -186,6 +202,21 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
           <p>
             <small>
               {notice.text} {notice.command !== null && <code>{notice.command}</code>}
+            </small>
+          </p>
+        )}
+        {pauses.length > 0 && (
+          <p>
+            <small>
+              {pauses.map((p) => (
+                <span key={p.model.digest}>
+                  Gets no job for {p.model.name} until {when(p.until)}: its last {p.failures}{" "}
+                  failed.
+                  <br />
+                </span>
+              ))}
+              {w.drainedAt === null && "It goes on with its other models. "}
+              Resume lets it try again now.
             </small>
           </p>
         )}
@@ -211,7 +242,7 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
       <td>
         {state !== "revoked" && (
           <>
-            {w.drainedAt === null ? (
+            {w.drainedAt === null && (
               <button
                 type="button"
                 disabled={busy}
@@ -223,9 +254,8 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
               >
                 Drain
               </button>
-            ) : !canResume(w, session) ? (
-              <span>The owner paused this machine; only the owner can resume it.</span>
-            ) : (
+            )}{" "}
+            {canResume(w, session, now) ? (
               <button
                 type="button"
                 disabled={busy}
@@ -236,6 +266,10 @@ const WorkerRow = ({ w, session, now }: { w: WorkerSummary; session: Session; no
               >
                 Resume
               </button>
+            ) : (
+              w.drainedAt !== null && (
+                <span>The owner paused this machine; only the owner can resume it.</span>
+              )
             )}{" "}
             <Destructive
               label="Revoke"
@@ -291,7 +325,7 @@ export const Machines = ({ session }: { session: Session }) => {
   }, [pending.data])
   return (
     <Page title="Machines">
-      <AddMachine />
+      <AddMachine machines={pending.data ?? []} />
       <section aria-labelledby="pending-h">
         <h2 id="pending-h">Waiting for confirmation</h2>
         <Loading {...pending} />

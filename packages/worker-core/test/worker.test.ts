@@ -37,6 +37,9 @@ const run = (options: Options = {}, runtime: Layer.Layer<Runtime> = fake()) => {
   )
   return { stub, program }
 }
+/** Until the worker has begun with its ticket. No fixed time is long enough on every machine. */
+const accepted = (stub: ReturnType<typeof makeStub>) =>
+  Effect.sleep(10).pipe(Effect.repeat({ until: () => stub.kinds().includes("heartbeat") }))
 
 it("runs a ticket and uploads a signed result that decodes and matches the ticket (SPEC §4.7)", async () => {
   const { stub, program } = run()
@@ -143,7 +146,7 @@ it("checks each execution for private data as it finishes (SPEC §5.6)", async (
 it("lets one daemon at a time use a WORKER_HOME (SPEC §5.6)", async () => {
   const { stub, program } = run({}, fake(300))
   const first = Effect.runPromise(program)
-  await new Promise((r) => setTimeout(r, 200))
+  await Effect.runPromise(accepted(stub))
   await expect(Effect.runPromise(program)).rejects.toThrow(/another worker/)
   expect(await first).toMatchObject({ outcome: "receipt" })
   expect(stub.kinds()).not.toContain("release")
@@ -162,7 +165,7 @@ it("releases the held ticket when interrupted, as on SIGTERM", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {
       const fiber = yield* Effect.forkChild(program)
-      yield* Effect.sleep(200)
+      yield* accepted(stub)
       yield* Fiber.interrupt(fiber)
     }),
   )
@@ -180,17 +183,22 @@ it("waits before polling again unless the last receipt was accepted", async () =
   await Effect.runPromise(
     Effect.gen(function* () {
       const fiber = yield* Effect.forkChild(program)
-      yield* Effect.sleep(500)
+      while (stub.kinds().lastIndexOf("poll") < 1) yield* Effect.sleep(10)
       yield* Fiber.interrupt(fiber)
     }),
   )
-  expect(stub.kinds().filter((k) => k === "poll")).toHaveLength(1)
+  // Before it waits, it asks whether the node pauses it (SPEC §6.8).
+  expect(stub.kinds().slice(0, 5)).toEqual(["poll", "heartbeat", "release", "pause", "poll"])
+  const [released, , again] = stub.requests
+    .slice(2, 5)
+    .map((r) => Date.parse(String(r.body["signedAt"])))
+  expect((again ?? 0) - (released ?? 0)).toBeGreaterThan(900) // pollSeconds is 1
 })
 
 it.each([
-  ["revoked-key", /revoked.*stop the worker.*owner.*Add machine/i, 1],
-  ["unknown-key", /does not know this machine.*Add machine/i, 1],
-  ["wrong-node", /another node.*Add machine/i, 3],
+  ["revoked-key", /revoked.*owner.*schwartz-worker join/, 1],
+  ["unknown-key", /does not know this machine.*schwartz-worker join/, 1],
+  ["wrong-node", /another node.*schwartz-worker join/, 3],
   ["clock-skew", /clock is 90 s behind.*time synchronization/i, 3],
 ] as const)(
   "says what to do when a poll is refused with %s, and stays up",
@@ -210,7 +218,9 @@ it.each([
             maxBodySize,
           ),
         )
-        yield* Effect.sleep(700)
+        while (logs.length === 0 || stub.kinds().length < atLeast) yield* Effect.sleep(10)
+        // Time enough for ten more polls, if it did not wait.
+        if (atLeast === 1) yield* Effect.sleep(500)
         expect(daemon.pollUnsafe()).toBeUndefined() // still running
         yield* Fiber.interrupt(daemon)
       }),
@@ -278,7 +288,7 @@ it("keeps the work going when heartbeats cannot get through past the lease end (
   const outcome = await Effect.runPromise(
     Effect.gen(function* () {
       const fiber = yield* Effect.forkChild(program)
-      yield* Effect.sleep(150)
+      yield* accepted(stub)
       stub.fail("heartbeat", 100)
       return yield* Fiber.join(fiber)
     }),
@@ -360,7 +370,7 @@ it("init never replaces a saved hardware id (SPEC §4.3)", () => {
   loadMachine(home, config.coordinatorPublicKey, true, "cpu")
   writeFileSync(join(home, "hardware-id"), "0".repeat(64))
   expect(() => loadMachine(home, config.coordinatorPublicKey, true, "cpu")).toThrow(
-    /new WORKER_HOME/,
+    /schwartz-worker join/,
   )
   expect(readFileSync(join(home, "hardware-id"), "utf8")).toBe("0".repeat(64))
 })

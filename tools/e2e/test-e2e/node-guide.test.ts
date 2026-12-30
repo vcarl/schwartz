@@ -1,6 +1,6 @@
 /**
  * docs/NODE.md, followed literally on this machine: "First start" and the example files must lead to
- * a graded job, and "Back up" and "Restore" to a node that comes back on a machine without one. The commands come from the file itself, so a
+ * an accepted result, and "Back up" and "Restore" to a node that comes back on a machine without one. The commands come from the file itself, so a
  * step that is wrong or missing fails here. Only names, ports and directories are replaced, so that it
  * runs beside anything else.
  */
@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { digestBytes, digestOf } from "@schwartz/contracts"
 import { FAKE_RUNTIME, fakeModelSpec } from "@schwartz/contracts/fixtures"
 import { afterAll, expect, it } from "vitest"
 import { freePort, type Proc, ROOT, spawnCommand, waitFor } from "../src/harness.ts"
@@ -34,7 +35,7 @@ afterAll(async () => {
   if (scratch !== "") await rm(scratch, { recursive: true, force: true })
 })
 
-it("its first start grades a job, and its backup brings the node back", async () => {
+it("its first start takes a job to a receipt, and its backup brings the node back", async () => {
   scratch = await mkdtemp(join(tmpdir(), "schwartz-node-"))
   const [port, pgPort, s3Port] = [await freePort(), await freePort(), await freePort()]
   let guide = await readFile(join(ROOT, GUIDE), "utf8")
@@ -129,7 +130,7 @@ it("its first start grades a job, and its backup brings the node back", async ()
   const { publicKey } = await cli("migrate")
   const worker = [
     `export COORDINATOR_URL='${origin}' COORDINATOR_PUBLIC_KEY='${publicKey}' POLL_SECONDS=1`,
-    `export WORKER_HOME='${join(scratch, "worker")}'`,
+    `export RUNTIME=fake WORKER_HOME='${join(scratch, "worker")}'`,
     "node apps/worker/src/main.ts",
   ].join("\n")
   const request = JSON.parse(await ok(`mkdir '${join(scratch, "worker")}'\n${worker} init`))
@@ -137,19 +138,28 @@ it("its first start grades a job, and its backup brings the node back", async ()
   const work = terminal(`${worker} run`)
 
   const { jobId } = await cli(`job add ${await write("job.json", job)}`)
-  const graded = await waitFor("every answer to be graded", async () => {
+  const done = await waitFor("an accepted receipt", async () => {
     const shown = await cli(`job show ${jobId}`)
-    return shown.grades.length === job.items.length * job.samples && shown
+    return shown.state === "accepted" && shown
   }).catch((e) => {
     throw new Error(`${e.message}\n${[...services, work].map((p) => p.stderr()).join("\n---\n")}`)
   })
-  expect(graded).toMatchObject({ state: "accepted", receipts: [{ verdict: "accepted" }] })
+  expect(done).toMatchObject({ receipts: [{ verdict: "accepted" }] })
+  // The answers, as the guide gets them from the store.
+  const { resultDigest } = done.receipts[0]
+  const fetchAnswers = `${settings}\n${block("The answers", "sh").replace("<resultDigest>", resultDigest)}\ncat result.jsonl`
+  const answers = await ok(fetchAnswers, example)
+  expect(digestBytes(new TextEncoder().encode(answers))).toBe(resultDigest)
+  const [, ...lines] = answers.trimEnd().split("\n")
+  expect(new Set(lines.map((line) => JSON.parse(line).inputDigest))).toEqual(
+    new Set(job.items.map((item: { input: unknown }) => digestOf(item.input))),
+  )
   await stop(work, ...services)
 
   // New containers on the same volumes hold what the old ones did.
   await removeStorage(false)
   await ok(storage)
-  expect(await cli(`job show ${jobId}`)).toEqual(graded)
+  expect(await cli(`job show ${jobId}`)).toEqual(done)
 
   // Two backups. Between them there is another job, and main moves on; git then packs its refs, so
   // that a copy laid over the first one would keep the old main.
@@ -182,17 +192,8 @@ echo "$new"`)
   await ok(storage)
   await ok(`${named.split("\n")[0]}\n${data}`)
   services = await inOrder()
-  expect(await cli(`job show ${jobId}`)).toEqual(graded)
+  expect(await cli(`job show ${jobId}`)).toEqual(done)
   expect(await cli(`job show ${later.jobId}`)).toMatchObject({ state: "queued" })
   expect(await (await fetch(origin)).text()).toContain("<script")
-  // The verifier reads the result again when a grade is missing, so ask for one.
-  const [{ executionDigest }] = graded.grades
-  await docker(
-    ...["exec", `${ID}-postgres`, "psql", "-U", "schwartz", "-c"],
-    `ALTER TABLE grades DISABLE TRIGGER append_only; DELETE FROM grades WHERE execution_digest = '${executionDigest}'`,
-  )
-  await waitFor("a grade from the restored result", async () => {
-    const { grades } = await cli(`job show ${jobId}`)
-    return grades.length === graded.grades.length
-  })
+  expect(await ok(fetchAnswers, example)).toBe(answers)
 }, 900_000)

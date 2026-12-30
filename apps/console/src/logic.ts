@@ -11,7 +11,7 @@ const reason = (e: { readonly reason?: unknown }) => String(e.reason)
 /** What happened to a machine that no longer waits, and what to do (SPEC §4.3). */
 export const ENDED: Record<string, string> = {
   expired:
-    "Nobody confirmed this machine in time, so it was not added. Press Add machine for a new command.",
+    "Nobody confirmed this machine in time, so it was not added. Run `schwartz-worker join` again, and press Add machine for a new command.",
   discarded:
     "This machine was discarded and not added. Press Add machine if you want to add it again.",
   "token-reused":
@@ -150,9 +150,41 @@ export const ticketsByOutcome = (rows: ReadonlyArray<UsageSummary>): Array<[stri
   return [...sums]
 }
 
-/** An operator may not resume a worker that someone else, the owner, drained. */
-export const canResume = (w: Pick<WorkerSummary, "drainedBy">, session: Session): boolean =>
-  session.role === "owner" || w.drainedBy === session.handle
+/** How long a token is good (SPEC §4.3). */
+const PAIRING_MS = 600_000
+
+/**
+ * Whether the page still shows a command: not after its time, nor once a machine asked to join since it
+ * was made. That was this command, unless an older one was still good; then a new one is a press away.
+ */
+export const commandUsable = (
+  command: { readonly expiresAt: string },
+  machines: ReadonlyArray<{ readonly requestedAt: string }>,
+  now: number,
+): boolean => {
+  const until = Date.parse(command.expiresAt)
+  return until > now && !machines.some((m) => Date.parse(m.requestedAt) >= until - PAIRING_MS)
+}
+
+/** The models for which a machine gets no job now, as it kept failing (SPEC §4.6). */
+export const pausesNow = (
+  w: Pick<WorkerSummary, "pauses" | "revokedAt">,
+  now: number,
+): WorkerSummary["pauses"] =>
+  w.revokedAt !== null ? [] : w.pauses.filter((p) => Date.parse(p.until) > now)
+
+/**
+ * Whether there is something to resume that this person may: a drain, but for an operator not one of
+ * the owner's, or else a pause.
+ */
+export const canResume = (
+  w: Pick<WorkerSummary, "drainedAt" | "drainedBy" | "pauses" | "revokedAt">,
+  session: Session,
+  now: number,
+): boolean =>
+  w.drainedAt === null
+    ? pausesNow(w, now).length > 0
+    : session.role === "owner" || w.drainedBy === session.handle
 
 /** Milliseconds until the nearest waiting machine expires, or null when none waits. */
 export const msUntilNextExpiry = (

@@ -7,6 +7,7 @@ import { NodeServices } from "@effect/platform-node"
 import { expect, layer } from "@effect/vitest"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
+  BLAMELESS,
   digestBytes,
   digestOf,
   type Execution,
@@ -30,6 +31,7 @@ import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { finalize, Intake } from "../src/intake.ts"
 import { logCoordinatorKey } from "../src/log.ts"
+import { pausesOf, resumedAt } from "../src/matching.ts"
 import { CoordinatorKey, iso, now, Settings } from "../src/node.ts"
 import { deleteOrphans } from "../src/orphans.ts"
 import {
@@ -306,9 +308,7 @@ layer(Live)("tickets and intake", (it) => {
       expect(yield* says).toBe("waiting for a worker: 1 can take it")
       // Three polls without a word: it is switched off, whatever it said last (SPEC §8.2).
       yield* elapse(90)
-      expect(yield* after(b)).toBe(
-        `${unavailable}1 offline, 1 in the pause after giving this job up or having it rejected`,
-      )
+      expect(yield* after(b)).toBe(`${unavailable}1 offline, 1 in the pause after failing this job`)
       yield* revoke(b.workerId)
       expect(yield* says).toBe(`${unavailable}1 offline`)
 
@@ -369,11 +369,13 @@ layer(Live)("tickets and intake", (it) => {
         yield* elapse(599)
         expect(yield* poll(worker)).toBeNull()
         yield* elapse(1)
+        resumedAt.set(worker.workerId, yield* now)
       }
       // The poll itself ends a lease of its own that ran out.
-      yield* leased(workers[0])
+      const { worker: last } = yield* leased(workers[0])
       yield* elapse(120)
-      expect(yield* poll(workers[0])).toBeNull()
+      expect(yield* poll(last)).toBeNull()
+      yield* elapse(600)
       const jobId = jobs[0] ?? ""
       expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 5 })
       expect(yield* outcomes(jobId)).toEqual([
@@ -393,9 +395,14 @@ layer(Live)("tickets and intake", (it) => {
       expect(yield* requeueJob(jobId)).toMatchObject({ state: "queued", attempts: 5 })
       expect(yield* Effect.flip(requeueJob(jobId))).toMatchObject({ _tag: "OwnerError" })
       for (let i = 0; i < 5; i++) {
-        yield* leased(workers[0])
+        const { worker } = yield* leased(workers[0])
         yield* elapse(120)
         yield* sweep
+        // An expired lease counts too.
+        yield* elapse(599)
+        expect(yield* poll(worker)).toBeNull()
+        yield* elapse(1)
+        resumedAt.set(worker.workerId, yield* now)
       }
       expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 10 })
       expect((yield* outcomes(jobId)).at(-1)).toBe("10 expired")
@@ -450,9 +457,196 @@ layer(Live)("tickets and intake", (it) => {
       yield* sweep
       expect((yield* Effect.forEach(jobs, outcomes)).flat().sort()).toEqual([
         "1 accepted",
-        "1 expired",
+        "1 cancelled",
         "1 expired",
       ])
+    }),
+  )
+
+  it.effect("a machine that fails everything is paused, for longer each time (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { model, workers, jobs } = yield* setup(2, 5)
+      const [bad, good] = workers
+      if (bad === undefined || good === undefined) return
+      const pause = Effect.gen(function* () {
+        const [first] = yield* pausesOf(bad.workerId)
+        if (first === undefined) return null
+        const { failures, until } = first.pause
+        return [failures, (Date.parse(until) - (yield* now)) / 1_000]
+      })
+      const fail = Effect.gen(function* () {
+        const { digest } = yield* leased(bad)
+        yield* release(bad.workerId, digest, "no memory")
+        yield* elapse(1)
+      })
+
+      // Each of the three ways to fail counts.
+      yield* fail
+      const { ticket } = yield* leased(bad)
+      yield* submit(bad, ticket, run(ticket, model, iso(yield* now)), new Uint8Array([1]))
+      yield* elapse(1)
+      expect(yield* pause).toBeNull()
+      yield* leased(bad)
+      yield* elapse(120)
+      yield* sweep
+      expect(yield* pause).toEqual([3, 600])
+
+      // It gets none of the jobs that it has not touched, and the owner is told why.
+      expect(yield* poll(bad)).toBeNull()
+      expect((yield* showJob(jobs[4] ?? "")).reason).toBe(
+        "every worker that could take it is unavailable: 1 paused because its last tickets for this model all failed, unless it was resumed in the console since",
+      )
+      expect(yield* poll(good)).not.toBeNull()
+
+      // By itself it goes on, and one more failure doubles the pause.
+      yield* elapse(600)
+      yield* fail
+      expect(yield* pause).toEqual([4, 1199])
+      // Its operator resumes it: at once, and the count starts over.
+      resumedAt.set(bad.workerId, yield* now)
+      yield* fail
+      yield* elapse(600)
+      yield* fail
+      expect(yield* pause).toBeNull()
+      yield* elapse(600)
+
+      // An accepted result ends the count as well.
+      const { ticket: last } = yield* leased(bad)
+      yield* submit(bad, last, run(last, model, iso(yield* now)))
+      yield* elapse(1)
+      yield* queued(model)
+      yield* fail
+      expect(yield* pause).toBeNull()
+
+      // Never longer than a day.
+      let longest = 0
+      for (let i = 0; i < 12; i++) {
+        yield* queued(model)
+        yield* fail
+        const [, seconds = 0] = (yield* pause) ?? []
+        longest = Math.max(longest, seconds)
+        yield* elapse(Math.max(seconds, 600))
+      }
+      expect(longest).toBe(86_399)
+
+      // What failed long ago does not count.
+      yield* elapse(31 * 86_400)
+      yield* queued(model)
+      yield* fail
+      expect(yield* pause).toBeNull()
+    }),
+  )
+
+  it.effect("a broken model stops no machine's other models (SPEC §4.6)", () =>
+    Effect.gen(function* () {
+      const { model: broken, workers } = yield* setup(2, 0)
+      const sound = newModel()
+      yield* addModel(file(sound))
+      for (let i = 0; i < 4; i++) yield* queued(broken)
+      const both = Effect.fnUntraced(function* (worker: TestWorker) {
+        const ad = worker.advertisement(iso(yield* now))
+        const modelSpecs = [digestOf(broken), digestOf(sound)]
+        return yield* ticketFor(worker.workerId, { ...ad, modelSpecs })
+      })
+      for (const worker of workers)
+        for (let i = 0; i < 3; i++) {
+          const ticket = yield* both(worker)
+          expect(ticket?.modelSpecDigest).toBe(digestOf(broken))
+          yield* release(worker.workerId, digestOf(ticket), "it does not load")
+          yield* elapse(1)
+        }
+      for (const worker of workers) {
+        expect(yield* both(worker)).toBeNull()
+        const { digest, name } = { digest: digestOf(broken), name: broken.name }
+        expect((yield* pausesOf(worker.workerId)).map((p) => p.pause)).toEqual([
+          { model: { digest, name }, failures: 3, until: expect.any(String) },
+        ])
+        const job = yield* queued(sound)
+        expect((yield* both(worker))?.jobId).toBe(job)
+      }
+    }),
+  )
+
+  it.effect(
+    "what is not the machine's fault rests the job, but does not pause it (SPEC §4.6)",
+    () =>
+      Effect.gen(function* () {
+        const { workers, jobs } = yield* setup(1, 4)
+        const reasons = [...Object.values(BLAMELESS), BLAMELESS.input]
+        for (const reason of reasons) {
+          const { worker, digest } = yield* leased(workers[0])
+          yield* release(worker.workerId, digest, reason)
+          yield* elapse(1)
+        }
+        expect(yield* pausesOf(workers[0]?.workerId ?? "")).toEqual([])
+        // It had each job once, and gets none of them again yet.
+        expect((yield* Effect.forEach(jobs, outcomes)).flat()).toEqual(Array(4).fill("1 released"))
+        expect(yield* poll(workers[0])).toBeNull()
+        yield* elapse(600)
+        expect(yield* poll(workers[0])).not.toBeNull()
+      }),
+  )
+
+  it.effect(
+    "an outage of storage abandons no job, and the owner is told why it goes round (SPEC §4.6)",
+    () =>
+      Effect.gen(function* () {
+        const { workers, jobs } = yield* setup(3, 1)
+        const jobId = jobs[0] ?? ""
+        for (let i = 0; i < 9; i++) {
+          const { worker, digest } = yield* leased(workers[i % 3])
+          yield* release(worker.workerId, digest, i < 8 ? BLAMELESS.upload : BLAMELESS.input)
+          yield* elapse(300)
+        }
+        expect(yield* showJob(jobId)).toMatchObject({
+          state: "queued",
+          attempts: 9,
+          reason: expect.stringMatching(
+            /\. It came back 9 times through no fault of a worker, the last time because of this: could not fetch an input$/,
+          ),
+        })
+        // It still stops after five that count.
+        yield* elapse(600)
+        for (const worker of [...workers, ...workers].slice(0, 5)) {
+          const { digest } = yield* leased(worker)
+          yield* release(worker.workerId, digest, "no memory")
+          yield* elapse(601)
+        }
+        expect(yield* showJob(jobId)).toMatchObject({ state: "abandoned", attempts: 14 })
+      }),
+  )
+
+  it.effect("noting the end of an outage does not deadlock with polls (SPEC §5.5)", () =>
+    Effect.gen(function* () {
+      const { workers } = yield* setup(6, 6)
+      for (let round = 0; round < 25; round++) {
+        yield* Effect.forEach(workers, (worker) => leased(worker), { concurrency: "unbounded" })
+        yield* TestClock.adjust("7 hours")
+        yield* Effect.all([keepAlive, ...workers.map(poll), keepAlive], {
+          concurrency: "unbounded",
+          discard: true,
+        })
+        yield* sweep
+        const sql = yield* SqlClient.SqlClient
+        yield* sql`UPDATE jobs SET attempt_limit = attempts + 5, state = 'queued'
+          WHERE state = 'abandoned'`
+      }
+    }),
+  )
+
+  it.effect("tickets that ran out while the node was down pause nobody (SPEC §4.6, §5.5)", () =>
+    Effect.gen(function* () {
+      const { workers, jobs } = yield* setup(1, 1)
+      for (let i = 0; i < 4; i++) {
+        const { worker, digest } = yield* leased(workers[0])
+        yield* heartbeat(worker.workerId, digest, 1)
+        yield* TestClock.adjust("7 hours")
+        // The worker may ask before the coordinator notes that it is up again, or after that and
+        // before the sweep, or after both: it gets the same job again.
+        if (i % 3 === 1) yield* keepAlive
+        if (i % 3 === 2) yield* sweep
+      }
+      expect(yield* outcomes(jobs[0] ?? "")).toEqual(["1 cancelled", "2 cancelled", "3 cancelled"])
     }),
   )
 
@@ -514,7 +708,6 @@ layer(Live)("tickets and intake", (it) => {
         state: "accepted",
         attempts: 1,
         receipts: [receipt],
-        grades: [],
       })
       const tokens = honest.executions.reduce((n, e) => n + e.tokens.ids.length, 0)
       const [record, ...more] = yield* usageOf(jobId)

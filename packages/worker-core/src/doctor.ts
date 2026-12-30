@@ -38,6 +38,38 @@ export interface DoctorOptions {
   readonly node: NodeAddress | null
   /** Before enrolling: whether this key is known to the node does not matter yet. */
   readonly joining: boolean
+  /** From `checkService`. */
+  readonly service?: Check | null
+}
+
+/** What launcher.sh found out about the service, which this program cannot see from its container. */
+const SERVICES: Readonly<Record<string, Omit<Check, "name">>> = {
+  running: { status: "ok", detail: "the worker runs, and starts with this machine" },
+  none: {
+    status: "note",
+    detail: "not set up, so the worker runs only while you run it",
+    fix: "run `schwartz-worker service install`",
+  },
+  stopped: {
+    status: "warning",
+    detail: "set up, but the worker does not run",
+    fix: "run `schwartz-worker service status`, which says where its log is, or `schwartz-worker service install` to start it",
+  },
+  denied: {
+    status: "failure",
+    detail: "set up, but services of this user may not use Docker, though this terminal may",
+    fix: "restart the machine (Windows: `wsl --shutdown`, then open Ubuntu again)",
+  },
+  "until-logout": {
+    status: "warning",
+    detail: "the worker runs, but only until you log out",
+    fix: 'run `sudo loginctl enable-linger "$(id -un)"`',
+  },
+}
+
+export const checkService = (state: string | undefined): Check | null => {
+  const found = SERVICES[state ?? ""]
+  return found === undefined ? null : { name: "service", ...found }
 }
 
 const GIB = 2 ** 30
@@ -161,7 +193,7 @@ const checkRuntime = async (
             name: "gpu",
             status: "note",
             detail: "this machine has an NVIDIA GPU, but this build runs without it",
-            fix: "install the worker's CUDA build to use the GPU",
+            fix: "to use it, install the NVIDIA driver until `nvidia-smi` works, then run `sh apps/worker/install.sh` again",
           }
         : { name: "gpu", status: "ok", detail: devices.length > 0 ? devices.join(", ") : "none" },
     )
@@ -170,7 +202,7 @@ const checkRuntime = async (
       name: "gpu",
       status: "failure",
       detail: `the CUDA build finds no GPU${gpus > 0 ? `, but nvidia-smi lists ${gpus}` : ""}`,
-      fix: "install the NVIDIA driver on the host and the NVIDIA Container Toolkit, then run the container with its GPUs (`--gpus all`); or install the worker's CPU build",
+      fix: "install the NVIDIA driver on the host and the NVIDIA Container Toolkit, until `docker run --rm --gpus all ubuntu nvidia-smi` lists it. To run without the GPU, install again with `sh apps/worker/install.sh cpu-x64`",
     })
   else
     checks.push(
@@ -304,7 +336,7 @@ const checkEnrollment = Effect.fnUntraced(function* (
   ref: RuntimeRef | null,
 ): Effect.fn.Return<Check | ReadonlyArray<Check>, never, HttpClient.HttpClient> {
   const name = "enrollment"
-  const join = "press Add machine in the console and run the command it shows"
+  const join = "run `schwartz-worker join`"
   if (!hasMachineKey(home))
     return { name, status: "note", detail: "not joined yet", fix: join } satisfies Check
   let machine: ReturnType<typeof loadMachine>
@@ -360,7 +392,7 @@ const checkEnrollment = Effect.fnUntraced(function* (
           name,
           status: "warning",
           detail: `${enrolled}, but the node offers nothing for this machine`,
-          fix: `ask the node's owner: ${nothingOffered(ref)}`,
+          fix: `tell the node's owner ${nothingOffered(ref)}`,
         },
     ...idleModels(home, ref, offered).map(
       (detail): Check => ({
@@ -382,7 +414,7 @@ export const doctor = Effect.fn("doctor")(function* (options: DoctorOptions) {
       name: "node",
       status: "note",
       detail: "not joined yet",
-      fix: "press Add machine in the console and run the command it shows",
+      fix: "run `schwartz-worker join`",
     })
   else {
     const reached = yield* checkNode(node)
@@ -404,6 +436,7 @@ export const doctor = Effect.fn("doctor")(function* (options: DoctorOptions) {
           },
     )
   }
+  if (options.service) checks.push(options.service)
   return checks
 })
 

@@ -83,9 +83,15 @@ export const pick = <O extends { readonly digest: string; readonly name: string 
   return one
 }
 
-/** The node does not say which of the two it is, so neither do we. */
-export const nothingOffered = (runtime: Pick<RuntimeRef, "family" | "artifactDigest">): string =>
-  `it has no ${runtime.family} model yet, or does not list build ${runtime.artifactDigest}`
+type Build = Pick<RuntimeRef, "family" | "version" | "backend" | "artifactDigest">
+
+/**
+ * What to tell the owner when the node offers a build nothing. The node does not say whether it does
+ * not know the build or has no model for it, so neither do we. No command with values from here: an
+ * owner should run nothing that comes from an operator's machine (SPEC §5.6).
+ */
+export const nothingOffered = (build: Build): string =>
+  `that this machine has the build ${build.family} ${build.version}, ${build.backend}, digest ${build.artifactDigest}. Either their node does not know it, and \`runtime add-supported\` there adds every build this worker comes with, or it has no ${build.family} model yet`
 
 /**
  * Each chosen model that cannot get work on this machine, and why (SPEC §5.6). `offered` holds the
@@ -93,7 +99,7 @@ export const nothingOffered = (runtime: Pick<RuntimeRef, "family" | "artifactDig
  */
 export const idleModels = (
   home: string,
-  runtime: Pick<RuntimeRef, "family" | "artifactDigest">,
+  runtime: Build,
   offered: ReadonlySet<string>,
   advertised: ReadonlyArray<string> | null = null,
 ): ReadonlyArray<string> => {
@@ -108,7 +114,7 @@ export const idleModels = (
     if (spec.runtimeFamily !== runtime.family)
       return `it needs the runtime ${spec.runtimeFamily}, and this machine has ${runtime.family}`
     if (offered.size === 0)
-      return `the node offers nothing for this machine: ${nothingOffered(runtime)}. Ask its owner`
+      return `the node offers nothing for this machine. Tell its owner ${nothingOffered(runtime)}`
     if (!offered.has(digest))
       return "the node does not offer it: see `schwartz-worker model list` for those it does"
     if (advertised?.includes(digest)) return undefined

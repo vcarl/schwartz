@@ -6,12 +6,12 @@ For anyone deciding whether to join a node. It covers only what the code does to
 
 - **Which key signed a result,** that it answers a job given to that key, on time, and only once.
 - **That a result is complete:** every question, asked with the node's own settings. A machine that builds its requests wrongly is caught; a dishonest one is not.
-- **Grades.** The node computes them from the answers. Machines never see the right ones.
-- **Code that models write** runs only on the node, in a container without a network, never on your machine.
 - **Model files.** The worker loads only files that match the digest the node named.
 - **Updates.** The worker installs only what the owner's release key signed, and by default only what you approved.
 
-Shown by: `services/coordinator/test-e2e/tickets.test.ts`, `services/verifier/test-e2e/grade.test.ts`, `packages/scorers/test-e2e/sandbox.test.ts`, `packages/worker-core/src/llamacpp.ts`, `tools/e2e/test-e2e/update.test.ts`.
+The node stores the answers and does not grade them. Whoever asks the questions does that, elsewhere. Neither the node nor your machine runs code that a model wrote.
+
+Shown by: `services/coordinator/test-e2e/tickets.test.ts`, `packages/worker-core/src/llamacpp.ts`, `packages/contracts/src/job-file.ts`, which has no place for a right answer, `tools/e2e/test-e2e/update.test.ts`.
 
 ## Not checked
 
@@ -24,29 +24,32 @@ Shown by: `packages/contracts/src/primitives.ts`, where `eval` is the only kind 
 
 ## What a bad owner can do
 
-- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, but with a network connection, from which it can try the devices in your home network, with your GPUs, and with the key that signs this machine's results. You pick from the models on offer.
+- **Choose the model files that your machine reads.** One could exploit a bug in llama.cpp. On a Mac it would have your user's rights. On Linux it would start in a container without privileges, which can write only to its own volume. But that container has a network connection, from which it can try the devices in your home network. It also has your GPUs, the key that signs this machine's results, and no limit on memory. You pick from the models on offer.
 - **Write the next version of your worker.** If you approve it, it installs with your rights. On Linux with Docker that is as good as root. In automatic mode it needs no approval.
 - **See** your IP address, your hardware, and every answer.
-- **Give wrong grades,** or shut you out.
+- **Shut you out.**
 
-Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update.test.ts`.
+Shown by: `apps/worker/launcher.sh`, `services/coordinator/src/enrollment.ts`, `tools/e2e/test-e2e/update.test.ts`, `tools/e2e/test-e2e/update-automatic.test.ts`.
 
 ## What a hacked node can do
 
 All of the above, but for one thing: **it cannot sign an update.** It can offer models, give out jobs, hold updates back, or offer one the owner signed that is newer than yours.
 
-That holds only if you compared the code and the release key with the owner when you joined, as [JOIN.md](JOIN.md) says, and never pasted a command from the console that does more than enroll. Otherwise the node could have given you any program and any key.
+That rests on two things when you join:
 
-Shown by: `packages/worker-core/test/update.test.ts`, `tools/e2e/test-e2e/update.test.ts`.
+- **The line that installs the worker came from the owner,** by phone or message, and not from the node. It names the exact code, which holds the owner's update key, and git stops if it gets anything else. If the code held no key, `join` shows twelve words, and you have to compare them with the owner.
+- **You gave the console's command to `schwartz-worker join`.** It reads the command as data and runs nothing from it. Only what arrives after a pause of more than a second, as over a slow line, could still reach the shell. You can also still paste it straight at the shell prompt. Then a hacked node can run anything there, as you.
+
+Shown by: `tools/e2e/test-e2e/update-node.test.ts`, `packages/worker-core/test/update.test.ts`, `apps/worker/test/command.test.ts`.
 
 ## What a bad worker can do
 
 - **Lie about the model:** answer with a smaller one, or make answers up. Nothing notices.
 - **See every question** it is given, and keep it.
-- **Drop jobs.** Each one is recorded, and after 5 tries a job waits for the owner.
+- **Drop jobs.** Each one is recorded. After three failures in a row for a model, the machine gets no work for it for a while.
 
-It cannot send a grade, answer another machine's job, or answer the same one twice.
+It cannot see the right answers, since the node does not have them, answer another machine's job, or answer the same one twice.
 
-Shown by: `services/coordinator/test-e2e/tickets.test.ts`, `packages/contracts/src/result.ts`, which has no field for a score.
+Shown by: `services/coordinator/test-e2e/tickets.test.ts`, `packages/contracts/src/job-file.ts`.
 
 What is meant to close these gaps is in [PLANNED.md](PLANNED.md).

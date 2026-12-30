@@ -66,6 +66,9 @@ call() {
   # writes only to its volume.
   extra=$gpus
   [ "$access" = rw ] || extra=''
+  # As Podman has it by default. Without cgroups v2 its users could not start with a limit of ours.
+  # No memory limit: it would stop large models (SPEC §5.6).
+  [ "$engine" = podman ] || extra="$extra --pids-limit 2048"
   [ "$*" != 'run --trial' ] || extra="$extra --name $trial_name"
   $how "$engine" run --rm --init --interactive $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
@@ -176,7 +179,7 @@ build() {
 fetch() {
   if [ ! -d "$next/repo.git" ]; then
     command -v git > /dev/null || {
-      say "Install git first: it reads the update."
+      say "Install Git first, which reads the update: sudo apt install git"
       return 1
     }
     mkdir -p "$next" && work=$(mktemp -d "$next/new.XXXXXX") || return 1
@@ -316,7 +319,8 @@ install_update() {
   if [ -n "$(get approved)" ] || [ "$(get mode)" != "$mode" ]; then exec "$self" run; fi
 }
 
-# Deletes every version but the new one, the one before it, and the one the operator read last.
+# Deletes every version but the new one, the one before it, and the one the operator read last. Of
+# images, only what has the label of the worker's Dockerfile, or the tag of a deleted version.
 clean() {
   last_shown=$(get shown)
   for each in "$versions"/*; do
@@ -327,6 +331,18 @@ clean() {
     [ -z "$engine" ] || "$engine" image rm "schwartz-worker:$(short "$old")" > /dev/null 2>&1 || true
     rm -rf "${versions:?}/${old:?}"
   done
+  [ -n "$engine" ] || return 0
+  # The first version has no directory. Podman puts localhost/ before the name.
+  "$engine" image ls --filter label=schwartz-worker --format '{{.Repository}}:{{.Tag}}' |
+    while read -r each; do
+      case ${each#localhost/} in
+        "$image" | "$image:latest" | "schwartz-worker:$(short "$id")") ;;
+        "schwartz-worker:$(short "${last_shown:-none}")") ;;
+        schwartz-worker:*) "$engine" image rm "$each" > /dev/null 2>&1 || true ;;
+      esac
+    done
+  # Untagged ones: build stages, and what an installation by hand replaced.
+  "$engine" image prune --force --filter label=schwartz-worker > /dev/null 2>&1 || true
 }
 
 # Finishes what an earlier start began: a trial that this version passed, or one that was cut short.
@@ -375,6 +391,44 @@ in_update() {
   GIT_ALTERNATE_OBJECT_DIRECTORIES=${repo:+$repo/objects} git_ --git-dir="$next/repo.git" "$@"
 }
 
+# What neither the build of the worker nor its program uses. Whatever is not named here is shown first.
+elsewhere='.github apps/console apps/site docs packages/artifact-store packages/contracts/test
+packages/db-schema packages/worker-core/test services tools'
+
+difference() { # <option or path>...
+  in_update diff --no-color --no-ext-diff --no-textconv --no-renames "$@"
+}
+
+# What can run here, then the rest. Every change is in one of the three.
+in_order() {
+  echo "==== WHAT CAN RUN ON THIS MACHINE ===="
+  echo
+  set -- .
+  for each in $elsewhere; do set -- "$@" ":(exclude)$each"; done
+  difference --text "$old" update -- "$@" || return 1
+  # pnpm reads the first two in every package, and may run what they name. In other letters than plain
+  # ASCII a disk may take a name for one of them: a Mac opens U+212A as a k.
+  set --
+  for each in $elsewhere; do
+    set -- "$@" ":(glob,icase)$each/**/package.*" ":(glob,icase)$each/**/.*" \
+      ":(glob,icase)$each/**/*[! -~]*" ":(glob,icase)$each/**/*[! -~]*/**"
+  done
+  difference --text "$old" update -- "$@" || return 1
+  echo
+  echo "==== THE REST ===="
+  echo "In directories that the worker does not use, unless something above, or in the version that runs now, makes it use them:"
+  # shellcheck disable=SC2086 # it is a list
+  echo $elsewhere
+  echo
+  # shellcheck disable=SC2086 # it is a list
+  set -- $elsewhere
+  for each in $elsewhere; do
+    set -- "$@" ":(exclude,glob,icase)$each/**/package.*" ":(exclude,glob,icase)$each/**/.*" \
+      ":(exclude,glob,icase)$each/**/*[! -~]*" ":(exclude,glob,icase)$each/**/*[! -~]*/**"
+  done
+  difference --text "$old" update -- "$@"
+}
+
 # Everything the update changes. Fails if git cannot show all of it.
 changes() {
   echo "Update $id"
@@ -396,9 +450,9 @@ changes() {
   echo
   in_update log --no-color --no-show-signature --date=short --format='%h %ad %an: %s' "$range" &&
     echo &&
-    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --stat=400 "$old" update &&
+    difference --stat=400 "$old" update &&
     echo &&
-    in_update diff --no-color --no-ext-diff --no-textconv --no-renames --text "$old" update
+    in_order
 }
 
 show() {
@@ -503,7 +557,7 @@ join() {
   done
   pinned=$key
   if [ -n "$pinned" ] && [ -n "$offered" ] && [ "$pinned" != "$offered" ]; then
-    fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message, whether they changed it. If they did, run \`schwartz-worker update trust <key>\` with the key they give you, then this command again."
+    fail "This command names another release key than the one this machine trusts, so nothing was done. Ask the node's owner, by phone or message. Perhaps they changed the key: then run \`schwartz-worker update trust <key>\` with the one they give you, and this command again. Perhaps the code you installed belongs to another node, or is a fork that kept the key of the project it came from: then they have to send you a new line to install with. If neither is so, the node may have been taken over."
   fi
   call '' rw "$@"
   if [ -n "$pinned" ] || [ -z "$offered" ]; then return; fi
@@ -517,8 +571,270 @@ join() {
     fail "The words above are not those of the key this machine trusts: you set another while it was joining, and yours was kept. To see its words: schwartz-worker update"
 }
 
+# Reads what else was typed or pasted, so that it does not reach the shell when this ends. Meanwhile a
+# pasted Ctrl-C is a character like any other. It ends at a pause of a second (SPEC §4.3).
+drain() {
+  [ -t 0 ] || return 0
+  trap '' TERM INT HUP QUIT TSTP
+  modes=$(stty -g)
+  stty -icanon -echo -isig min 0 time 10 && cat > /dev/null || true
+  stty "$modes"
+  end_on_signals
+}
+# Through EXIT, which drains. Ctrl-Z would hand the terminal to the shell, so it does nothing.
+end_on_signals() {
+  trap 'exit 130' TERM INT HUP QUIT
+  trap '' TSTP
+}
+
+# Joins the node, step by step. The console's command is data here: no shell sees what was copied from
+# a page (SPEC §4.3).
+guide() {
+  trap drain EXIT
+  end_on_signals
+  # Without the terminal: a container would take what was typed ahead. In a subshell: this one ends with
+  # its input as it is then, and `drain` needs the terminal.
+  (call '' rw doctor --joining) < /dev/null || fail "
+This machine cannot join yet. Do what is said above, then run this again."
+  say "This machine can run the worker."
+  printf '\nOpen your node in a browser, press "Add machine", and paste the command it shows here:\n> ' >&2
+  IFS= read -r line || [ -n "$line" ] || fail "Nothing was pasted."
+  LC_ALL=C
+  line=$(printf %s "$line" | tr -d '\r' | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')
+  case $line in
+    'schwartz-worker enroll --'*) ;;
+    *) fail "That is not the console's command, which starts with \`schwartz-worker enroll\`. Nothing was run. To try again: schwartz-worker join" ;;
+  esac
+  case $line in
+    *[!A-Za-z0-9.:/_=\ -]*) fail "The command holds something that does not belong there, and nothing of it was run. The node may have been taken over: tell its owner, by phone or message." ;;
+  esac
+  set -f
+  # shellcheck disable=SC2086 # only the characters above, split at spaces
+  set -- ${line#schwartz-worker }
+  set +f
+  (join "$@") < /dev/null
+  drain
+  call '' rw model choose || true
+  case $(service_state) in
+    none) say "
+Last step, to run the worker now and whenever this machine is on: schwartz-worker service install" ;;
+    # It ran as what the machine was before.
+    *) service_install ;;
+  esac
+}
+
+# --- The service ---
+
+unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/schwartz-worker.service"
+plist="$HOME/Library/LaunchAgents/schwartz-worker.plist"
+service_log="$HOME/Library/Logs/schwartz-worker.log"
+job="gui/$(id -u)/schwartz-worker"
+[ "$(uname -s)" != Darwin ] || unit=''
+
+# Whether a service of this user may use the engine. A terminal may be allowed what it is not: the user's
+# systemd keeps the groups it was started with, until the machine or WSL starts again.
+service_may() {
+  [ -z "$engine" ] ||
+    systemd-run --user --quiet --wait --pipe sh -c "$engine info" > /dev/null 2>&1 < /dev/null
+}
+
+lingers() {
+  case $(loginctl show-user "$(id -un)" --property=Linger 2> /dev/null) in *yes) ;; *) return 1 ;; esac
+}
+
+service_state() { # none, stopped, denied, until-logout or running
+  if [ -z "$unit" ]; then
+    if [ ! -e "$plist" ]; then
+      echo none
+    elif launchctl print "$job" 2> /dev/null | grep -q 'state = running'; then
+      echo running
+    else
+      echo stopped
+    fi
+  elif [ ! -e "$unit" ]; then
+    echo none
+  elif ! systemctl --user is-active --quiet schwartz-worker 2> /dev/null; then
+    if service_may; then echo stopped; else echo denied; fi
+  elif lingers; then
+    echo running
+  else
+    echo until-logout
+  fi
+}
+
+show_log() {
+  if [ -n "$unit" ]; then
+    say "To see what it does: journalctl --user -u schwartz-worker -f"
+  else
+    say "To see what it does: tail -f ~/Library/Logs/schwartz-worker.log"
+  fi
+}
+
+service_unload() {
+  if [ -n "$unit" ]; then
+    systemctl --user disable --quiet --now schwartz-worker 2> /dev/null || true
+  elif launchctl print "$job" > /dev/null 2>&1; then
+    launchctl bootout "$job" || true
+    # It comes back before the worker has ended, and nothing can take its place until then.
+    waited=0
+    while launchctl print "$job" > /dev/null 2>&1; do
+      [ $waited -lt 70 ] || fail "The worker does not end."
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
+}
+
+service_install() {
+  if [ -n "$unit" ]; then
+    systemctl --user show-environment > /dev/null 2>&1 ||
+      fail "systemd does not run for this user, so there is nothing to start the worker with. On Windows: put these two lines in /etc/wsl.conf, run \`wsl --shutdown\` in Windows, and open Ubuntu again:
+
+  [boot]
+  systemd=true
+
+On another system without it, have yours run \`$self run\` and start it again whenever it ends."
+    service_may ||
+      fail "Services of this user may not use $engine yet, though this terminal may. Restart the machine (Windows: run \`wsl --shutdown\`, then open Ubuntu again), then run this again."
+    mkdir -p "${unit%/*}"
+    cat > "$unit.new" << END
+[Unit]
+Description=schwartz worker
+
+[Service]
+ExecStart=%h/.local/bin/schwartz-worker run
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+END
+    if [ -e "$unit" ] && ! cmp -s "$unit" "$unit.new"; then
+      mv "$unit" "$unit.old"
+      say "There was another service file. It is now $unit.old."
+    fi
+    mv "$unit.new" "$unit"
+    systemctl --user daemon-reload
+    systemctl --user enable --quiet schwartz-worker
+    systemctl --user restart schwartz-worker
+    lingers || loginctl enable-linger 2> /dev/null || {
+      say "To start it with the machine, without a login, this needs your password:"
+      sudo loginctl enable-linger "$(id -un)" ||
+        fail "The worker runs, but only until you log out. To change that: sudo loginctl enable-linger $(id -un)"
+    }
+    say "The worker runs, now and whenever this machine is on."
+  else
+    service_unload
+    mkdir -p "${plist%/*}" "${service_log%/*}"
+    rm -f "$plist"
+    plutil -create xml1 "$plist"
+    plutil -insert Label -string schwartz-worker "$plist"
+    # caffeinate keeps the Mac awake.
+    plutil -insert ProgramArguments -json '["/usr/bin/caffeinate","-i"]' "$plist"
+    plutil -insert ProgramArguments.2 -string "$self" "$plist"
+    plutil -insert ProgramArguments.3 -string run "$plist"
+    plutil -insert RunAtLoad -bool true "$plist"
+    plutil -insert KeepAlive -bool true "$plist"
+    plutil -insert ThrottleInterval -integer 10 "$plist"
+    plutil -insert ExitTimeOut -integer 60 "$plist"
+    plutil -insert StandardOutPath -string "$service_log" "$plist"
+    plutil -insert StandardErrorPath -string "$service_log" "$plist"
+    launchctl bootstrap "${job%/*}" "$plist" ||
+      fail "launchd did not take the service. It needs you to be logged in at the Mac itself, not only over SSH."
+    say "The worker runs, now and whenever you are logged in."
+  fi
+  show_log
+}
+
+service_remove() {
+  service_unload
+  if [ -n "$unit" ]; then
+    rm -f "$unit"
+    systemctl --user daemon-reload 2> /dev/null || true
+    ! lingers ||
+      say "Your services still start without a login. If you need that for nothing else: sudo loginctl disable-linger $(id -un)"
+  else
+    rm -f "$plist"
+  fi
+}
+
+service() {
+  case $1 in
+    install) service_install ;;
+    remove)
+      service_remove
+      say "The service is removed. The worker runs only while you run it: schwartz-worker run"
+      ;;
+    status)
+      state=$(service_state)
+      case $state in
+        none) fail "There is no service. To make one: schwartz-worker service install" ;;
+        stopped) say "The service is there, but the worker does not run." ;;
+        denied) say "The service may not use $engine. Restart the machine." ;;
+        until-logout) say "The worker runs, but only until you log out. To change that: sudo loginctl enable-linger $(id -un)" ;;
+        running) say "The worker runs, as a service." ;;
+      esac
+      show_log
+      case $state in running | until-logout) ;; *) exit 1 ;; esac
+      ;;
+    *) fail "usage: schwartz-worker service [install | status | remove]" ;;
+  esac
+}
+
+# The names that installing gave to images: Podman puts a host before them.
+our_images() {
+  "$engine" images --format '{{.Repository}}:{{.Tag}}' | grep -E '^(localhost/)?schwartz-worker:' || true
+}
+
+# Deletes what installing made. The machine's identity, its pinned key and its models go only on a yes.
+uninstall() {
+  service_remove
+  if [ -n "$engine" ]; then
+    runs=$("$engine" ps -q --filter volume=schwartz-worker)
+  else
+    # The lock that the worker holds on its data. A Mac has this program.
+    runs=''
+    [ ! -d "$data/home" ] || sqlite3 "$data/home/lock" 'BEGIN EXCLUSIVE' > /dev/null 2>&1 || runs=yes
+  fi
+  [ -z "$runs" ] || fail "The worker still runs, so nothing more was deleted. Stop it, then run this again."
+  if [ -z "$engine" ]; then place="$data/home"; else place="the $engine volume schwartz-worker"; fi
+  printf 'Also delete the identity of this machine and its models? Say yes if it leaves the node for good, and revoke it in the console too. Otherwise they stay in %s, and installing again brings the machine back. [yes/No] ' "$place" >&2
+  IFS= read -r answer || answer=''
+  if [ -n "$engine" ]; then
+    for each in $(our_images); do "$engine" image rm "$each" > /dev/null || true; done
+    # What the steps of the build left behind, untagged. The label alone would also find an image that
+    # someone built on top of ours and named.
+    "$engine" image prune --force --filter label=schwartz-worker > /dev/null 2>&1 || true
+    [ -z "$(our_images)" ] || fail "Some images could not be deleted; the lines above say why. Then run this again."
+  fi
+  rm -rf "${versions:?}" "${data:?}/runtimes"
+  case $answer in
+    yes | YES | Yes | y | Y)
+      [ -z "$engine" ] || ! "$engine" volume inspect schwartz-worker > /dev/null 2>&1 ||
+        "$engine" volume rm schwartz-worker > /dev/null
+      rm -rf "${data:?}"
+      say "Deleted the worker, this machine's identity and its models."
+      ;;
+    *) say "Deleted the worker. The machine's identity and its models are still in $place." ;;
+  esac
+  rm -f "${self:?}" "$service_log"
+  # After an update it ran from a copy of its own, and nobody knows any more where the first one is.
+  case $root in
+    "$data"/*) say "The directory \`schwartz\` that you installed it from is still there. Delete it if you do not need it." ;;
+    *) say "The code it was installed from is still in $root. Delete that directory if you do not need it." ;;
+  esac
+  [ -z "$engine" ] ||
+    say "Two things that other projects may use, too, are left: the image \`node\` that the worker was built on (see \`$engine images --digests\`), and the cache of the build (\`$engine builder prune\` deletes that of all projects)."
+  exit 0
+}
+
 case "${1:-} ${2:-}" in
   'run ') run ;;
+  'join ') guide ;;
+  'service '*) service "${2:-}" ;;
+  'uninstall ') uninstall ;;
+  'doctor '*) call exec rw "$@" "--service=$(service_state)" ;;
   'enroll '*) join "$@" ;;
   'update ') status ;;
   'update show') show ;;

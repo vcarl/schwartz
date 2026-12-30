@@ -39,6 +39,8 @@ const source = { digest, size: FILE.length, url: "https://weights.example/m.gguf
 interface Host {
   /** Bytes sent before the connection breaks, per request in turn; then all of them. */
   readonly breaks?: Array<number>
+  /** The first answer stops before its end, until the reader gives up. */
+  readonly hangs?: boolean
   readonly file?: Buffer
   readonly ignoresRange?: boolean
   readonly redirect?: string
@@ -64,6 +66,10 @@ const setUp = (host: Host = {}) => {
         const end = cut === undefined ? file.length : from + cut
         for (let at = from; at < end; at += 1_000)
           controller.enqueue(file.subarray(at, Math.min(at + 1_000, end)))
+        if (host.hangs && asked.length === 1)
+          await new Promise((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+          })
         // Let the reader have what was sent before the line drops.
         await new Promise((r) => setTimeout(r, 20))
         if (cut === undefined) controller.close()
@@ -127,11 +133,13 @@ it("does not download from inside the operator's network, at any hop (SPEC §5.2
 it("stops waiting for the next try at once when aborted", async () => {
   const { options } = setUp({ status: 503 })
   const stop = new AbortController()
-  const pulled = downloadWeights(source, { ...options, retryMs: 60_000, signal: stop.signal })
-  setTimeout(() => stop.abort(), 50)
-  const began = performance.now()
-  await expect(pulled).rejects.toThrow()
-  expect(performance.now() - began).toBeLessThan(1_000)
+  // It says so just before it waits, for longer than this test may take.
+  const say = (text: string) => {
+    if (text.includes("trying again")) setImmediate(() => stop.abort())
+  }
+  await expect(
+    downloadWeights(source, { ...options, say, retryMs: 60_000, signal: stop.signal }),
+  ).rejects.toThrow("aborted")
 })
 
 it("keeps nothing that is too long or does not match its digest", async () => {
@@ -164,14 +172,14 @@ it("checks the free space first, and does not insist on a refused file", async (
 const spec: ModelSpec = { ...fakeModelSpec, weightsDigests: [digest] }
 
 it("finds what chosen models miss, downloads one at a time, and stops when interrupted", async () => {
-  const { home, options, path, asked } = setUp()
+  const { home, options, path, asked } = setUp({ hangs: true })
   expect(missingWeights(home).size).toBe(0)
   const chosen = saveModelSpec(home, spec, [source])
   expect([...missingWeights(home).values()]).toEqual([source])
   await Effect.runPromise(
     Effect.gen(function* () {
       const first = yield* Effect.forkChild(pullWeights([source], options))
-      yield* Effect.sleep(5)
+      while (asked.length === 0) yield* Effect.sleep(1)
       yield* Effect.exit(pullWeights([source], options)).pipe(
         Effect.map((e) => expect(String(e)).toContain("already downloading")),
       )
@@ -180,8 +188,7 @@ it("finds what chosen models miss, downloads one at a time, and stops when inter
       const kept = yield* Effect.forkChild(
         keepWeights({ ...options, runtimeFamily: spec.runtimeFamily }),
       )
-      yield* Effect.sleep(200)
-      expect(existsSync(path)).toBe(true)
+      while (!existsSync(path)) yield* Effect.sleep(10)
       yield* Fiber.interrupt(kept)
     }),
   )
@@ -199,27 +206,32 @@ it("tries a corrected source at once, and a failed one only after its pause (SPE
   const { home, options, asked } = setUp({ status: 404 })
   const bad = { ...source, url: "https://gone.example/m.gguf" }
   saveModelSpec(home, spec, [bad])
-  const minutes = (n: number) => TestClock.adjust(`${n} minutes`).pipe(Effect.andThen(settle))
   // The files are real, so their turns pass outside the test clock.
-  const settle = Effect.promise(() => new Promise((r) => setTimeout(r, 50)))
+  const minute = TestClock.adjust("1 minute").pipe(
+    Effect.andThen(Effect.promise(() => new Promise((r) => setTimeout(r, 50)))),
+  )
   const hosts = () => asked.map((a) => new URL(a.url).host)
+  /** Lets minutes pass until this many requests were made, and two more for one too many. */
+  const requests = (count: number) =>
+    minute.pipe(
+      Effect.repeat({ until: () => asked.length >= count }),
+      Effect.andThen(minute),
+      Effect.andThen(minute),
+    )
   await Effect.runPromise(
     Effect.gen(function* () {
       const kept = yield* Effect.forkChild(
         keepWeights({ ...options, runtimeFamily: spec.runtimeFamily }),
       )
-      yield* settle
-      yield* minutes(2)
+      yield* requests(1)
       expect(hosts()).toEqual(["gone.example"])
       // Another address, then the same address with another size.
       saveModelSpec(home, spec, [source])
-      yield* minutes(1)
+      yield* requests(2)
       expect(hosts()).toEqual(["gone.example", "weights.example"])
       saveModelSpec(home, spec, [{ ...source, size: source.size + 1 }])
-      yield* minutes(1)
+      yield* requests(3)
       expect(hosts()).toEqual(["gone.example", "weights.example", "weights.example"])
-      yield* minutes(2)
-      expect(asked).toHaveLength(3)
       yield* Fiber.interrupt(kept)
     }).pipe(Effect.provide(TestClock.layer())),
   )
@@ -255,15 +267,14 @@ it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
       signal.addEventListener("abort", () => reject(signal.reason))
     })
   }) as unknown as typeof globalThis.fetch
-  let polls = 0
-  // Nothing at first, so that a download starts; then a ticket.
-  const stub = makeStub({ idle: () => ++polls === 1 })
+  // Nothing until a download has started; then a ticket.
+  const stub = makeStub({ idle: () => downloads.length === 0 })
   saveModelSpec(stub.config.home, spec, [source])
   await Effect.runPromise(
     Effect.gen(function* () {
       const daemon = yield* Effect.forkChild(
         runForever({ ...stub.config, fetch, pollSeconds: 0.2 }).pipe(
-          Effect.provide(fakeRuntimeLayer({ delayMs: 500 })),
+          Effect.provide(fakeRuntimeLayer({ delayMs: 100 })),
           Effect.provide(stub.client),
           maxBodySize,
         ),
@@ -271,8 +282,11 @@ it("pauses downloads while a ticket is held (SPEC §5.4)", async () => {
       while (!stub.kinds().includes("heartbeat")) yield* Effect.sleep(20)
       expect(downloads).toHaveLength(1)
       expect(downloads[0]?.aborted).toBe(true)
-      yield* Effect.sleep(300)
-      expect(downloads).toHaveLength(1)
+      // For as long as the job runs.
+      while (!stub.kinds().includes("upload")) {
+        expect(downloads).toHaveLength(1)
+        yield* Effect.sleep(20)
+      }
       yield* Fiber.interrupt(daemon)
     }),
   )

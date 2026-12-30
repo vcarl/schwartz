@@ -14,6 +14,19 @@
     "dev": "vite",
     "check:launch": "vite build && ! grep -rlE '[.]example\\b' dist"
   },
+  "nx": {
+    "targets": {
+      "test": {
+        "inputs": [
+          "default",
+          "^production",
+          "{workspaceRoot}/README.md",
+          "{workspaceRoot}/docs/*.md",
+          "{workspaceRoot}/apps/console/src/pages.tsx"
+        ]
+      }
+    }
+  },
   "dependencies": {
     "effect": "catalog:"
   },

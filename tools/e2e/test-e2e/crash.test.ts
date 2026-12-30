@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, expect, it } from "vitest"
 import { type Scenario, startScenario, waitFor } from "../src/harness.ts"
-import { EXECUTIONS } from "../src/job.ts"
-import { jobState, tickets, usage, waitForGrades } from "../src/queries.ts"
+import { jobState, tickets, usage } from "../src/queries.ts"
 
 let s: Scenario
 let close: (() => Promise<void>) | undefined
@@ -14,7 +13,6 @@ it("a worker that crashes mid-job loses its lease; a second worker completes it 
   const crashing = await s.addWorker("crashing")
   const steady = await s.addWorker("steady")
   const jobId = await s.addJob("job-1")
-  s.startVerifier()
 
   // Aborts after its first execution, leaving the ticket unfinished (SPEC §4.6).
   const first = crashing.start({ CRASH_AFTER: "1", FAKE_RUNTIME_DELAY_MS: "300" })
@@ -29,7 +27,6 @@ it("a worker that crashes mid-job loses its lease; a second worker completes it 
     "the job to be accepted",
     async () => (await jobState(s, jobId)).state === "accepted",
   )
-  await waitForGrades(s, EXECUTIONS)
 
   const rows = await tickets(s)
   expect(rows.map((t) => [t.attempt, t.state, t.workerId])).toEqual([

@@ -22,6 +22,7 @@ import { RateLimit, remoteAddress } from "./access.ts"
 import { layerConsole } from "./console.ts"
 import { checkFresh, enrollmentStatus, requestEnrollment } from "./enrollment.ts"
 import { boundsOf, finalize, Intake } from "./intake.ts"
+import { pausesOf } from "./matching.ts"
 import { iso, now, Site } from "./node.ts"
 import { deleteOrphansDaily } from "./orphans.ts"
 import { layerRepository } from "./repository.ts"
@@ -112,6 +113,12 @@ const Handlers = HttpApiBuilder.group(SchwartzApi, "worker", (handlers) =>
         )
         const modelSpec = yield* modelSpecOf(ticket.modelSpecDigest)
         return { assignment: { ticket, modelSpec, inputs } }
+      }).pipe(answer),
+    )
+    .handle("pause", ({ payload }) =>
+      Effect.gen(function* () {
+        const worker = yield* authenticate(payload)
+        return { pauses: (yield* pausesOf(worker.id)).map((p) => p.pause) }
       }).pipe(answer),
     )
     .handle("heartbeat", ({ payload }) =>
