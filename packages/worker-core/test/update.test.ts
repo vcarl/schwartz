@@ -16,7 +16,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Writable } from "node:stream"
 import { digestBytes, generateKeyPair, signObject, updateIdOf } from "@schwartz/contracts"
-import { describe, expect, it } from "vitest"
+import { Effect, Fiber, Logger } from "effect"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { fakeRuntimeLayer, maxBodySize, runForever, type WorkerConfig } from "../src/index.ts"
 import {
   askForUpdate,
   askRestart,
@@ -29,6 +31,7 @@ import {
   type UpdateSettings,
   updateSettings,
 } from "../src/update.ts"
+import { makeStub } from "./stub.ts"
 
 const NOW = Date.parse("2026-06-10T00:00:00.000Z")
 const [owner, thief] = [generateKeyPair(), generateKeyPair()]
@@ -232,4 +235,113 @@ it("a restart counts once, and only if the command did not know of it", () => {
   mkdirSync(join(dir, "restart"))
   expect(restartAsked(dir, "1-1")).toBe(true)
   expect(restartAsked(dir, "1-1")).toBe(false)
+})
+
+describe("a running worker asks for an update (SPEC §5.8)", () => {
+  afterEach(() => vi.useRealTimers())
+
+  /** On a fake clock, so that no machine is too slow for it: until the worker ends, or `done`. */
+  const running = async (
+    stub: ReturnType<typeof makeStub>,
+    config: Partial<WorkerConfig>,
+    logs: Array<string>,
+    done: () => boolean = () => false,
+  ) => {
+    const capture = Logger.layer([
+      Logger.make(({ message }) => void logs.push([message].flat().join(" "))),
+    ])
+    let over = false
+    const ended = Effect.runPromise(
+      Effect.gen(function* () {
+        const worker = yield* Effect.forkChild(
+          runForever({ ...stub.config, pollSeconds: 30, ...config }),
+        )
+        while (!done() && worker.pollUnsafe() === undefined) yield* Effect.sleep(1_000)
+        return done() ? yield* Fiber.interrupt(worker) : yield* Fiber.join(worker)
+      }).pipe(
+        Effect.provide(fakeRuntimeLayer({ delayMs: 0 })),
+        Effect.provide(stub.client),
+        Effect.provide(capture),
+        maxBodySize,
+      ),
+    ).finally(() => {
+      over = true
+    })
+    while (!over) await vi.advanceTimersByTimeAsync(1_000)
+    return ended
+  }
+  const polls = (stub: ReturnType<typeof makeStub>) =>
+    stub.kinds().filter((kind) => kind === "poll").length
+
+  it("again at the next poll if that fails, and says so once", async () => {
+    vi.useFakeTimers()
+    const stub = makeStub({ idle: () => true })
+    const logs: Array<string> = []
+    const said = () => logs.filter((line) => line.includes("for an update"))
+    let failures = 0
+    let answers = 0
+    let pollsThen = 0
+    const fetch = (async () => {
+      // It goes on failing for a while after it was logged.
+      if (said().length === 0 || failures < 10) {
+        failures++
+        return new Response(null, { status: 502 })
+      }
+      answers++
+      pollsThen ||= polls(stub)
+      return new Response(null, { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+    await running(
+      stub,
+      { fetch, updateSeconds: 86_400 },
+      logs,
+      () => answers > 0 && polls(stub) > pollsThen + 5,
+    )
+    expect(said()).toEqual([expect.stringContaining("the node answers HTTP 502")])
+    // Then it is content for as long as ever.
+    expect(answers).toBe(1)
+    expect(stub.updateStatuses).toHaveLength(1)
+  })
+
+  it("without a word when the node is down, which the poll reports", async () => {
+    vi.useFakeTimers()
+    const stub = makeStub({ idle: () => true })
+    const logs: Array<string> = []
+    let down = true
+    let asked = 0
+    stub.fail("poll", Number.POSITIVE_INFINITY)
+    const fetch = (async () => {
+      asked++
+      if (down) throw new TypeError("fetch failed")
+      return new Response(null, { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+    await running(stub, { fetch }, logs, () => {
+      // It comes back during a poll, after another request for an update has failed.
+      if (asked === 4 && down) {
+        down = false
+        stub.fail("poll", 0)
+      }
+      return stub.updateStatuses.length > 0
+    })
+    expect(asked).toBe(5)
+    expect(logs.some((line) => line.startsWith("poll failed"))).toBe(true)
+    expect(logs.filter((line) => line.includes("update"))).toEqual([])
+  })
+
+  it("and reports its version at once, but does not end again at once for an update", async () => {
+    vi.useFakeTimers({ now: NOW })
+    const stub = makeStub({ idle: () => true })
+    const logs: Array<string> = []
+    const fetch = (async () => Response.json(signed())) as unknown as typeof globalThis.fetch
+    const start = Date.now()
+    const updates = settings()
+    expect(await running(stub, { fetch, updates, updateSeconds: 600 }, logs)).toBe("update")
+    expect(Date.now() - start).toBeGreaterThanOrEqual(600_000)
+    const [first, ...later] = stub.updateStatuses
+    expect(first?.body).toMatchObject({ commit: updates.commit, state: "waiting" })
+    expect((first?.at ?? 0) - start).toBeLessThan(300_000)
+    expect(later).toHaveLength(1)
+    // Said when it is true.
+    expect(logs.filter((line) => line.includes("installed after the current job"))).toHaveLength(1)
+  })
 })

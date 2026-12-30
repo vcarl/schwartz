@@ -133,6 +133,8 @@ export const makeStub = (options: Options = {}) => {
 
   /** Every request the worker signed, in order. */
   const requests: Array<{ readonly kind: string; readonly body: Record<string, unknown> }> = []
+  /** What it said about its updates (SPEC §6.9), and when. */
+  const updateStatuses: Array<{ readonly at: number; readonly body: unknown }> = []
   const uploads = new Map<string, Uint8Array>()
   let heartbeats = 0
   /** Per kind of API call: how many next calls fail like a dropped connection, or never answer. */
@@ -237,6 +239,10 @@ export const makeStub = (options: Options = {}) => {
         ? new Response(null, { status: 404 })
         : new Response(new Uint8Array(found))
     }
+    if (pathname === "/updates/status") {
+      updateStatuses.push({ at: Date.now(), body: await request.json() })
+      return new Response(null, { status: 204 })
+    }
     if (options.oldNode && pathname !== "/") return new Response(null, { status: 404 })
     const kind = pathname.split("/").at(-1) ?? ""
     if (take(hangs, kind)) return new Promise<Response>(() => {})
@@ -252,6 +258,7 @@ export const makeStub = (options: Options = {}) => {
     coordinator,
     ticket,
     requests,
+    updateStatuses,
     uploads,
     kinds: () => requests.map((r) => r.kind),
     /** The next `n` calls of this kind fail like a dropped connection. */
