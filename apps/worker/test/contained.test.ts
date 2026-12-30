@@ -462,7 +462,11 @@ describe("a version that lies (SPEC §5.2)", () => {
   it("gets nothing of what is typed, but for the choice of a model", async () => {
     const it = await lying("nothing\n")
     const typed = () => readFile(join(it.fake, "typed"), "utf8").catch(() => "")
-    for (const args of [["model", "list"], ["doctor"], ["run"], ["weights", "pull"]])
+    // The last four are mistyped: without their file, or with one too many.
+    for (const args of [
+      ...[["model", "list"], ["doctor"], ["run"], ["weights", "pull"]],
+      ...[["weights", "add"], ["model", "add"], ["inspect"], ["inspect", "a", "b"]],
+    ])
       await it.typing("secret\n", ...args)
     expect(await typed()).toBe("")
     const chose = await it.typing("1\n", "model", "choose")

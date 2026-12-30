@@ -1177,12 +1177,12 @@ case "${1:-} ${2:-}" in
   'update '*) fail "usage: schwartz-worker update [show | approve <id> | mode approve|automatic | trust <key>]" ;;
   'weights add' | 'model add')
     if [ -n "$engine" ] && [ $# -eq 3 ]; then with_file "$3" "$1" "$2"; fi
-    call exec rw "$@"
+    call exec rw "$@" < /dev/null
     ;;
   'inspect '*)
     if [ -n "$engine" ] && [ $# -eq 2 ]; then with_file "$2" "$1"; fi
-    call exec rw "$@"
+    call exec rw "$@" < /dev/null
     ;;
-  # Only the one above has a question, so nothing else gets what is typed.
+  # Only `model choose` has a question, so nothing else gets what is typed.
   *) call exec rw "$@" < /dev/null ;;
 esac
