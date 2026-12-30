@@ -308,20 +308,18 @@ Workers get their code from their node, which may run a fork. A node is on the i
   - A fork that drops those pins gives that up for its workers.
   - On Linux the base image, the Debian packages and pnpm are those of the installation by hand. An update cannot change them (§5.8).
   - Never covered: the machine's own Docker, Git, shell and, on a Mac, Node.js, nor Git and Node.js on the owner's computer; and model files, which the node's owner chooses (§5.4).
-- **Pinning.** The release key's public half is in the code itself, in `apps/worker/release.pub`, so the commit id covers it.
+- **Pinning.** The release key's public half travels in the line that the owner sends for an installation by hand (below), over the same channel as the commit id. No key is in the repository.
   - An installation by hand pins it if the machine has no pin.
+  - It checks the key's form before it does anything else, and stops at a key that is cut off or changed in form, or at any argument that it does not know.
   - If the machine has another one, it says that the two disagree, shows both, and tells the operator to stop until the owner has confirmed one over another channel.
   - It never replaces a pin, and an installation as an update never touches one: the running version decides about updates, not the new one.
-  - The enrollment command names the key too. If the machine has a pin and the command names another key, nothing is done: the command belongs to another node than the code, the owner changed the key, or the node was taken over.
-  - If the machine has no pin, because the commit carries no key or it was installed before commits did, the worker takes the key from the command and prints its fingerprint: twelve words, the first 120 bits of its key id. The node made that command, so the operator compares those words with the owner over another channel.
+  - The enrollment command names the key too. If the machine has a pin and the command names another key, nothing is done: the command belongs to another node than the line, the owner changed the key, or the node was taken over.
+  - If the machine has no pin, because the line held no key or it was installed before lines did, the worker takes the key from the command and prints its fingerprint: twelve words, the first 120 bits of its key id. The node made that command, so the operator compares those words with the owner over another channel.
   - After that, only the operator's own command on the machine (`update trust`) changes the pin, and it prints the twelve words of the new key.
   - A key pinned with it while an enrollment is still under way stays, too.
   - No message from the node, and nothing signed by the old key, can: a stolen key must not be able to appoint its successor.
   - A rotated, lost or stolen key, and the first key of a worker enrolled before updates existed, are therefore all one case: the owner sends the operators the new public key over another channel.
   - Until an operator pins it, the worker keeps the version it has.
-- **A release carries its own key.** The signing tool refuses to release a commit whose `apps/worker/release.pub` is missing or is not the key it signs with: who installs that commit by hand would pin a key that the node's updates are not signed with, as with a fork that kept its upstream's.
-  - It says how to put the right one there.
-  - An earlier commit with another key can therefore not be released again: the owner reverts the changes in a new commit instead.
 - **Older.** An update carries the time at which it was signed.
   - A worker accepts only updates signed later than the newest one it has accepted from that key, and none signed more than a day in the future.
   - No version numbers are involved.
@@ -356,26 +354,29 @@ What each party can do:
 | A runtime taken over by a model file | On Linux: spoil the worker's own data, so that updates fail until the operator deletes it. Nothing is installed or approved by it | The same |
 | A thief of the release key, without the node | Nothing: the node delivers updates | Nothing |
 | Both together, or a malicious owner | Offer malicious code, which runs if the operator approves it. The operator's reading is the only defense | On Linux, run any code in the worker's container, and nothing outside it. A Mac has no such mode; there, an update that is approved has the rights of the user |
-| A node compromised when the worker is installed by hand or enrolled, again included | Everything, if the operator installs with a line that did not come from the owner over another channel, or pastes a command from the console into a shell that does more than enroll. Without a key in the commit also if they do not compare the release key's words | The same |
+| A node compromised when the worker is installed by hand or enrolled, again included | Everything, if the operator installs with a line that did not come from the owner over another channel, or pastes a command from the console into a shell that does more than enroll. Without a key in the line also if they do not compare the release key's words | The same |
 
 **Installing by hand** is the one time that no signature is checked. The owner sends the operator one line, by phone or message, that the signing tool prints:
 
 ```
-git clone -n <node>/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse <id>) = <id> && git reset -q --hard <id> && sh apps/worker/install.sh
+git clone -n <node>/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse <id>) = <id> && git reset -q --hard <id> && sh apps/worker/install.sh --release-key=<key>
 ```
 
-`<id>` is the full commit id. Git itself does the comparing. It computes the id of everything it received from the content, so either the files on the disk are those of the commit that the owner named, the release key among them, or the line stops before anything of them runs.
+`<id>` is the full commit id, and `<key>` the public half of the release key. Git itself does the comparing. It computes the id of everything it received from the content, so either the files on the disk are those of the commit that the owner named, or the line stops before anything of them runs.
 
-- **The line never comes from the node.** Whoever names the commit chooses the code, so the console does not show the line or any part of it, and says that it comes from the owner. A node that was taken over would show its own.
+- **The line never comes from the node.** Whoever names the commit chooses the code, and whoever names the key signs what comes after it. So the console does not show the line or any part of it, and says that it comes from the owner. A node that was taken over would show its own.
 - **Nothing is checked out before the id is known**: `-n` leaves the files that the node proposes in the repository, where git runs none of them.
 - **A name is not taken for the id.** `git clone` creates the branch that the node's `HEAD` names, and that name can be the id, on a branch that holds other code. `git checkout <id>` prefers such a branch, so the line uses `git reset`, which prefers the commit.
   - In a repository that uses git's other hash the id has the wrong length and is no commit for any command, only a name.
   - `git rev-parse` prints a full id as it is, and for a name the commit behind it, so comparing the two stops the line before a file is written.
   - For an id that the repository does not have, or a name that it does not know, `git rev-parse` prints back what it was given, and the comparison passes; then `git reset` finds no commit and stops the line.
   - So the line needs both.
+- **A line that arrives damaged** installs nothing, or something safe. The key comes last, so a line that is cut before `install.sh` runs nothing of the code, and one that is cut or broken within the last argument stops with a message.
+  - A line that ends exactly after `install.sh` is a whole line without a key. It installs the commit that the owner named, pins nothing and says so. Then `join` shows the twelve words.
+  - A key with a wrong character in it can have the right form. It is pinned, and `join` stops, because the node names another.
 - **`cd ./schwartz`**, because `cd schwartz` may follow a person's `CDPATH` into another clone, where `reset` would delete unsaved work.
 
-If the owner can only say it, the first 20 characters of the id do. The operator clones without a checkout, compares them with what `git rev-parse --short=20 HEAD` prints, and only then checks out `HEAD`. A node that wants other code to have the same 20 characters has to find them by trial, which takes some 2^80 attempts whichever hash the repository uses. Fewer characters would not be honest: 10 are found in minutes.
+If the owner can only say it, the first 20 characters of the id do. The operator clones without a checkout, compares them with what `git rev-parse --short=20 HEAD` prints, and only then checks out `HEAD`. Then the twelve words are compared at `join`, as this has no key. A node that wants other code to have the same 20 characters has to find them by trial, which takes some 2^80 attempts whichever hash the repository uses. Fewer characters would not be honest: 10 are found in minutes.
 
 The same holds for the owner's computer and for the node. The first copy that an owner starts from rests on their own review. Of what is fetched later, from any host, nothing runs before its full commit id was checked against one that did not come from that host. The node is updated by the full id that the owner reads in their own copy. The release signature cannot serve for that: the node has to run new code before it is released to workers.
 
