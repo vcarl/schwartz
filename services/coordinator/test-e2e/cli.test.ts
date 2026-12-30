@@ -68,7 +68,12 @@ afterAll(async () => {
 
 it("says in --help what every command does", async () => {
   for (const group of [[], ["account"], ["runtime"], ["model"], ["job"], ["repository"]]) {
-    const { stdout } = await execCli(env, ...group, "--help")
+    // A runner may ask for colors, which would stand between the words.
+    const { stdout } = await execCli(
+      { ...env, FORCE_COLOR: undefined, NO_COLOR: "1" },
+      ...group,
+      "--help",
+    )
     const commands = (stdout.split("SUBCOMMANDS\n")[1] ?? "").trimEnd().split("\n")
     for (const line of commands) expect(line).toMatch(/^ +\w+ {2,}\w+ \w+/)
   }
