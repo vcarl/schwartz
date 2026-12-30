@@ -734,11 +734,18 @@ uninstall() {
   printf 'Also delete the identity of this machine and its models? Say yes if it leaves the node for good, and revoke it in the console too. Otherwise they stay in %s, and installing again brings the machine back. [yes/No] ' "$place" >&2
   IFS= read -r answer || answer=''
   if [ -n "$engine" ]; then
-    # The stages of the build carry the label, too.
     bases=$(cat "$root/apps/worker/Dockerfile" "$versions"/*/src/apps/worker/Dockerfile 2> /dev/null |
       sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\).*/\1/p' | sort -u)
-    for each in $("$engine" images -q schwartz-worker) $("$engine" images -q --filter label=schwartz-worker); do
+    for each in $("$engine" images -q schwartz-worker); do
       "$engine" image rm -f "$each" > /dev/null 2>&1 || true
+    done
+    # Every step of the build may have left an image, with the label that the Dockerfile gives them. One
+    # goes only after those that were made from it, so again until that changes nothing.
+    before=''
+    while each=$("$engine" images -aq --filter label=schwartz-worker | sort -u) && [ "$each" != "$before" ]; do
+      before=$each
+      # shellcheck disable=SC2086 # it is a list
+      "$engine" image rm -f $each > /dev/null 2>&1 || true
     done
     # What they were built on, unless something else uses it.
     for each in $bases; do "$engine" image rm "$each" > /dev/null 2>&1 || true; done
