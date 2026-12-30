@@ -123,7 +123,7 @@ const showLine = (address: string, commit: string) => {
   const line = installLine(address, commit)
   const here = /^(localhost|127\..*|\[::1\])$/.test(new URL(address).hostname)
   process.stderr.write(
-    `\nTo let someone install a worker, send them this line by phone or message. Never through the node or its console: whoever takes over the node could put another in its place.\n\n${line}\n\n${
+    `\nTo let someone install a worker, send them this line by phone or message. Never through the node or its console: whoever takes over the node could put another in its place. The guide, for them to read on, is docs/JOIN.md in the folder that it makes.\n\n${line}\n\n${
       here
         ? `Its address reaches the node only from this computer. For others, put the node's own there: line https://<node>/schwartz.git ${commit}\n\n`
         : ""
