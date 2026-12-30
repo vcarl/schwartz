@@ -34,7 +34,9 @@ const USAGE = `usage: node tools/update/src/main.ts <command>
   release <node> --key <file> [<commit>]     sign a commit (default: HEAD) of the repository in the
                                              current directory, and push it to the node's repository
                                              as what its workers should run. <node> is a git remote
-                                             or an address; with \`--key -\` the key comes from stdin`
+                                             or an address; with \`--key -\` the key comes from stdin
+  line <node> [<commit>]                     print the line that installs a worker again, for a commit
+                                             (default: HEAD) that is released`
 
 /**
  * Stopped by the person at the keyboard: ends the git that runs, so that what follows cleans up. Its
@@ -82,6 +84,51 @@ const git = (
     child.stdin.on("error", () => {}).end(input)
   })
 
+/** Whoever installs a worker by hand pins the key that is here (SPEC §4.16). */
+const KEY_FILE = "apps/worker/release.pub"
+const putKey = (publicKey: string) =>
+  `  echo ${publicKey} > ${KEY_FILE}\n  git add ${KEY_FILE}\n  git commit -m "chore: our release key" ${KEY_FILE}\n`
+
+/** The address of a node's repository, which may be given as a git remote. */
+const addressOf = async (remote: string) => {
+  const url = await git(["ls-remote", "--get-url", "--", remote])
+  if (!/^https?:\/\//.test(url)) throw new Error(`${remote} is not the address of a node: ${url}`)
+  return url
+}
+
+const offeredBy = async (url: string) =>
+  (
+    await globalThis.fetch(new URL(UPDATE_PATH, new URL(url).origin), {
+      signal: AbortSignal.timeout(60_000),
+    })
+  ).text()
+
+/**
+ * What installs a worker from a node that may have been taken over (SPEC §4.16). `-n`: git checks
+ * nothing out before the id is known. `reset`: `git checkout <id>` would prefer a branch of that name,
+ * and a node can make `clone` create one.
+ */
+const installLine = (address: string, commit: string): string => {
+  const url = new URL(address)
+  url.username = ""
+  url.password = ""
+  const plain = /^[\w.:/~%-]+$/.test(url.href) ? url.href : `'${url.href.replaceAll("'", "%27")}'`
+  return `git clone -n ${plain} schwartz && cd schwartz && git reset -q --hard ${commit} && sh apps/worker/install.sh`
+}
+
+const showLine = (address: string, commit: string) => {
+  const line = installLine(address, commit)
+  const here = /^(localhost|127\..*|\[::1\])$/.test(new URL(address).hostname)
+  process.stderr.write(
+    `\nTo let someone install a worker, send them this line by phone or message. Never through the node or its console: whoever takes over the node could put another in its place.\n\n${line}\n\n${
+      here
+        ? `Its address reaches the node only from this computer. For others, put the node's own there: line https://<node>/schwartz.git ${commit}\n\n`
+        : ""
+    }`,
+  )
+  return line
+}
+
 const describe = (publicKey: string) => ({
   releaseKey: publicKey,
   words: releaseKeyWordsOf(keyIdOf(publicKey)).join(" "),
@@ -103,11 +150,15 @@ const release = async (remote: string, keyFile: string, name: string) => {
   const repository = resolve(await git(["rev-parse", "--absolute-git-dir"]))
   if ((await git(["rev-parse", "--is-shallow-repository"])) === "true")
     throw new Error("This clone has only part of the history. Run `git fetch --unshallow` first.")
-  const url = await git(["ls-remote", "--get-url", "--", remote])
-  if (!/^https?:\/\//.test(url)) throw new Error(`${remote} is not the address of a node: ${url}`)
+  const url = await addressOf(remote)
   const commit = await git(["rev-parse", "--verify", "--end-of-options", `${name}^{commit}`])
   // The version before this one calls it (SPEC §5.8).
   await git(["cat-file", "-e", `${commit}:apps/worker/install.sh`])
+  const held = await git(["cat-file", "blob", `${commit}:${KEY_FILE}`]).catch(() => null)
+  if (held !== pair.publicKey)
+    throw new Error(
+      `Nothing was released. ${KEY_FILE} in commit ${commit.slice(0, 12)} ${held === null ? "is missing" : "holds another key than the one you sign with"}. A worker that is installed from this commit trusts the key in that file, and would refuse your updates. If this is a fork, its first release needs your own key there; so does the first one after you changed the key. In your copy, on the branch you release from:\n\n${putKey(pair.publicKey)}\nThen release again. If you wanted to go back to an earlier commit, undo what came after it with \`git revert\`, and release that.`,
+    )
   const odd = (await git(["ls-tree", "-r", "--full-tree", commit]))
     .split("\n")
     .find((line) => !/^100[67][45][45] blob /.test(line))
@@ -176,16 +227,11 @@ const release = async (remote: string, keyFile: string, name: string) => {
     await git(["credential", "approve"], { input: `${credential}\n\n` })
 
     const id = updateIdOf(update)
-    const offered = await (
-      await globalThis.fetch(new URL(UPDATE_PATH, new URL(url).origin), {
-        signal: AbortSignal.timeout(60_000),
-      })
-    ).text()
-    if (!offered.includes(update.signature))
+    if (!(await offeredBy(url)).includes(update.signature))
       throw new Error(
         "The release was pushed, but the node does not offer it. Its log says why. Is this key the node's RELEASE_KEY?",
       )
-    return { id, commitToCompare: commit.slice(0, 20), ...update }
+    return { id, installLine: showLine(url, commit), ...update }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -203,11 +249,27 @@ const main = async (): Promise<unknown> => {
       throw new Error(`${resolve(file)} is inside a clone. Name a place outside it.`)
     const pair = generateKeyPair()
     writeFileSync(file, exportPrivateKey(pair), { flag: "wx", mode: 0o600 })
+    process.stderr.write(
+      `Now put its public half into the code, in your copy, on the branch you release from:\n\n${putKey(pair.publicKey)}\n`,
+    )
     return describe(pair.publicKey)
   }
   if (command === "release" && args[2] === "--key" && args.length <= 5) {
     const [remote, key, commit = "HEAD"] = [args[1], args[3], args[4]]
     if (remote !== undefined && key !== undefined) return release(remote, key, commit)
+  }
+  if (command === "line" && file !== undefined && args.length <= 3) {
+    const url = await addressOf(file)
+    const commit = await git([
+      ...["rev-parse", "--verify", "--end-of-options"],
+      `${args[2] ?? "HEAD"}^{commit}`,
+    ])
+    // Only to compare: what the node says never chooses the commit.
+    if (!(await offeredBy(url)).includes(`"${commit}"`))
+      throw new Error(
+        `The node does not offer commit ${commit} now, so nobody could install it. Name the one you released last.`,
+      )
+    return { installLine: showLine(url, commit) }
   }
   throw new Error(USAGE)
 }

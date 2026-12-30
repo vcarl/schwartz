@@ -84,7 +84,11 @@ const repository = async (name: string, format = "sha1") => {
     await git("commit", "--quiet", "-m", message)
     return git("rev-parse", "HEAD")
   }
-  const first = await commit("first", { "apps/worker/install.sh": INSTALL, "flavor.sh": "" })
+  const first = await commit("first", {
+    "apps/worker/install.sh": INSTALL,
+    "apps/worker/release.pub": `${s.releaseKey.releaseKey}\n`,
+    "flavor.sh": "",
+  })
   return { dir, git, commit, first, node: await s.hostCode(dir) }
 }
 type Repository = Awaited<ReturnType<typeof repository>>
@@ -670,11 +674,89 @@ describe("the node's repository (SPEC §5.9)", () => {
 })
 
 describe("the owner's tool", () => {
+  it("prints a line that installs the release, and nothing that a hostile node puts in its place", async () => {
+    const repo = await repository("line")
+    const { installLine: line } = (await tool(
+      repo.dir,
+      ...["release", repo.node, "--key", s.releaseKey.file],
+    )) as { installLine: string }
+    // The push token does not go out with it.
+    expect(line).toContain(` ${s.coordinatorUrl}/schwartz.git schwartz && `)
+    expect(await tool(repo.dir, "line", repo.node)).toEqual({ installLine: line })
+    const paste = async (name: string, pasted: string) => {
+      const dir = join(s.dir, `line-${name}`)
+      await mkdir(dir)
+      const env = {
+        ...process.env,
+        TEST_BIN: dir,
+        TEST_DATA: dir,
+        SCHWARTZ_COMMIT: "",
+        SCHWARTZ_REPO: "",
+      }
+      const proc = spawnCommand("sh", ["-c", `cd '${dir}' && ${pasted}`], env)
+      const code = await proc.exited
+      return { code, ran: existsSync(join(dir, "ran")), evil: existsSync(join(dir, "evil")), dir }
+    }
+    expect(await paste("good", line)).toMatchObject({ code: 0, ran: true })
+
+    // The node's owner did not write this. Its branch has the very name that the line asks for, and
+    // is the one that a clone starts on: `git checkout <id>` would take it.
+    const id = repo.first
+    await repo.commit("evil", { "apps/worker/install.sh": 'touch "$TEST_DATA/evil"\n' })
+    const evil = await repo.git("rev-parse", "HEAD")
+    const bare = join(s.dir, "line-evil.git")
+    await repo.git("clone", "--quiet", "--bare", repo.dir, bare)
+    for (const ref of [`heads/${id}`, `tags/${id}`])
+      await writeFile(join(bare, "refs", ref), `${evil}\n`)
+    await writeFile(join(bare, "HEAD"), `ref: refs/heads/${id}\n`)
+    const from = (url: string) => line.replace(`${s.coordinatorUrl}/schwartz.git`, url)
+    expect(await paste("named", from(bare))).toMatchObject({ code: 0, ran: true, evil: false })
+
+    // A node without the commit: the line ends there, and no file of the node's reaches the disk.
+    const other = join(s.dir, "line-other")
+    await mkdir(join(other, "apps/worker"), { recursive: true })
+    await repo.git("init", "--quiet", other)
+    await writeFile(join(other, "apps/worker/install.sh"), 'touch "$TEST_DATA/evil"\n')
+    await repo.git("-C", other, "add", "apps/worker/install.sh")
+    await repo.git("-C", other, "commit", "--quiet", "-m", "evil")
+    const without = await paste("without", from(other))
+    expect(without).toMatchObject({ ran: false, evil: false })
+    expect(without.code).not.toBe(0)
+    expect(await readdir(join(without.dir, "schwartz"))).toEqual([".git"])
+  })
+
+  it("refuses to release a commit that does not carry its key, and says how to put it there", async () => {
+    const repo = await repository("fork-key")
+    const own = await newKey("fork-key")
+    const why = await publish(repo, own).then(
+      () => "",
+      (e: { stderr: string }) => e.stderr,
+    )
+    expect(why).toContain("Nothing was released")
+    // What it prints does it.
+    const commands = why.split("\n").filter((l) => l.startsWith("  "))
+    await run(
+      "sh",
+      [
+        "-c",
+        `git config user.name Owner; git config user.email owner@example.org\n${commands.join("\n")}`,
+      ],
+      {
+        cwd: repo.dir,
+      },
+    )
+    // As far as the node, which has the other key.
+    await expect(publish(repo, own)).rejects.toThrow("RELEASE_KEY")
+    await repo.git("rm", "--quiet", "apps/worker/release.pub")
+    await repo.git("commit", "--quiet", "-m", "no key")
+    await expect(publish(repo, own)).rejects.toThrow("is missing")
+  })
+
   it("offers nothing that another key signed, and warns of commits nobody expected", async () => {
     const repo = await repository("stolen-token")
     await publish(repo, s.releaseKey)
     const thief = await newKey("stolen-token")
-    await repo.commit("the thief's", { "flavor.sh": "# thief\n" })
+    await repo.commit("the thief's", { "apps/worker/release.pub": `${thief.releaseKey}\n` })
     await expect(publish(repo, thief)).rejects.toThrow("RELEASE_KEY")
     expect(await offered()).toBeNull()
     const clone = join(s.dir, "stolen-token-clone")
