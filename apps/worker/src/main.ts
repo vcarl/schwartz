@@ -14,6 +14,7 @@ import {
   askRestart,
   buildDigest,
   checkService,
+  confirmNode,
   describeOffer,
   doctor,
   dropModelSpec,
@@ -78,6 +79,7 @@ const USAGE = `usage: schwartz-worker <command>
   model drop <name or digest>...                               forget models and delete their weights
   weights pull [<name or digest>...]                           download chosen models now
   weights add <file> | model add <modelspec.json>              use files already on this machine
+  node [<address>]                                             where the node is, or where it moved to
   inspect <file.gguf | runtime directory>                      print digests for a model spec
   network [allow <address> | forbid <address>]                 the private addresses it may reach (Linux)
   update [show | approve <id> | mode approve|automatic | trust <key>]
@@ -225,6 +227,20 @@ const enrollHere = Effect.gen(function* () {
     )
   yield* joinNode(pairing).pipe(Effect.provide(runtime))
 })
+
+/** The node of this machine has moved. launcher.sh then changes what the host keeps, too. */
+const moveNode = (coordinatorUrl: string) =>
+  Effect.gen(function* () {
+    if (URL.parse(coordinatorUrl)?.origin !== coordinatorUrl)
+      throw new Error("Give an address such as https://node.example.org. Nothing was changed.")
+    const { coordinatorPublicKey } = savedNode()
+    network.trust(coordinatorUrl)
+    const home = path("WORKER_HOME")
+    const { ref } = yield* Runtime
+    const machine = loadMachine(home, coordinatorPublicKey, false, ref.backend)
+    yield* confirmNode(machine, coordinatorUrl, coordinatorPublicKey)
+    saveNode(home, { coordinatorUrl, coordinatorPublicKey })
+  }).pipe(Effect.provide(runtime))
 
 const words = (releaseKey: string) => {
   const all = releaseKeyWordsOf(keyIdOf(releaseKey))
@@ -505,6 +521,7 @@ const program = Effect.suspend(() => {
   if (command === "enroll") return enrollHere
   if (command === "doctor") return doctorHere
   const [noun, verb, ...rest] = args
+  if (noun === "node" && verb !== undefined && rest.length === 0) return moveNode(verb)
   if (command === "model list") return chooseModels([])
   if (noun === "model" && verb === "choose") return chooseModels(rest, rest.length === 0)
   if (noun === "model" && verb === "drop" && rest.length > 0) return dropModels(rest)

@@ -160,3 +160,27 @@ export const enroll = Effect.fn("enroll")(function* (pairing: Pairing) {
     "The node stopped answering. Use the same command again: it picks up where this one stopped.",
   )
 })
+
+/**
+ * Throws, in a sentence, unless the node at this address is the one that enrolled this machine: it
+ * has to show the machine's enrollment record, signed with the key that was pinned then (SPEC §4.3).
+ */
+export const confirmNode = Effect.fnUntraced(function* (
+  machine: Machine,
+  coordinatorUrl: string,
+  coordinatorPublicKey: string,
+) {
+  const { worker } = yield* HttpApiClient.make(SchwartzApi, { baseUrl: coordinatorUrl })
+  const answer = yield* worker
+    .enrollment({ payload: signRequest(machine, "enrollment", {}) })
+    .pipe(maxBodySize, Effect.timeout(REQUEST_MS), Effect.result)
+  const enrolled = answer._tag === "Success" && answer.success.status === "enrolled"
+  if (
+    !enrolled ||
+    answer.success.record.machineKeyId !== machine.pair.keyId ||
+    !verifyObject(coordinatorPublicKey, answer.success.record)
+  )
+    throw new Error(
+      `${new URL(coordinatorUrl).host} does not answer as the node that this machine joined, or not at all. Compare the address with the node's owner, by phone or message. Nothing was changed.`,
+    )
+})

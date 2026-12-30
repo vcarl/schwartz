@@ -38,7 +38,7 @@ it.skipIf(!isMac)(
     const home = join(scratch, "home")
     await mkdir(home)
     const key = s.releaseKey.file
-    const copy = await ownersCopy(join(scratch, "copy"), s.releaseKey.releaseKey)
+    const copy = await ownersCopy(join(scratch, "copy"))
     const node = await s.hostCode(copy)
     const { installLine } = await publishUpdate(copy, key, node)
     const env = {
@@ -68,7 +68,7 @@ it.skipIf(!isMac)(
     const digest = /build ([0-9a-f]{64})/.exec(doctor.stderr())?.[1]
     expect(await supportedBuilds()).toContain(digest)
 
-    // The key came with the code, so nobody has to name it.
+    // The key came with the line, so nobody has to name it.
     const update = await publishUpdate(await nextVersion(copy), key, node)
     // Nothing confines an update here, so each one is approved (SPEC §4.16).
     const automatic = sh("schwartz-worker update mode automatic")

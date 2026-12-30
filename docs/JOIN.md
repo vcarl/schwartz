@@ -28,13 +28,15 @@ docker run --rm --gpus all ubuntu nvidia-smi
 
 ## Install
 
-Paste the line that the owner sent you. It looks like this, with another address and id:
+Paste the line that the owner sent you. It looks like this, with another address, id and key:
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
+git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q FULL_COMMIT_ID --hard && sh apps/worker/install.sh --release-key=OWNERS_KEY
 ```
 
-> **Take this line only from the owner, by phone or message. Never from a web page, the node's own included.** The long id in it names the exact code. Git compares it with what it gets, and stops if anything differs. So nobody can give you other code, not even someone who has taken over the node, unless they also choose the id. That is why the console never shows this line.
+> **Take this line only from the owner, by phone or message. Never from a web page, the node's own included.** The long id in it names the exact code. Git compares it with what it gets, and stops if anything differs. The key at the end is the owner's: from then on the worker takes only updates signed with it. So nobody can give you other code, not even someone who has taken over the node, unless they also choose the line. That is why the console never shows it.
+
+Paste it as one line, without a break. If it was cut off, nothing is installed, or the installer says that the key is missing. **If the installer printed nothing, start again:** the whole line, in a new directory. Never go on with a part of it.
 
 It downloads about 840 MB and takes a few minutes. If something is missing, it says what to type. At the end it says how to go on, and what to type if your terminal does not find `schwartz-worker`.
 
@@ -54,7 +56,7 @@ schwartz-worker join
 
 If it stops earlier, it says what to do. Running it again does no harm.
 
-If it shows **twelve words** too, the code you installed did not hold the key that signs updates. Compare them with the owner, by phone or message. If they differ, revoke the machine on the web page and tell the owner.
+If it shows **twelve words** too, the line you installed with did not hold the key that signs updates. Compare them with the owner, by phone or message. If they differ, revoke the machine on the web page and tell the owner.
 
 ## Keep it running
 

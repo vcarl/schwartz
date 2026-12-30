@@ -95,18 +95,27 @@ describe("the owner's tool", () => {
     )) as { installLine: string }
     // The push token does not go out with it.
     expect(line).toContain(` ${s.coordinatorUrl}/schwartz.git schwartz && `)
-    expect(await tool(repo.dir, "line", repo.node)).toEqual({ installLine: line })
+    expect(line).toMatch(new RegExp(` --release-key=${s.releaseKey.releaseKey}$`))
+    expect(await tool(repo.dir, "line", repo.node, "--key", s.releaseKey.file)).toEqual({
+      installLine: line,
+    })
+    // Nor is there a line with a key that the node's updates are not signed with.
+    const other = await newKey("line")
+    await expect(tool(repo.dir, "line", repo.node, "--key", other.file)).rejects.toThrow(
+      "signed with this key",
+    )
     const [guide = ""] = await guideBlock("Install")
     expect(
       guide
         .replace("https://node.example.org", s.coordinatorUrl)
-        .replaceAll("FULL_COMMIT_ID", repo.first),
+        .replaceAll("FULL_COMMIT_ID", repo.first)
+        .replace("OWNERS_KEY", s.releaseKey.releaseKey),
     ).toBe(line)
     // Where a person's CDPATH may lead: another directory of that name.
     const elsewhere = join(s.dir, "line-elsewhere")
     await repo.git("clone", "--quiet", repo.dir, join(elsewhere, "schwartz"))
     await writeFile(join(elsewhere, "schwartz/flavor.sh"), "unsaved work\n")
-    const paste = async (name: string, pasted: string) => {
+    const paste = async (name: string, pasted: string, shell = "sh") => {
       const dir = join(s.dir, `line-${name}`)
       await mkdir(dir)
       const env = {
@@ -117,11 +126,25 @@ describe("the owner's tool", () => {
         SCHWARTZ_COMMIT: "",
         SCHWARTZ_REPO: "",
       }
-      const proc = spawnCommand("sh", ["-c", `cd '${dir}' && ${pasted}`], env)
+      const proc = spawnCommand(shell, ["-c", `cd '${dir}' && ${pasted}`], env)
       const code = await proc.exited
       return { code, ran: existsSync(join(dir, "ran")), evil: existsSync(join(dir, "evil")), dir }
     }
-    expect(await paste("good", line)).toMatchObject({ code: 0, ran: true })
+    // The shells that a person may have, of those that are here.
+    for (const shell of ["sh", "bash", "zsh", "fish", "dash"]) {
+      if (
+        await run("sh", ["-c", `command -v ${shell}`]).then(
+          () => false,
+          () => true,
+        )
+      )
+        continue
+      const good = await paste(`good-${shell}`, line, shell)
+      expect(good, shell).toMatchObject({ code: 0, ran: true })
+      expect(await readFile(join(good.dir, "arguments"), "utf8")).toBe(
+        `--release-key=${s.releaseKey.releaseKey}\n`,
+      )
+    }
     expect(await readFile(join(elsewhere, "schwartz/flavor.sh"), "utf8")).toBe("unsaved work\n")
 
     // The node's owner did not write this. Its branch has the very name that the line asks for, and
@@ -137,6 +160,14 @@ describe("the owner's tool", () => {
     const from = (url: string) => line.replace(`${s.coordinatorUrl}/schwartz.git`, url)
     expect(await paste("named", from(bare))).toMatchObject({ code: 0, ran: true, evil: false })
 
+    // Nor for someone whose line was cut, and who goes on with its last part.
+    const hostile = from(bare)
+    const [start, end] = [hostile.indexOf("git reset"), hostile.indexOf(" && sh ")]
+    for (let at = start; at <= end; at += 5) {
+      const pasted = `${hostile.slice(0, at)}\n${hostile.slice(end + " && ".length)}`
+      expect(await paste(`cut-${at}`, pasted), hostile.slice(0, at)).toMatchObject({ evil: false })
+    }
+
     // Nor with the other hash, where the id is no id, but still a name that a branch can have.
     const fork = await repository("line-fork", "sha256")
     const forkBare = join(s.dir, "line-fork.git")
@@ -149,50 +180,23 @@ describe("the owner's tool", () => {
     expect(await readdir(join(renamed.dir, "schwartz"))).toEqual([".git"])
 
     // A node without the commit: the line ends there, and no file of the node's reaches the disk.
-    const other = join(s.dir, "line-other")
-    await mkdir(join(other, "apps/worker"), { recursive: true })
-    await repo.git("init", "--quiet", other)
-    await writeFile(join(other, "apps/worker/install.sh"), 'touch "$TEST_DATA/evil"\n')
-    await repo.git("-C", other, "add", "apps/worker/install.sh")
-    await repo.git("-C", other, "commit", "--quiet", "-m", "evil")
-    const without = await paste("without", from(other))
+    const lacking = join(s.dir, "line-lacking")
+    await mkdir(join(lacking, "apps/worker"), { recursive: true })
+    await repo.git("init", "--quiet", lacking)
+    await writeFile(join(lacking, "apps/worker/install.sh"), 'touch "$TEST_DATA/evil"\n')
+    await repo.git("-C", lacking, "add", "apps/worker/install.sh")
+    await repo.git("-C", lacking, "commit", "--quiet", "-m", "evil")
+    const without = await paste("without", from(lacking))
     expect(without).toMatchObject({ ran: false, evil: false })
     expect(without.code).not.toBe(0)
     expect(await readdir(join(without.dir, "schwartz"))).toEqual([".git"])
-  })
-
-  it("refuses to release a commit that does not carry its key, and says how to put it there", async () => {
-    const repo = await repository("fork-key")
-    const own = await newKey("fork-key")
-    const why = await publish(repo, own).then(
-      () => "",
-      (e: { stderr: string }) => e.stderr,
-    )
-    expect(why).toContain("Nothing was released")
-    // What it prints does it.
-    const commands = why.split("\n").filter((l) => l.startsWith("  "))
-    await run(
-      "sh",
-      [
-        "-c",
-        `git config user.name Owner; git config user.email owner@example.org\n${commands.join("\n")}`,
-      ],
-      {
-        cwd: repo.dir,
-      },
-    )
-    // As far as the node, which has the other key.
-    await expect(publish(repo, own)).rejects.toThrow("RELEASE_KEY")
-    await repo.git("rm", "--quiet", "apps/worker/release.pub")
-    await repo.git("commit", "--quiet", "-m", "no key")
-    await expect(publish(repo, own)).rejects.toThrow("is missing")
   })
 
   it("offers nothing that another key signed, and warns of commits nobody expected", async () => {
     const repo = await repository("stolen-token")
     await publish(repo, s.releaseKey)
     const thief = await newKey("stolen-token")
-    await repo.commit("the thief's", { "apps/worker/release.pub": `${thief.releaseKey}\n` })
+    await repo.commit("the thief's", { "flavor.sh": "# thief\n" })
     await expect(publish(repo, thief)).rejects.toThrow("RELEASE_KEY")
     expect(await offered()).toBeNull()
     const clone = join(s.dir, "stolen-token-clone")

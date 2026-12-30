@@ -92,11 +92,10 @@ const commit = async (dir: string, message: string, file: string) => {
   return dir
 }
 
-/** The owner's copy of this repository, with their release key in it (README, Worker updates). */
-export const ownersCopy = async (dir: string, releaseKey: string): Promise<string> => {
+/** The owner's copy of this repository (docs/NODE.md, Release to workers). */
+export const ownersCopy = async (dir: string): Promise<string> => {
   await run("git", ["clone", "--quiet", ROOT, dir])
-  await writeFile(join(dir, "apps/worker/release.pub"), `${releaseKey}\n`)
-  return commit(dir, "our release key", "apps/worker/release.pub")
+  return dir
 }
 
 /** One more commit there, which changes the worker's program but not what it does. */

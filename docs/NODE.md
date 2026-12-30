@@ -83,7 +83,7 @@ export S3_PUBLIC_ENDPOINT=https://s3.example.org
 export TRUSTED_PROXY=127.0.0.1
 ```
 
-Settle on `ORIGIN` before people sign up: passkeys are bound to its host name. If you signed up at `localhost`, use `invite --for <your handle>` to add a passkey for the new address.
+Settle on `ORIGIN` before people sign up: passkeys are bound to its host name. If you signed up at `localhost`, use `invite --for <your handle>` to add a passkey for the new address. To move later: [Change the node's address](#change-the-nodes-address).
 
 **On the internet,** [Caddy](https://caddyserver.com) gets the certificates and needs only this:
 
@@ -107,6 +107,28 @@ tailscale serve --bg --https=443 http://127.0.0.1:8080
 tailscale serve --bg --https=8443 http://127.0.0.1:9000
 ```
 
+## Change the node's address
+
+Another name, another proxy or another machine: the node stays the same as long as it keeps its key and its data, and no machine has to join again.
+
+1. Make the new names lead to the proxy, for the console and for the store, and leave the old ones working for now.
+2. In `~/schwartz-node/settings`, put the new names in `ORIGIN` and `S3_PUBLIC_ENDPOINT`, and in `PUBLIC_URL` if you set it. Start `serve` again.
+3. Passkeys belong to a host name, so every account needs one for the new name, yours first. For each: `invite --for <handle>`, and send the link to its holder. It is full access to the account, for one hour.
+4. Send every operator this command, **by phone or message, never through the node**. Tell them to take a new address from nobody but you: whoever gives them another could show them models of their own and hide your updates.
+
+```sh
+schwartz-worker node https://node.example.org
+```
+
+It takes the new address only if the node there shows the enrollment that this machine got when it joined. The machine finishes its job, then goes on at the new address. A Linux machine whose `schwartz-worker` does not know the command needs [your line](#what-to-tell-operators) first, once.
+
+5. In your own copy: `git remote set-url node https://owner@node.example.org/schwartz.git`.
+6. When every machine has moved, stop serving the old names, but **keep the old domain registered**. Whoever gets it later could answer a machine that you forgot.
+
+**While both work,** machines at the old address get jobs, updates and answers as before, in any mix with those that moved. They fetch and upload at the new store address at once, since the node names it with each job. So if the new store is at a private address, those machines need `schwartz-worker network allow <address>` for it. The console works only at `ORIGIN`: at the old address nobody can sign in.
+
+**If the old address is gone already,** machines say in their log that the node does not answer, and wait. Nothing is lost but the jobs they had, which other machines get. The command above still works.
+
 ## Release to workers
 
 Workers run what you **release**: a commit signed with a key that the node does not have. Pushing code changes no worker. Why it works this way, and what it protects against, is in [SPEC §4.16](SPEC.md#416-worker-updates).
@@ -129,7 +151,7 @@ git remote add node https://owner@node.example.org/schwartz.git
 node tools/update/src/main.ts keygen ~/schwartz-release.key
 ```
 
-The last line prints the public key, its twelve words, and three commands that put the key into the code, as `apps/worker/release.pub`. Run those in your copy, on the branch that you release from. Whoever installs a worker from a commit trusts the key in it, so a release without yours is refused. A fork has the key of the project it came from there, or none.
+The last line prints the public key and its twelve words. No key belongs in the repository, not even the public one: operators get it in the line that installs a worker.
 
 On the node, add `export RELEASE_KEY=<the public key>` to the settings and start `serve` again. Never paste the key itself into anything but your password manager, the console included. With 1Password, store the file under the title that the command below reads, and delete it:
 
@@ -157,9 +179,9 @@ It asks for the push token, pushes the commit to `main` if it is not there yet, 
 
 **In your copy, never pull from the node** or run what others may have pushed there. Whatever you fetch, from anywhere, compare its full commit id with one you learned elsewhere, or read what changed, before you run anything, `pnpm install` included.
 
-**To go back,** use `release node --key - <commit>`, if that commit holds your present key: every machine asks its operator first. To avoid that, `git revert` the change and release. To make machines retry an update that failed, release it again. To offer nothing, `git push node :refs/schwartz/release`.
+**To go back,** use `release node --key - <commit>`: every machine asks its operator first. To avoid that, `git revert` the change and release. To make machines retry an update that failed, release it again. To offer nothing, `git push node :refs/schwartz/release`.
 
-**A lost or stolen release key:** make another, put it into the code, set it as `RELEASE_KEY`, restart `serve`, release with it, and send every operator the new public key: `schwartz-worker update trust <key>`. If it was stolen, tell them at once.
+**A lost or stolen release key:** make another, set it as `RELEASE_KEY`, restart `serve`, release with it, and send every operator the new public key: `schwartz-worker update trust <key>`. If it was stolen, tell them at once.
 
 Anyone who can reach the node can clone its whole history: **push no commit that ever held a secret.** Tags are refused; use `git push --no-follow-tags node main` if you have set `push.followTags`. No push can rewrite `main`: to begin again with another history, stop `serve`, move `~/schwartz-node/repository.git` away and run `repository create` from a clone that has it.
 
@@ -167,15 +189,15 @@ Anyone who can reach the node can clone its whole history: **push no commit that
 
 Make an invite on the console's Owner page, or with `invite --role operator`. It works once, for 7 days. Send it with a link to [JOIN.md](JOIN.md) ([more detail](JOIN-REFERENCE.md)).
 
-**Send one line with it, by phone or message, and never through the node:** the one that `release` prints. It installs the worker and names the exact commit, which holds your release key. Whoever names the commit chooses the code, so the console does not show the line. This prints it again, for the address that others use:
+**Send one line with it, by phone or message, and never through the node:** the one that `release` prints. It installs the worker, names the exact commit, and gives the machine your public release key. Whoever writes the line chooses the code and who may update it, so the console does not show it. Send it as code or as a file if you can: a chat program may break it in two, and then it does not install. This prints it again, for the address that others use:
 
 ```sh
-node tools/update/src/main.ts line https://node.example.org/schwartz.git
+op document get "schwartz release key" | node tools/update/src/main.ts line https://node.example.org/schwartz.git --key -
 ```
 
 If you can only say it, read out the first 20 characters of the commit id ([how](JOIN-REFERENCE.md#the-owners-line)). There is no line before your first release.
 
-Operators whose machine was installed before the key was in the code need the public key from you, by the same way, for `schwartz-worker update trust <key>`.
+Operators whose machine was installed without the key in the line need the public key from you, by the same way, for `schwartz-worker update trust <key>`.
 
 Also tell them what they take on: you choose which model files their machine loads and write the next version of its program. [TRUST.md](TRUST.md) says what that means.
 

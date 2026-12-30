@@ -70,6 +70,7 @@ case "$1 $2" in
       *'main.ts bundle '*) cat "$FAKE/bundle" ;;
       *'main.ts run --trial') ! fails trial ;;
       *'main.ts enroll '*) ! fails enroll ;;
+      *'main.ts node '*) ! fails node ;;
       *'main.ts '*) case "$*" in *--interactive*) cat >> "$FAKE/typed" ;; esac ;;
     esac ;;
 esac
@@ -84,7 +85,6 @@ const machine = async () => {
     await mkdir(each, { recursive: true })
   for (const file of ["install.sh", "launcher.sh", "Dockerfile", "host", "image/runtimes.txt"])
     await copyFile(join(WORKER, file), join(root, "apps/worker", file))
-  await writeFile(join(root, "apps/worker/release.pub"), `${key}\n`)
   const programs = {
     docker: DOCKER,
     uname: `#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n`,
@@ -127,7 +127,10 @@ const machine = async () => {
       )
     ).stdout.trim()
   const install = (more: NodeJS.ProcessEnv = {}) =>
-    start("/bin/sh", [join(root, "apps/worker/install.sh")], { SCHWARTZ_COMMIT: first, ...more })
+    start("/bin/sh", [join(root, "apps/worker/install.sh"), `--release-key=${key}`], {
+      SCHWARTZ_COMMIT: first,
+      ...more,
+    })
   const commit = async (files: Readonly<Record<string, string | null>>) => {
     for (const [file, text] of Object.entries(files)) {
       await mkdir(join(code, file, ".."), { recursive: true })
@@ -747,6 +750,84 @@ Local:
       expect((await lastRules(it))?.at(-4)).toBe("all")
     },
   )
+
+  describe("a node that moves (SPEC §4.3)", () => {
+    const joinedAt = async (address: string) => {
+      const it = await installed()
+      await it.set("dns-node.example.org", `${address} STREAM\n`)
+      expect((await it.worker("enroll", ...enroll)).code).toBe(0)
+      await it.worker("network", "allow", "192.168.1.20")
+      await it.forget()
+      return it
+    }
+
+    it("is asked at its new address, which takes the place of the old one", async () => {
+      const it = await joinedAt("100.64.0.9")
+      await it.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      const moved = await it.worker("node", "https://new.example.org/")
+      expect(moved.code, moved.out).toBe(0)
+      expect(await it.state("node")).toBe(`https://new.example.org ${key}`)
+      expect(await it.state("network")).toBe("10.0.0.7\n192.168.1.20")
+      const [asked, restart] = await it.programs()
+      // By the program that was installed by hand, through a guard for this address alone.
+      expect(asked?.slice(-2)).toEqual(["node", "https://new.example.org"])
+      expect(after(asked, "--network")).toEqual(["container:schwartz-worker-joining"])
+      expect(asked).toContain("schwartz-worker")
+      expect((await lastRules(it))?.slice(-4, -2)).toEqual(["only", "10.0.0.7"])
+      expect(restart?.at(-2)).toBe("restart")
+      expect((await it.worker("node")).out).toContain("https://new.example.org")
+    })
+
+    it("no longer reaches the old address, wherever the old name leads by then", async () => {
+      // The same name at another address, as after a move at home.
+      const same = await joinedAt("100.64.0.9")
+      await same.set("dns-node.example.org", "10.0.0.7 STREAM\n")
+      expect((await same.worker("node", "https://node.example.org:8443")).code).toBe(0)
+      expect(await same.state("network")).toBe("10.0.0.7\n192.168.1.20")
+      // And again, once the old name is gone.
+      await same.unset("dns-node.example.org")
+      await same.set("dns-new.example.org", "10.0.0.8 STREAM\n")
+      expect((await same.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await same.state("network")).toBe("10.0.0.8\n192.168.1.20")
+
+      // Whoever has the old name cannot take away what the operator allowed.
+      const lured = await joinedAt("100.64.0.9")
+      await lured.set("dns-node.example.org", "192.168.1.20 STREAM\n")
+      await lured.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      expect((await lured.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await lured.state("network")).toBe("10.0.0.7\n192.168.1.20")
+
+      // Nor does joining another node leave it open. What the operator allowed before stays theirs.
+      await lured.set("dns-node.example.org", "192.168.1.20 STREAM\n")
+      expect((await lured.worker("enroll", ...enroll)).code).toBe(0)
+      expect(await lured.state("network")).toBe("192.168.1.20")
+      await lured.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      expect((await lured.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await lured.state("network")).toBe("10.0.0.7\n192.168.1.20")
+    })
+
+    it("changes nothing if the node does not answer there", async () => {
+      const it = await joinedAt("100.64.0.9")
+      await it.set("dns-new.example.org", "10.0.0.7 STREAM\n")
+      await it.set("fail-node")
+      expect((await it.worker("node", "https://new.example.org")).code).toBe(1)
+      for (const odd of ["https://x.example.org $(id)", "https://x.example.org;id"])
+        expect((await it.worker("node", odd)).code).toBe(1)
+      expect(await it.state("node")).toBe(`https://node.example.org:8443 ${key}`)
+      expect(await it.state("network")).toBe("100.64.0.9\n192.168.1.20")
+      expect((await it.programs()).filter((c) => c.includes("restart"))).toEqual([])
+    })
+
+    it("keeps an address that the old and the new name share, and needs none on the internet", async () => {
+      const same = await joinedAt("100.64.0.9")
+      await same.set("dns-new.example.org", "100.64.0.9 STREAM\n")
+      expect((await same.worker("node", "https://new.example.org")).code).toBe(0)
+      expect(await same.state("network")).toBe("100.64.0.9\n192.168.1.20")
+      await same.set("dns-public.example.org", "93.184.216.34 STREAM\n")
+      expect((await same.worker("node", "https://public.example.org")).code).toBe(0)
+      expect(await same.state("network")).toBe("192.168.1.20")
+    })
+  })
 
   it("lets the node through under an update too, as the installed image enrolls", async () => {
     const it = await installed()

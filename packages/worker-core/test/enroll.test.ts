@@ -15,6 +15,7 @@ import {
 import { Effect } from "effect"
 import { expect, it } from "vitest"
 import {
+  confirmNode,
   enroll,
   HardwareChanged,
   loadMachine,
@@ -178,4 +179,45 @@ it("gives a machine with other hardware a new key and keeps the old one aside (S
   retireKey(home)
   expect(loadMachine(home, publicKey, true, "cpu").workerId).not.toBe(first.workerId)
   expect(readdirSync(home)).toContain(`machine-key.${first.workerId}.old.pem`)
+})
+
+it("takes another address only from the node that enrolled this machine (SPEC §4.3)", async () => {
+  const confirm = ({ stub }: ReturnType<typeof setUp>) =>
+    Effect.runPromise(
+      confirmNode(
+        stub.config.machine,
+        stub.config.coordinatorUrl,
+        stub.config.coordinatorPublicKey,
+      ).pipe(
+        Effect.provide(stub.client),
+        Effect.as("the node"),
+        Effect.catchDefect((e) => Effect.succeed(String(e))),
+      ),
+    )
+  const real = setUp()
+  // It does not know the machine yet.
+  expect(await confirm(real)).toContain("Nothing was changed")
+  await real.go()
+  expect(await confirm(real)).toBe("the node")
+  const impostor = setUp({ signWith: generateKeyPair() })
+  await impostor.go()
+  expect(await confirm(impostor)).toContain("Nothing was changed")
+  // The right key, but the record of another machine.
+  const { stub } = setUp()
+  const other = setUp({ signWith: stub.coordinator })
+  await other.go()
+  const { machine } = other.stub.config
+  const swapped = await Effect.runPromise(
+    confirmNode(
+      { ...stub.config.machine, pair: generateKeyPair() },
+      other.stub.config.coordinatorUrl,
+      stub.config.coordinatorPublicKey,
+    ).pipe(
+      Effect.provide(other.stub.client),
+      Effect.as("the node"),
+      Effect.catchDefect((e) => Effect.succeed(String(e))),
+    ),
+  )
+  expect(machine.workerId).not.toBe(stub.config.machine.workerId)
+  expect(swapped).toContain("Nothing was changed")
 })

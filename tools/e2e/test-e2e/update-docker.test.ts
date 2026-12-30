@@ -167,9 +167,19 @@ const tag = ({ id }: { id: string }) => `${NAME}:${id.slice(0, 12)}`
 
 /** By hand, from the owner's copy as it is now. */
 const install = async () => {
-  const { code, stderr } = await finished(
-    spawnCommand("sh", [join(repo, "apps/worker/install.sh")], env),
-  )
+  const once = () =>
+    finished(
+      spawnCommand(
+        "sh",
+        [join(repo, "apps/worker/install.sh"), `--release-key=${s.releaseKey.releaseKey}`],
+        env,
+      ),
+    )
+  let { code, stderr } = await once()
+  // Docker's old builder, which a Mac uses with a HOME of its own, loses its layers when other images are
+  // deleted meanwhile, as join-linux does at its end.
+  if (code !== 0 && /snapshot \w+ does not exist|lease does not exist/.test(stderr))
+    ({ code, stderr } = await once())
   expect(code, stderr).toBe(0)
   // What the console's command would bring. Every version's image is made from this one, and has it too.
   const context = join(s.dir, "node-address")
@@ -194,7 +204,7 @@ beforeAll(async () => {
   for (const [name, text] of Object.entries({ docker: ENGINE, uname: UNAME }))
     await writeFile(join(dir, "bin", name), text, { mode: 0o755 })
 
-  repo = await ownersCopy(join(s.dir, "code"), s.releaseKey.releaseKey)
+  repo = await ownersCopy(join(s.dir, "code"))
   // The label gets the name too: uninstalling a worker on this machine deletes all that has the real one.
   const dockerfile = await readFile(join(ROOT, "apps/worker/Dockerfile"), "utf8")
   const renamed = dockerfile.replace("\nLABEL schwartz-worker=", `\nLABEL ${NAME}=`)

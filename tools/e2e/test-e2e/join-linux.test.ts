@@ -6,12 +6,13 @@
  * The code comes from the node, and so does an update, which is built and tried for real.
  */
 import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { createServer, request } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { digestBytes, digestOf } from "@schwartz/contracts"
 import { fakeJobFile } from "@schwartz/contracts/fixtures"
 import { installStandIn, standInGguf } from "@schwartz/worker-core/testing"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest"
 import {
   addMachine,
   launch,
@@ -139,7 +140,7 @@ describe("Linux on CPU", () => {
     closeScenario = started.close
     const s = scenario
     const releaseKey = s.releaseKey.file
-    const copy = await ownersCopy(join(scratch, "copy"), s.releaseKey.releaseKey)
+    const copy = await ownersCopy(join(scratch, "copy"))
     const pushTo = await s.hostCode(copy)
     const { commit, installLine } = await publishUpdate(copy, releaseKey, pushTo)
 
@@ -165,6 +166,7 @@ describe("Linux on CPU", () => {
     const install = example
       .replace("https://node.example.org", node)
       .replaceAll("FULL_COMMIT_ID", commit)
+      .replace("OWNERS_KEY", s.releaseKey.releaseKey)
     // The tool prints what the guide shows. It knows only the address that the owner pushes to.
     expect(installLine.replace(s.coordinatorUrl, node)).toBe(install)
     const installed = await ok(await logged("Install", install, inMachine(install, false)))
@@ -241,7 +243,7 @@ describe("Linux on CPU", () => {
     expect(proc.stderr()).toContain(
       `The node is at ${await containerHostIp()}, in your own network`,
     )
-    // The code held the key.
+    // The line held the key.
     expect(proc.stderr()).not.toContain("twelve words")
     const workerId = (await workerRows(s))[0]?.id ?? ""
 
@@ -296,6 +298,45 @@ describe("Linux on CPU", () => {
     )
     expect((await workerRows(s)).map((w) => w.id)).toEqual([workerId])
     expect((await tickets(s)).map((t) => t.workerId)).toEqual([workerId, workerId])
+
+    // The node gets another address. One where something else answers changes nothing.
+    let through = 0
+    const moved = createServer((req, res) => {
+      through++
+      const upstream = request(
+        {
+          ...{ host: "127.0.0.1", port: new URL(s.origin).port, path: req.url ?? "/" },
+          ...{ method: req.method ?? "GET", headers: req.headers },
+        },
+        (answer) => {
+          res.writeHead(answer.statusCode ?? 502, answer.headers)
+          answer.pipe(res)
+        },
+      ).on("error", () => res.destroy())
+      req.pipe(upstream)
+    })
+    await new Promise<void>((r) => moved.listen(0, "0.0.0.0", r))
+    onTestFinished(() => {
+      moved.closeAllConnections()
+      moved.close()
+    })
+    const ip = await containerHostIp()
+    const kept =
+      "cat ~/.local/share/schwartz-worker/update/node ~/.local/share/schwartz-worker/update/network"
+    const before = (await ok(inMachine(kept))).stdout()
+    const wrong = inMachine(`schwartz-worker node https://${ip}:${https.port}`)
+    expect(await wrong.exited).not.toBe(0)
+    expect(wrong.stderr()).toContain("Nothing was changed")
+    expect((await ok(inMachine(kept))).stdout()).toBe(before)
+    const { port } = moved.address() as { port: number }
+    const move = `schwartz-worker node http://${ip}:${port}`
+    await ok(await logged("The node moves", move, inMachine(move)))
+    expect((await ok(inMachine(kept))).stdout()).toBe(before.replace(node, `http://${ip}:${port}`))
+    // The running worker ends, and goes on at the new address when the service manager starts it.
+    expect(await worker.exited, worker.stderr()).toBe(75)
+    worker = serve()
+    const polls = through
+    await waitFor("polls at the new address", async () => through > polls + 2)
 
     // An update, read and approved on the machine. The worker ends, and the service manager starts
     // the command again, which builds the update, tries it and becomes it.

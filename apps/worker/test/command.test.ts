@@ -5,7 +5,17 @@
  */
 import { execFile, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import {
+  appendFile,
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -72,7 +82,8 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
     })
   return {
     ...{ dir, home, bin, root, command, sh },
-    install: (env: NodeJS.ProcessEnv = {}) => sh(`sh '${root}/apps/worker/install.sh'`, "", env),
+    install: (args = "", env: NodeJS.ProcessEnv = {}) =>
+      sh(`sh '${root}/apps/worker/install.sh' ${args}`, "", env),
     worker: (args: string, input = "") => sh(`'${command}' ${args}`, input),
     pin: () => readFile(join(home, ".local/share/schwartz-worker/update/key"), "utf8"),
     calls: () => readFile(log, "utf8"),
@@ -83,41 +94,88 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
 const docker = { docker: "[ -t 0 ] || cat > /dev/null" }
 
 describe("install.sh", () => {
-  it("pins the key in the code once: not over another, and not as an update", async () => {
+  const keyed = `--release-key=${key}`
+
+  it("pins the key of the owner's line once: not over another, and not as an update", async () => {
     const it = await machine("Linux", docker)
-    const file = join(it.root, "apps/worker/release.pub")
-    await writeFile(file, `${key}\n`)
-    const update = await it.install({ SCHWARTZ_COMMAND: join(it.dir, "new"), SCHWARTZ_UPDATE: "a" })
+    const update = await it.install(keyed, {
+      SCHWARTZ_COMMAND: join(it.dir, "new"),
+      SCHWARTZ_UPDATE: "a",
+    })
     // On Linux no update installs itself any more (SPEC §5.8).
     expect(update.code).toBe(1)
     expect(update.out).toContain("installed by hand")
     expect(await readdir(it.dir)).not.toContain("new")
     await expect(it.pin()).rejects.toThrow()
 
-    const first = await it.install()
+    const first = await it.install(keyed)
     expect(first.code, first.out).toBe(0)
+    expect(first.out).not.toContain("twelve words")
     expect(await it.pin()).toBe(`${key}\n`)
     const other = generateKeyPair().publicKey
-    await writeFile(file, `${other}\n`)
-    const second = await it.install()
+    const second = await it.install(`--release-key=${other}`)
     expect(await it.pin()).toBe(`${key}\n`)
     // Nobody knows yet which of the two is wrong, so it hands out no command, and no next step.
     expect(second.code).toBe(1)
     for (const both of [key, other]) expect(second.out).toContain(both)
     expect(second.out).toMatch(/by phone or message/)
     expect(second.out).not.toMatch(/update trust|Next:|To run this version/)
-
-    await writeFile(file, "not a key\n")
-    expect((await it.install()).code).toBe(1)
+    // Without one, as after an update by hand, the pin stays and nothing is asked.
+    const third = await it.install()
+    expect(third.code, third.out).toBe(0)
+    expect(third.out).not.toContain("twelve words")
+    expect(await it.pin()).toBe(`${key}\n`)
   })
 
-  it("installs without a key in the code, and pins none", async () => {
+  it.each([
+    ["ends before the key", "--release-key="],
+    ["is cut in the option", "--release-k"],
+    ["is cut in the key", keyed.slice(0, 60)],
+    ["lacks the key's last letter", keyed.slice(0, -1)],
+    ["has one letter more", `${keyed}A`],
+    ["has a full stop after it", `${keyed}.`],
+    ["is broken by a space", `${keyed.slice(0, 60)} ${keyed.slice(60)}`],
+    ["has another kind of key", `--release-key=${"A".repeat(122)}`],
+    ["has its hyphens made into a dash", keyed.replace("--", "\u2014")],
+    ["names the key without the option", key],
+    ["names two keys", `${keyed} ${keyed}`],
+  ])("installs nothing with a line that %s", async (_how, args) => {
+    const it = await machine("Linux", docker)
+    const { code, out } = await it.install(args)
+    expect(code).toBe(1)
+    expect(out).toMatch(/line.*not complete|not complete.*line/)
+    expect(await it.calls()).toBe("")
+    expect(existsSync(it.command)).toBe(false)
+    await expect(it.pin()).rejects.toThrow()
+  })
+
+  it("refuses a list of builds with a line that it does not know", async () => {
+    const it = await machine("Linux", docker)
+    await appendFile(join(it.root, "apps/worker/image/runtimes.txt"), "[exited with code 0]\n")
+    const { code, out } = await it.install(keyed)
+    expect(code).toBe(1)
+    expect(out).toContain("[exited with code 0]")
+    expect(await it.calls()).toBe("")
+  })
+
+  it("takes a build's name beside the key", async () => {
+    const it = await machine("Linux", docker)
+    for (const args of [`cpu-arm64 ${keyed}`, `${keyed} cpu-arm64`]) {
+      const { code, out } = await it.install(args)
+      expect(code, out).toBe(0)
+      expect(out).toContain("(cpu-arm64)")
+    }
+    expect(await it.pin()).toBe(`${key}\n`)
+  })
+
+  it("installs without a key, pins none, and says so", async () => {
     const it = await machine("Linux", docker)
     const done = await it.install()
     expect(done.code, done.out).toBe(0)
     await expect(it.pin()).rejects.toThrow()
     // Not on the PATH yet: what it says to type next works all the same.
     expect(done.out).toContain(`${it.command} join`)
+    expect(done.out).toContain("twelve words")
   })
 
   it.each([
@@ -146,11 +204,11 @@ describe("install.sh", () => {
     ],
   ])("says what to type when %s", async (_what, programs, advice) => {
     const it = await machine("Linux", programs as Record<string, string>)
-    const { code, out } = await it.install()
+    const { code, out } = await it.install(keyed)
     expect(code).toBe(1)
     expect(out).toContain(advice)
     // And how to go on, as the line that got here would stop at the directory it made.
-    expect(out).toContain(`sh '${it.root}/apps/worker/install.sh'`)
+    expect(out).toContain(`sh '${it.root}/apps/worker/install.sh' ${keyed}\n`)
     expect(existsSync(it.command)).toBe(false)
   })
 })
@@ -271,10 +329,9 @@ describe("schwartz-worker join", () => {
     }
   })
 
-  it("refuses a command that names another key than the code", async () => {
+  it("refuses a command that names another key than the owner's line", async () => {
     const it = await machine("Linux", docker)
-    await writeFile(join(it.root, "apps/worker/release.pub"), `${key}\n`)
-    await it.install()
+    await it.install(`--release-key=${key}`)
     const other = `${COMMAND} --release-key=${generateKeyPair().publicKey}`
     for (const { code, out } of [
       await it.worker("join", `${other}\n`),
@@ -373,8 +430,7 @@ describe("schwartz-worker uninstall", () => {
   }
   const installed = async () => {
     const it = await machine("Linux", images)
-    await writeFile(join(it.root, "apps/worker/release.pub"), `${key}\n`)
-    await it.install()
+    await it.install(`--release-key=${key}`)
     await it.worker("service install")
     const data = join(it.home, ".local/share/schwartz-worker")
     await mkdir(join(data, "versions/abc/src"), { recursive: true })
