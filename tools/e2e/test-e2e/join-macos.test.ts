@@ -33,7 +33,7 @@ afterAll(async () => {
 })
 
 it.skipIf(!isMac)(
-  "installs with a temporary HOME, doctor runs, and the node's update installs itself",
+  "installs with a temporary HOME, doctor runs, and an approved update is installed",
   async () => {
     const home = join(scratch, "home")
     await mkdir(home)
@@ -69,8 +69,13 @@ it.skipIf(!isMac)(
     expect(await supportedBuilds()).toContain(digest)
 
     // The key came with the code, so nobody has to name it.
-    await ok("schwartz-worker update mode automatic")
     const update = await publishUpdate(await nextVersion(copy), key, node)
+    // Nothing confines an update here, so each one is approved (SPEC §4.16).
+    const automatic = sh("schwartz-worker update mode automatic")
+    expect(await automatic.exited).toBe(1)
+    expect(automatic.stderr()).toContain("A Mac has no automatic mode")
+    await ok("schwartz-worker update show")
+    await ok(`schwartz-worker update approve ${update.id.slice(0, 12)}`)
     // As launchd starts it: by its path, with little on the PATH.
     const start = () =>
       sh(`exec '${home}/.local/bin/schwartz-worker' run`, { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" })
