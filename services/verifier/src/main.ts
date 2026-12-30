@@ -2,7 +2,7 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { ArtifactStore } from "@schwartz/artifact-store"
 import { layerDatabase } from "@schwartz/db-schema"
-import { removeLeftovers } from "@schwartz/scorers"
+import { pullSandboxImage, removeLeftovers, SandboxUnavailable } from "@schwartz/scorers"
 import { Duration, Effect, Layer } from "effect"
 import { drain } from "./grade.ts"
 
@@ -21,6 +21,26 @@ const cleanup = removeLeftovers.pipe(
   ),
 )
 
+// Until it is there, results that need the sandbox are set aside (SPEC §5.2 boundary 3).
+const fetchImage = (pull: typeof pullSandboxImage) =>
+  pull.pipe(
+    Effect.catch((e) =>
+      Effect.sync(() =>
+        process.stderr.write(
+          `the sandbox's image could not be fetched, so answers that are code wait: ${e.reason}\n`,
+        ),
+      ),
+    ),
+  )
+
+// `--once` waits for the image, but not for a pull that never ends.
+const limitedPull = pullSandboxImage.pipe(
+  Effect.timeoutOrElse({
+    duration: "10 minutes",
+    orElse: () => Effect.fail(new SandboxUnavailable({ reason: "no end after 10 minutes" })),
+  }),
+)
+
 const once = drain(new Map(), Number.POSITIVE_INFINITY).pipe(
   Effect.tap(({ graded, failed }) =>
     Effect.sync(() => {
@@ -32,6 +52,12 @@ const once = drain(new Map(), Number.POSITIVE_INFINITY).pipe(
 
 // A database or store outage is logged and retried with backoff (1 s up to 30 s); the process stays up.
 const forever = Effect.gen(function* () {
+  // Beside the grading. Again and again, as someone may clean up Docker's images meanwhile.
+  yield* fetchImage(pullSandboxImage).pipe(
+    Effect.andThen(Effect.sleep(RETRY_MS)),
+    Effect.forever,
+    Effect.forkChild,
+  )
   const failures = new Map<string, number>()
   const worked = new Map<string, number>()
   let backoff = 1
@@ -48,7 +74,11 @@ const forever = Effect.gen(function* () {
   }
 })
 
-const program = cleanup.pipe(Effect.andThen(flags.includes("--once") ? once : forever))
+const program = cleanup.pipe(
+  Effect.andThen(
+    flags.includes("--once") ? fetchImage(limitedPull).pipe(Effect.andThen(once)) : forever,
+  ),
+)
 
 program.pipe(
   Effect.provide(Layer.mergeAll(layerDatabase, ArtifactStore.layer)),

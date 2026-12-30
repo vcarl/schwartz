@@ -34,6 +34,26 @@ jobs:
       - name: Typecheck and test
         run: pnpm exec nx run-many -t typecheck test --output-style=static
 
+  # `pnpm e2e` in two jobs, so that neither waits for the other: the tests of each package here,
+  # those of the whole system below.
+  e2e-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The coordinator's tests make a node's repository from this one.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: docker compose up -d --wait
+      - run: pnpm exec nx run-many -t e2e --exclude=@schwartz/tool-e2e --parallel=1 --output-style=static
+
   e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -53,17 +73,25 @@ jobs:
       # the tests record videos, traces, screenshots and a transcript there. See tools/e2e/src/review.ts.
       - run: echo "REVIEW_DIR=$RUNNER_TEMP/review" >> "$GITHUB_ENV"
       # The browser tests drive Chromium and record with its ffmpeg; CHROMIUM names an installed browser instead.
-      - run: pnpm --filter @schwartz/tool-e2e exec playwright-core install --with-deps chromium ffmpeg
-      # tools/e2e starts and removes its own compose stack; the database tests use the default one.
-      - run: docker compose up -d --wait
-      - run: pnpm e2e
+      - run: pnpm --filter @schwartz/tool-e2e exec playwright-core install --with-deps --only-shell chromium ffmpeg
+      # Playwright checks no digest of what it downloads. After an update of playwright-core, compare the
+      # browser with Google's own copy (storage.googleapis.com/chrome-for-testing-public), then put the
+      # digest that this step prints here.
+      - name: The browser is the one we know
+        env:
+          BROWSER: 8e5a0e7ee2e5d4ca32b81c64f4a68caef69828c206bea927406edbbbae39e019
+        run: |
+          cd ~/.cache/ms-playwright
+          found=$(find . -type f ! -path './.links/*' ! -name INSTALLATION_COMPLETE -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          echo "$found"
+          [ "$found" = "$BROWSER" ]
+      # It starts and removes its own compose stack.
+      - run: pnpm --filter @schwartz/tool-e2e run e2e
       - name: Demo, for the run summary
         if: always()
         continue-on-error: true
         run: pnpm demo
-      - name: Remove the stack
-        if: always()
-        run: docker compose down -v --remove-orphans
       # Uploads never decide whether the run passes. A single file with `archive: false` is stored
       # as it is, so an HTML page opens in the browser (a bare video would download); the rest is zipped.
       - name: Videos

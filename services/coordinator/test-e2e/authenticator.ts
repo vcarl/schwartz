@@ -86,9 +86,11 @@ export const newPasskey = (origin: string, { verifiesUser = true } = {}) => {
   }
 }
 
+let browsers = 0
 /** Each has an address of its own, which the server believes because it trusts this proxy. */
 export const newBrowser = (base: () => string, origin: () => string) => {
-  const address = `203.0.113.${1 + ((randomBytes(1)[0] ?? 0) % 250)}`
+  // Counted, not drawn: two with one address would share the limit on requests.
+  const address = `203.0.113.${1 + (browsers++ % 250)}`
   let cookie = ""
   /** Every body this browser was sent. */
   const seen: Array<string> = []

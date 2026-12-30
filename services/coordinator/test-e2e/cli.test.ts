@@ -127,6 +127,15 @@ it("runs a job from `job add` to a receipt, and tells the worker nothing it must
   expect(finalized).toMatchObject({ status: 200, body: { verdict: "accepted" } })
   expect(verifyObject(publicKey, finalized.body)).toBe(true)
   expect((await send(worker, "finalize", { envelope })).body).toEqual(finalized.body)
+  // On the wire, what the worker drops its work for (SPEC §4.6).
+  for (const [kind, fields] of [
+    ["heartbeat", { ticketDigest, progress: 0 }],
+    ["upload", { ticketDigest, resultDigest, size: bytes.length }],
+  ] as const)
+    expect(await send(worker, kind, fields), kind).toMatchObject({
+      status: 409,
+      body: { _tag: "TicketNotLive", reason: "ended" },
+    })
 
   const shown = await cli<{ state: string; attempts: number; receipts: Array<Receipt> }>(
     "job",
@@ -260,7 +269,10 @@ it("the log is one chain of public facts, and SIGTERM stops the server cleanly",
     "worker-enrolled",
     "key-revoked",
   ])
-  expect(JSON.stringify(log)).not.toContain("canary")
+  // Without the pairing words: they are random, and "canary" is one they can draw.
+  expect(
+    JSON.stringify(log, (key, value) => (key === "fingerprintWords" ? undefined : value)),
+  ).not.toContain("canary")
   const stopped = new Promise((resolve) => server?.once("exit", resolve))
   server?.kill("SIGTERM")
   expect(await stopped).toBe(130)

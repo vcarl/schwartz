@@ -1,5 +1,5 @@
 /** The llama.cpp runtime against the stand-in server; no model runs. */
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import {
   chmodSync,
   existsSync,
@@ -203,22 +203,29 @@ it("refuses weights that changed in the cache (SPEC §5.6)", async () => {
 
 it("stays warm between jobs, restarts for another spec, and survives a request that kills it", async () => {
   vi.stubEnv("STAND_IN_CRASH_ON", "boom")
-  // The stand-in's boot takes this long, so a load that did not boot is quicker.
-  vi.stubEnv("STAND_IN_BOOT_MS", "700")
-  const { layer, modelSpec } = await setUp()
+  const { layer, modelSpec, standIn } = await setUp()
   const other = { ...modelSpec, contextSize: 2048 }
   await Effect.runPromise(
     Effect.gen(function* () {
       const runtime = yield* Runtime
-      const timed = Effect.fnUntraced(function* (spec: ModelSpec) {
-        const at = performance.now()
-        yield* runtime.load(spec)
-        return performance.now() - at
-      })
+      /** The process ids of the server that runs after this load, and of its watchdog. */
+      const serverFor = (spec: ModelSpec) =>
+        runtime.load(spec).pipe(
+          Effect.map(() =>
+            execFileSync("ps", ["-axwwo", "pid=,command="], { encoding: "utf8" })
+              .split("\n")
+              .filter((line) => line.includes(standIn.env.RUNTIME_DIR) && line.includes("--port"))
+              .map((line) => line.trim().split(" ")[0])
+              .sort(),
+          ),
+        )
       const answer = (content: string) => runtime.complete(ask(modelSpec, content), 64)
-      expect(yield* timed(modelSpec)).toBeGreaterThan(700)
-      expect(yield* timed(modelSpec)).toBeLessThan(500)
-      expect(yield* timed(other)).toBeGreaterThan(700)
+      const first = yield* serverFor(modelSpec)
+      expect(first).toHaveLength(2)
+      expect(yield* serverFor(modelSpec)).toEqual(first)
+      const second = yield* serverFor(other)
+      expect(second).toHaveLength(2)
+      expect(second.filter((pid) => first.includes(pid))).toEqual([])
 
       const ok = yield* answer("[[think]]\nRepeat this word: plum")
       expect(ok).toMatchObject({
@@ -386,7 +393,12 @@ it("escalates from SIGTERM to SIGKILL when the scope closes (SPEC §5.6)", async
       Scope.provide(scope),
     ),
   )
-  await new Promise((r) => setTimeout(r, 400)) // until it has its SIGTERM handler
+  // It listens only after it has set its SIGTERM handler.
+  await expect
+    .poll(() => fetch(`http://127.0.0.1:${server.port}/health`).then((r) => r.ok), {
+      timeout: 20_000,
+    })
+    .toBe(true)
   expect(running(server.pid)).toBe(true)
   const at = performance.now()
   await Effect.runPromise(Scope.close(scope, Exit.void))
