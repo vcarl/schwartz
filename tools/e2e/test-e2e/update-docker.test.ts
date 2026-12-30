@@ -9,7 +9,7 @@ import { existsSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { workerIdOf } from "@schwartz/contracts"
+import { digestBytes, workerIdOf } from "@schwartz/contracts"
 import { afterAll, beforeAll, expect, it } from "vitest"
 import {
   containerHostIp,
@@ -20,7 +20,13 @@ import {
   startScenario,
   waitFor,
 } from "../src/harness.ts"
-import { docker, ownersCopy, publishUpdate, writeContext } from "../src/join-guide.ts"
+import {
+  docker,
+  ownersCopy,
+  publishUpdate,
+  serveOverHttps,
+  writeContext,
+} from "../src/join-guide.ts"
 import { jobState, updateStatus } from "../src/queries.ts"
 
 const run = promisify(execFile)
@@ -71,6 +77,9 @@ let pushTo: string
 let first: string
 let env: NodeJS.ProcessEnv
 let hostIp: string
+/** Where a llama.cpp build of ours comes from. */
+const archives: Record<string, Uint8Array> = {}
+let https: Awaited<ReturnType<typeof serveOverHttps>>
 let workerId: string
 let service: { stop: () => Promise<void>; log: () => string } | undefined
 
@@ -165,7 +174,11 @@ const install = async () => {
   // What the console's command would bring. Every version's image is made from this one, and has it too.
   const context = join(s.dir, "node-address")
   await writeContext(context, {
-    Dockerfile: `FROM ${NAME}\nENV COORDINATOR_URL=http://${hostIp}:${new URL(s.origin).port} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}\n`,
+    Dockerfile: `FROM ${NAME}
+COPY cert.pem /ca.pem
+ENV NODE_EXTRA_CA_CERTS=/ca.pem COORDINATOR_URL=http://${hostIp}:${new URL(s.origin).port} COORDINATOR_PUBLIC_KEY=${s.coordinatorPublicKey}
+`,
+    "cert.pem": await readFile(https.certFile),
   })
   await docker("build", "--quiet", "--tag", NAME, context)
 }
@@ -191,6 +204,7 @@ beforeAll(async () => {
   pushTo = await s.hostCode(repo)
 
   hostIp = await containerHostIp()
+  https = await serveOverHttps(join(s.dir, "tls"), hostIp, archives)
   env = {
     ...process.env,
     HOME: join(dir, "home"),
@@ -224,6 +238,7 @@ afterAll(async () => {
   for (const id of new Set(await quiet("image", "ls", "-q", "--filter", `label=${NAME}`)))
     await quiet("image", "rm", "-f", id)
   await quiet("network", "rm", NAME)
+  https?.server.close()
   await close?.()
 }, 120_000)
 
@@ -380,6 +395,42 @@ it("comes back though the trial filled the disk (SPEC §5.8)", async () => {
   }
 })
 
+it("fetches another llama.cpp build that an update names, if it has the digest (SPEC §5.8)", async () => {
+  delete env["TRIAL_SECONDS"]
+  await service?.stop()
+  service = startService()
+  const dir = join(s.dir, "another-build")
+  await writeContext(join(dir, "llama-new"), { "llama-server": "another build\n" })
+  const file = join(dir, "build.tar.gz")
+  await run("tar", ["-czf", file, "-C", dir, "llama-new"])
+  const archive = await readFile(file)
+  archives["/build.tar.gz"] = archive
+  const names = async (what: string, digest: string) => {
+    await commit(what, {
+      [MAIN]: await program(`// ${what}\n`),
+      "apps/worker/image/runtimes.txt": `base https://${hostIp}:${https.port}\ncpu-${process.arch} build.tar.gz ${digest}\n`,
+    })
+    const update = await release()
+    await command("update", "show")
+    await command("update", "approve", update.id.slice(0, 12))
+    return update
+  }
+  const has = async (path: string) =>
+    docker("exec", await running(), "sh", "-c", `cat ${path}/llama-server | head -c 13`)
+
+  await names("a wrong digest", "0".repeat(64))
+  await reaches("failed", first)
+  expect(service.log()).toContain("expected 0000")
+  expect(service.log()).toContain("could not be built")
+
+  const update = await names("the right digest", digestBytes(archive))
+  await reaches("current", update.commit)
+  expect(await has("/version/runtime")).toBe("another build")
+  // The one that was installed by hand is as it was.
+  expect(await has("/opt/runtime")).not.toBe("another build")
+  await works("with-another-build")
+}, 400_000)
+
 it("removes what older versions and builds left behind, and nothing else (SPEC §5.8)", async () => {
   delete env["TRIAL_SECONDS"]
   const script = await readFile(join(env["HOME"] ?? "", ".local/bin/schwartz-worker"), "utf8")
@@ -440,7 +491,10 @@ it("keeps the machine, its key and its data when a new version is installed by h
   await service?.stop()
   const before = await data()
   // The Dockerfile of the last update was one that must not run.
-  await git("checkout", "--quiet", first, "--", "apps/worker/Dockerfile", "apps/worker/install.sh")
+  await git(
+    ...["checkout", "--quiet", first, "--", "apps/worker/Dockerfile", "apps/worker/install.sh"],
+    "apps/worker/image/runtimes.txt",
+  )
   await commit("by hand", { "docs/new.md": "by hand\n" })
   const now = await git("rev-parse", "HEAD")
   await install()
