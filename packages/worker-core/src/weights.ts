@@ -95,6 +95,7 @@ export const modelSpecPath = (home: string, digest: string) =>
 const sourcesPath = (home: string, digest: string) => join(home, "models", `${digest}.sources.json`)
 /** Where the node keeps inputs and results, as last seen: the origin only, for `doctor`. */
 export const storageHostPath = (home: string) => join(home, "storage-host")
+/** Another place for them raises the number in apps/worker/host (SPEC §5.8). */
 export const weightsPath = (home: string, digest: string) => join(home, "weights", digest)
 
 const SHARD = /-(\d{5})-of-(\d{5})\.gguf$/

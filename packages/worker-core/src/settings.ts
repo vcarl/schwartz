@@ -25,6 +25,10 @@ const Pairing = Schema.Struct({
   releaseKey: Schema.NullOr(PublicKey),
 })
 
+/**
+ * The program that was installed by hand reads this file as later versions write it, so another form of
+ * it raises the number in apps/worker/host (SPEC §5.8).
+ */
 const pathOf = (home: string) => join(home, "node.json")
 
 export const saveNode = (home: string, node: NodeAddress): void => {

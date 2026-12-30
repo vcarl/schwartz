@@ -17,6 +17,7 @@ import {
 } from "@schwartz/contracts"
 import { hardwareClassOf, probeHardware } from "./hardware.ts"
 
+// Another form of these files raises the number in apps/worker/host (SPEC §5.8).
 const KEY_FILE = "machine-key.pem"
 const HARDWARE_FILE = "hardware-id"
 const CLASS_FILE = "hardware-class"

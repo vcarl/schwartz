@@ -307,6 +307,7 @@ export const restoreHome = (home: string): void => {
   forgetHome(home)
 }
 
+// Another form of the mark raises the number in apps/worker/host (SPEC §5.8).
 const restartPath = (home: string) => join(home, "restart")
 
 /** Asks the running worker to end after its job, so that the command starts anew. */
