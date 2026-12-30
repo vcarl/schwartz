@@ -199,6 +199,11 @@ Each guarantee names its mechanism and states exactly what it proves and what it
   4. Both sides show the same **key fingerprint**: the first 60 bits of SHA-256 of the public key, rendered as six words. The console also shows the hardware summary and the network address the request came from.
   5. The operator confirms the words match with a passkey assertion. Only then is the worker enrolled and logged. A mismatch or a 10-minute lapse discards it.
 - Why this is safe: a stolen token lets an attacker submit their own key, but the operator sees the attacker's fingerprint, not their machine's, and does not confirm. A phisher cannot send the operator a code to approve, because approval only ever follows a token the operator generated.
+- **A node that moves** to another address keeps its key and its machines. `schwartz-worker node <address>` tells a machine, and changes nothing else.
+  - The program asks the new address what became of this machine's enrollment. It saves the address only if the answer is the enrollment record of this very machine, signed with the node's key that it has kept since it joined.
+  - The record is not made anew for each question. So whoever has it, or passes requests on to the node, can answer too. That gains no more than a place on the way: tickets are signed with the node's key, and updates with the owner's.
+  - A private address is reached and allowed as when a machine joins (§5.6). The old one is forbidden again, unless it is the same.
+  - The running worker finishes its job at the old address, then starts again at the new one.
 - **Re-enrollment** happens on hardware change, key loss or app reinstall. A worker whose probed hardware differs from its enrolled profile is refused tickets until re-enrolled.
 
 ### 4.4 App Attest with the runtime bundled into the signed app
@@ -517,7 +522,7 @@ After acceptance come rechecks, canaries and plausibility. Those outcomes update
   - It needs no `sudo` and does not touch the host's firewall.
   - The exceptions are kept on the host, beside the pinned key, as plain addresses, each with all of its ports. They never come from the worker's data.
   - If the node of the enrollment command is at a private address, that address becomes one, and `join` says so. The command looks the name up on the host, and lets the enrollment reach that one address and nothing else. Only if the machine is then enrolled does the address stay. Success there takes a certificate for the name and the node's signature, so a name that leads to the operator's router opens nothing.
-  - The image that was installed by hand does the enrolling, also after an update, since an update could lie about success. If the node moves to another address, or for a store at another private one, the worker says which address it was refused, and the operator allows it, with all of its ports, with `schwartz-worker network allow <address>`.
+  - The image that was installed by hand does the enrolling, also after an update, since an update could lie about success. For a store at another private address the worker says which address it was refused, and the operator allows it, with all of its ports, with `schwartz-worker network allow <address>`.
   - A name server at such an address, of those that the host or the container engine uses, can be asked for names on port 53, and nothing else.
   - The command makes sure from inside that network that a forbidden address is refused, before each start of a container that uses it. It does so as a user that no worker runs as. If the guard does not start or a rule does not hold, the worker does not start, and says why.
   - The worker does not outlive the guard: it runs in the guard's process namespace, so the kernel ends it with the guard, and the service starts both again.
