@@ -5,9 +5,9 @@ import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect, Exit } from "effect"
-import { afterAll, describe, expect, it, vi } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { DEFAULT_TIMEOUT_MS, MAX_TRIES, scoreCodeExec } from "../src/code-exec.ts"
-import { removeLeftovers, SANDBOX_IMAGE, score } from "../src/index.ts"
+import { pullSandboxImage, removeLeftovers, SANDBOX_IMAGE, score } from "../src/index.ts"
 
 const run = (code: string, test: string, timeoutMs = DEFAULT_TIMEOUT_MS) =>
   Effect.runPromise(scoreCodeExec(code, test, timeoutMs))
@@ -17,6 +17,7 @@ const leftovers = () =>
     .split("\n")
     .filter(Boolean)
 
+beforeAll(() => Effect.runPromise(pullSandboxImage), 600_000)
 afterAll(() => expect(leftovers()).toEqual([]))
 
 describe("code-exec in the sandbox", () => {

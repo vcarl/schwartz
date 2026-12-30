@@ -354,7 +354,7 @@ operator ──passkey──▶ operator console ──HTTP + 1 SSE──▶ coo
 
 1. **Worker → coordinator.** Everything a worker sends is hostile input: decoded with strict schemas, size-limited, checked against the ticket and registry. Workers have outbound HTTPS only; no inbound port.
 2. **Worker → artifact store.** Workers write only through presigned PUT URLs scoped to one object key under `incoming/`, issued per result. The coordinator reads the object at intake, checks the bytes it read and writes those same bytes to their content address, so a later overwrite of the upload changes nothing. Workers read inputs only through presigned GET URLs. A worker does not let a node steer it into its operator's network: it talks to the coordinator and to storage only over HTTPS, follows no redirect from storage, and refuses a storage or weights address that is private, loopback, link-local or in the shared range 100.64.0.0/10. The exceptions: a coordinator that is itself on such an address may name others of the same kind, and a coordinator on localhost may use plain HTTP. Nothing under `incoming/` is ever served.
-3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback. A grade is written only when the answer's code started, its whole output was received, and the container runtime confirms that it ended by itself or at one of the sandbox's own limits. A failure before the code starts is an outage: it is retried for as long as it lasts and never counts against the answer. A failure after that is retried, and becomes a `scorer_error` grade after 5 tries.
+3. **Model output → verifier.** Model output is untrusted code and text. Graders that execute code do so in a sandbox with no network, a time limit and no host mounts. There is no host fallback. A grade is written only when the answer's code started, its whole output was received, and the container runtime confirms that it ended by itself or at one of the sandbox's own limits. A failure before the code starts is an outage: it is retried for as long as it lasts and never counts against the answer. A failure after that is retried, and becomes a `scorer_error` grade after 5 tries. The verifier gets the sandbox's image itself. A verifier that keeps running does so beside its grading, when it starts and whenever the image is gone; `run --once` does so first, for at most 10 minutes. While the image is missing, results that need the sandbox wait as in any outage, and the others are graded.
 4. **Operator → console.** Passkey sessions; enrollment, revocation and account changes require a fresh user-verified assertion.
 5. **Coordinator → public.** The public sees only snapshots, the log and published standing, all of which are derivable from the log and artifact store. Postgres is never exposed. Usage records and supplier accounts are never public.
 6. **Owner → coordinator.** The owner is an operator with the `owner` role. Owner actions (adding model specs, releases, runtime builds, confirming revocations) are logged. Pushes to the repository take the push token, which the owner makes on the node's command line (§5.9).
@@ -403,7 +403,7 @@ After acceptance the verifier grades, selects for recheck, evaluates canaries an
 ### 5.6 Worker internals
 
 - **One job at a time.** A worker holds at most one lease, and one daemon at a time uses a worker home. A model spec whose files or template are not the ones it names is no longer advertised until its files change or the daemon restarts. After any other failure to load, it is advertised again after 10 minutes, doubling with each further failure up to a day. The daemon logs both. It keeps the runtime for the current model spec warm between jobs and restarts it only when the next ticket names another model spec or runtime build; another token limit is no reason to.
-- **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a watchdog process that stops the runtime when the daemon dies without running finalizers, however it dies. When the runtime crashes, times out or fails to give a usable answer during an execution, the worker restarts it, runs that execution again and records nothing; after three such failures in a row it releases the ticket with a reason naming the input and the failure, so only a request the runtime refuses (HTTP 4xx) becomes an execution error.
+- **Runtime supervision.** Every runtime process is acquired in a scope: health gate before first use, a load probe that sends one request before the first ticket input, SIGTERM then SIGKILL on release, and a watchdog process that stops the runtime when the daemon dies without running finalizers, however it dies. When the runtime crashes, times out or fails to give a usable answer during an execution, the worker restarts it, runs that execution again and records nothing; after three such failures in a row it releases the ticket with a reason naming the input and the failure, so only a request the runtime refuses (HTTP 4xx) becomes an execution error. A worker that is not told which runtime it has refuses to start: the installed command names it, and the fake runtime, whose answers are made up, runs only where a test asks for it.
 - **Template check.** At boot the worker renders the model spec's chat template through the runtime and compares its digest with `chatTemplateDigest`, the SHA-256 of the template without one trailing newline (Jinja ignores it, and runtimes differ on reporting it); a mismatch fails the ticket with a reason before any input runs.
 - **Container.** On Linux the worker's container has a read-only file system but for its volume and `/tmp`, no capabilities, and at most 2,048 processes and threads, which is Podman's own default. It has no memory limit: a model may take nearly all memory of its machine, files that are only mapped count toward a limit too, and an operator sets no cap (§5.4), so any number would stop a model that works.
 - **Request bytes.** The worker builds every request in one function, from the model spec, the input and the ticket's seed and token limit, and records `requestDigest` over the exact bytes sent. That function lives in `packages/contracts`, so the coordinator rebuilds the same request at intake and requires the same digest (intake check 6). The check catches a worker that builds requests wrongly; a dishonest worker can still report the right digest.
@@ -717,7 +717,6 @@ v1 has no sync engine, no client-side database and no optimistic replication. Pu
 apps/
   site/            public read-only site
   console/         operator and owner console
-  mac/             Swift Mac app; bundles worker + signed runtimes
   worker/          worker daemon entrypoint and Linux image
 services/
   coordinator/     HttpApi, queue, leases, intake, standing, log, git repository
@@ -728,10 +727,9 @@ packages/
   scorers/         scorers, rules version, golden corpus
   db-schema/       tables, migrations, row codecs
   artifact-store/  S3/R2 client and presigned URLs; used by services only
-content/
-  generators/      item generators
-  releases/        release candidates and frozen releases (input blobs in R2)
 ```
+
+Two places come with their code: `apps/mac` (the Swift Mac app, which bundles the worker and signed runtimes) and `content/` (item generators, release candidates and frozen releases; input blobs are in R2).
 
 The **worker daemon lives in `apps/`**, not `services/`. `services/` holds what the owner deploys and operates; `apps/` holds what ships to someone else's machine and runs under their control. The daemon is distributed to operators, runs on hardware the network does not own, and is versioned and signed like the Mac app that bundles it. Its logic lives in `packages/worker-core`, so `apps/worker` is a thin entrypoint and image definition.
 
@@ -744,10 +742,10 @@ These components are copied from the predecessor project (`testbench/llms`) and 
 | Runtime supervisor (scoped spawn, health gate, SIGTERM → SIGKILL, PID safety net), llama.cpp and MLX launch, chat-template verification, OpenAI-compatible client, reasoning split, loop detector, hardware probe | `main`: `src/llm/`, `src/orchestration/` (run loop, hardware) | `packages/worker-core` |
 | Content-addressed result idea: canonical JSON, sealed JSONL with header, verifying reader, open-then-seal resume | `main`: `src/store/` | `packages/worker-core`, `packages/contracts` (format redesigned per §6.2) |
 | Scorers, scoring rules version, golden corpus, sandbox runner | `main`: `src/scoring/` | `packages/scorers`, `services/verifier` |
-| Challenge-authoring generators | `main`: `scripts/author/` | `content/generators` |
+| Challenge-authoring generators | `main`: `scripts/author/` | `content/generators` (not copied yet) |
 | Hostile-input checks (size and entry limits, strict decoding, per-result all-or-nothing checks, host-path refusal, replay index) | `main`: `src/contribute/`; `community-curated`: `server/src/ingest/` | `services/coordinator` |
 | Coordinator seed: passkeys, sessions, nonces, presigned uploads, ingest queue with retry, allowlist, App Attest verifier, HttpApi with OpenAPI, R2 store, migrations | `community-curated`: `server/` | `services/coordinator`, `packages/db-schema` |
-| Mac app: Secure Enclave key, App Attest attest/assert, Swift hardware probe, signing script | `community-curated`: `app/macos/` | `apps/mac` |
+| Mac app: Secure Enclave key, App Attest attest/assert, Swift hardware probe, signing script | `community-curated`: `app/macos/` | `apps/mac` (not copied yet) |
 
 Nothing else is imported: no data, formats, digests or URLs.
 
