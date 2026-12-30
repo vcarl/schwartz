@@ -187,9 +187,10 @@ it("waits before polling again unless the last receipt was accepted", async () =
       yield* Fiber.interrupt(fiber)
     }),
   )
-  expect(stub.kinds().slice(0, 4)).toEqual(["poll", "heartbeat", "release", "poll"])
-  const [released, again] = stub.requests
-    .slice(2, 4)
+  // Before it waits, it asks whether the node pauses it (SPEC §6.8).
+  expect(stub.kinds().slice(0, 5)).toEqual(["poll", "heartbeat", "release", "pause", "poll"])
+  const [released, , again] = stub.requests
+    .slice(2, 5)
     .map((r) => Date.parse(String(r.body["signedAt"])))
   expect((again ?? 0) - (released ?? 0)).toBeGreaterThan(900) // pollSeconds is 1
 })
