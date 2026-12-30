@@ -34,6 +34,25 @@ layer(
     }),
   )
 
+  it.effect("lists a prefix page by page, and deletes", () =>
+    Effect.gen(function* () {
+      const store = yield* ArtifactStore
+      yield* store.createBucket
+      const before = Date.now()
+      for (const key of ["list/a", "list/b", "list/c", "lisu"]) yield* store.put(key, text("x"))
+      const first = yield* store.list("list/", "", 2)
+      expect(first.map((o) => o.key)).toEqual(["list/a", "list/b"])
+      // The store's clock is not this one, and it may count in whole seconds.
+      for (const { modified } of first) expect(Math.abs(modified - before)).toBeLessThan(600_000)
+      const rest = yield* store.list("list/", "list/b", 2)
+      expect(rest.map((o) => o.key)).toEqual(["list/c"])
+      yield* store.delete("list/a")
+      yield* store.delete("list/a")
+      expect((yield* store.list("list/", "")).map((o) => o.key)).toEqual(["list/b", "list/c"])
+      expect(yield* store.list("none/", "")).toEqual([])
+    }),
+  )
+
   it.effect("presigned URLs reach one object, by one method, at one size (SPEC §5.2)", () =>
     Effect.gen(function* () {
       const store = yield* ArtifactStore

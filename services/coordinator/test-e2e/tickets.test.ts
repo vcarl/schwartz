@@ -7,6 +7,7 @@ import { NodeServices } from "@effect/platform-node"
 import { expect, layer } from "@effect/vitest"
 import { ArtifactStore, keys } from "@schwartz/artifact-store"
 import {
+  digestBytes,
   digestOf,
   type Execution,
   encodeResult,
@@ -24,12 +25,13 @@ import { FAKE_RUNTIME } from "@schwartz/contracts/fixtures"
 import type { JobFile } from "@schwartz/contracts/job-file"
 import { LogEntryRow, WorkerRow } from "@schwartz/db-schema"
 import { layerTestDatabase } from "@schwartz/db-schema/testing"
-import { Cause, ConfigProvider, Deferred, Effect, Fiber, Layer } from "effect"
+import { Cause, ConfigProvider, Deferred, Effect, Fiber, FiberMap, Layer } from "effect"
 import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { finalize, Intake } from "../src/intake.ts"
 import { logCoordinatorKey } from "../src/log.ts"
 import { CoordinatorKey, iso, now, Settings } from "../src/node.ts"
+import { deleteOrphans } from "../src/orphans.ts"
 import {
   addJob,
   addModel,
@@ -832,6 +834,87 @@ layer(Live)("tickets and intake", (it) => {
         )
         yield* endedOnce(jobId, submitted._tag === "Success" ? "accepted" : "expired")
       }
+    }),
+  )
+
+  /** The store dates objects by the real clock, so these say when they look by that one. */
+  const DAY = 24 * 3600 * 1_000
+  const uploaded = Effect.fnUntraced(function* (digest: string) {
+    const store = yield* ArtifactStore
+    return (yield* Effect.exit(store.get(keys.incoming(digest), 2 ** 20)))._tag === "Success"
+  })
+
+  it.effect("deletes an upload 7 days after it, if its ticket ended with nothing accepted", () =>
+    Effect.gen(function* () {
+      const store = yield* ArtifactStore
+      const { model, workers } = yield* setup(5, 5)
+      const all = yield* Effect.forEach(workers, leased)
+      const [accepted, rejected, expired, released, live] = all
+      if (!accepted || !rejected || !expired || !released || !live) throw new Error("no tickets")
+      const body = run(accepted.ticket, model, iso(yield* now))
+      const wrong = run(rejected.ticket, model, iso(yield* now))
+      for (const { digest } of all) yield* store.put(keys.incoming(digest), new Uint8Array(3))
+      yield* submit(accepted.worker, accepted.ticket, body)
+      yield* submit(rejected.worker, rejected.ticket, { ...wrong, executions: [] })
+      yield* release(released.worker.workerId, released.digest, "test")
+      yield* elapse(100)
+      yield* heartbeat(live.worker.workerId, live.digest, 0)
+      yield* elapse(30)
+      yield* sweep
+      // Of no ticket this node knows, as after an older backup of Postgres was restored.
+      const unknown = digestOf("no ticket")
+      yield* store.put(keys.incoming(unknown), new Uint8Array(3))
+      yield* store.put("incoming/notes.txt", new Uint8Array(3))
+      const digests = [...all.map((t) => t.digest), unknown]
+      const kept = Effect.forEach(digests, uploaded)
+
+      const written = Date.now()
+      yield* deleteOrphans(written + 7 * DAY - 60_000)
+      expect(yield* kept).toEqual([true, true, true, true, true, true])
+      yield* deleteOrphans(written + 7 * DAY + 60_000)
+      expect(yield* kept).toEqual([true, false, false, false, true, true])
+      expect((yield* store.get("incoming/notes.txt", 9)).length).toBe(3)
+      const result = yield* store.get(keys.result(encodeResult(body).digest), 2 ** 20)
+      expect(digestBytes(result)).toBe(encodeResult(body).digest)
+    }),
+  )
+
+  it.effect("keeps an upload whose acceptance waits for its turn or is under way", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient
+      const store = yield* ArtifactStore
+      const { turn, byWorker } = yield* Intake
+      const { model, workers } = yield* setup(1, 1)
+      const { worker, ticket, digest } = yield* leased(workers[0])
+      const body = run(ticket, model, iso(yield* now))
+      const longAfter = Date.now() + 30 * DAY
+      const submitted = yield* whileLocked(
+        sql`LOCK TABLE log_entries IN EXCLUSIVE MODE`,
+        (release) =>
+          Effect.gen(function* () {
+            // Before the coordinator has read the upload: the only copy there is.
+            const fiber = yield* turn.withPermit(
+              Effect.gen(function* () {
+                const fiber = yield* Effect.forkChild(submit(worker, ticket, body))
+                while (!(yield* FiberMap.has(byWorker, worker.workerId)))
+                  yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)))
+                yield* deleteOrphans(longAfter)
+                expect(yield* uploaded(digest)).toBe(true)
+                return fiber
+              }),
+            )
+            // Checked, and about to be accepted.
+            yield* someoneWaits
+            yield* deleteOrphans(longAfter)
+            expect(yield* uploaded(digest)).toBe(true)
+            yield* release
+            return yield* Fiber.join(fiber)
+          }),
+      )
+      expect(submitted.verdict).toBe("accepted")
+      yield* deleteOrphans(longAfter)
+      const result = yield* store.get(keys.result(submitted.resultDigest), 2 ** 20)
+      expect(digestBytes(result)).toBe(encodeResult(body).digest)
     }),
   )
 

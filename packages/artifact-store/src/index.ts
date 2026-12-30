@@ -15,11 +15,14 @@ export class ObjectTooLarge extends Data.TaggedError("ObjectTooLarge")<{
   readonly maxBytes: number
 }> {}
 
+/** Where uploads are, before intake has accepted them and after. */
+export const INCOMING = "incoming/"
+
 /** Where each kind of object lives. */
 export const keys = {
   input: (digest: string) => `inputs/${digest}`,
   result: (digest: string) => `results/${digest}`,
-  incoming: (ticketDigest: string) => `incoming/${ticketDigest}`,
+  incoming: (ticketDigest: string) => `${INCOMING}${ticketDigest}`,
 } as const
 
 const StoreConfig = Config.all({
@@ -34,6 +37,9 @@ const StoreConfig = Config.all({
 })
 
 const TIMEOUT = Duration.minutes(2)
+
+/** One `<Contents>` of a listing. Names of ours need no unescaping, and others are left alone. */
+const LISTED = /<Contents>.*?<Key>([^<]*)<\/Key>.*?<LastModified>([^<]*)<\/LastModified>/gs
 
 const make = Effect.gen(function* () {
   const cfg = yield* StoreConfig
@@ -132,6 +138,33 @@ const make = Effect.gen(function* () {
         { method: "PUT", headers: { "x-amz-copy-source": `/${cfg.bucket}/${path(from)}` } },
         expectOk,
       ),
+
+    /**
+     * Up to `limit` objects whose key starts with `prefix`, in order of key, from the first after
+     * `after` (a key, or "" to begin). `modified` is the store's own time, in ms.
+     */
+    list: (prefix: string, after: string, limit = 1_000) =>
+      call(
+        "list",
+        `${bucketUrl(cfg.endpoint)}?${new URLSearchParams({
+          "list-type": "2",
+          prefix,
+          "max-keys": String(limit),
+          ...(after === "" ? {} : { "start-after": after }),
+        })}`,
+        {},
+        async (response) => {
+          const text = await response.text()
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          return Array.from(text.matchAll(LISTED), ([, key = "", at = ""]) => ({
+            key,
+            modified: Date.parse(at),
+          }))
+        },
+      ),
+
+    /** Succeeds if there is no such object. */
+    delete: (key: string) => call("delete", url(key), { method: "DELETE" }, expectOk),
 
     /** A URL that a plain GET can use for `ttlSeconds`. */
     presignGet: (key: string, ttlSeconds: number) => presign("presignGet", key, ttlSeconds, {}),

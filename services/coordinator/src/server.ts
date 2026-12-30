@@ -23,6 +23,7 @@ import { layerConsole } from "./console.ts"
 import { checkFresh, enrollmentStatus, requestEnrollment } from "./enrollment.ts"
 import { boundsOf, finalize, Intake } from "./intake.ts"
 import { iso, now, Site } from "./node.ts"
+import { deleteOrphansDaily } from "./orphans.ts"
 import { layerRepository } from "./repository.ts"
 import { rowsOf } from "./sql.ts"
 import {
@@ -181,9 +182,10 @@ const Sweeper = Layer.effectDiscard(
     Effect.forkScoped,
   ),
 )
+const Orphans = Layer.effectDiscard(Effect.forkScoped(deleteOrphansDaily))
 
-/** Both APIs and the console on `HOST`:`PORT`, and the sweep. Provides the `HttpServer`, for its address. */
-export const layerServer = Layer.merge(
+/** Both APIs and the console on `HOST`:`PORT`, the sweep and the deletion of old uploads. Provides the `HttpServer`, for its address. */
+export const layerServer = Layer.mergeAll(
   HttpRouter.serve(
     Layer.mergeAll(
       HttpApiBuilder.layer(SchwartzApi).pipe(Layer.provide(Handlers)),
@@ -196,6 +198,7 @@ export const layerServer = Layer.merge(
     { disableListenLog: true },
   ),
   Sweeper,
+  Orphans,
 ).pipe(
   Layer.provide([Intake.layer, RateLimit.layer, Watchers.layer, Site.layer, Updates.layer]),
   Layer.provideMerge(
