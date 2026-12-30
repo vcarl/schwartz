@@ -41,7 +41,8 @@ for each in "$@"; do
       esac
       ;;
     *)
-      [ -z "$asked" ] && awk -v v="$each" '$1 !~ /^(#|base$|build$)/ && $1 == v { found = 1 } END { exit !found }' "$table" ||
+      [ -z "$asked" ] || damaged "$each"
+      awk -v v="$each" '$1 !~ /^(#|base$|build$)/ && $1 == v { found = 1 } END { exit !found }' "$table" ||
         damaged "$each"
       asked=$each
       ;;
