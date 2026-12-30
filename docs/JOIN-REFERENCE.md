@@ -59,23 +59,24 @@ After a crash or a power cut the worker starts again, and continues the job it h
 ## The owner's line
 
 ```sh
-git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh
+git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && test $(git rev-parse FULL_COMMIT_ID) = FULL_COMMIT_ID && git reset -q --hard FULL_COMMIT_ID && sh apps/worker/install.sh --release-key=OWNERS_KEY
 ```
 
 - **`-n`** fetches the code without putting any of it on your disk as files. **`test`** makes sure that git takes the id for an id: a hostile node could give a branch that very name. **`git reset`** then takes the one commit with that id, which `git checkout` would not do for sure. Git computes the id from everything the commit holds, so no other code can have it. The rest of the line runs only if all of that worked.
-- **The commit also holds the owner's release key**, which signs updates. Installing pins it on your machine, unless one is pinned already.
+- **`--release-key=`** is the public half of the owner's release key, which signs updates. Installing pins it on your machine, unless one is pinned already. Without it, `join` shows twelve words to compare with the owner.
+- **"neither a complete release key":** the line was cut off or changed on the way, often by a chat program that broke it in two. Nothing was installed. Copy it again, or ask the owner to send it again, as code or as a file. What git already fetched is right, so in the directory `schwartz` you need only the last part, from `sh apps/worker/install.sh` on.
 - **It ends with a warning that a name `is ambiguous`:** the node did just that. Do not go on, and tell the owner.
 - **`Could not parse object`:** the node does not have that commit. Nothing was run. Ask the owner; delete the `schwartz` directory before you try again.
 - **`already exists`:** there is a directory `schwartz` here. If the line got as far as `install.sh` before, go on with the command that it printed. Otherwise use the line in another directory.
 - **`not found`:** the node hosts no code of its own. Its owner sends a line with another address. No site is proof of what it sends you, however well known; the id is.
-- **If you do not know the owner well,** use the line without its last part, from the last `&&` on, read the code, then run `sh apps/worker/install.sh`.
+- **If you do not know the owner well,** use the line without its last part, from the last `&&` on, read the code, then run that last part.
 - **If the owner can only tell you,** they read out the first 20 characters of the id:
 
 ```sh
 git clone -n https://node.example.org/schwartz.git schwartz && cd ./schwartz && git rev-parse --short=20 HEAD
 ```
 
-**Compare all 20 characters** with the owner's. Only if they are the same: `git reset -q --hard && sh apps/worker/install.sh`. Fewer characters would not do: whoever took over the node could make other code that has the same first 10.
+**Compare all 20 characters** with the owner's. Only if they are the same: `git reset -q --hard && sh apps/worker/install.sh`. `join` then shows twelve words of the update key to compare, too. Fewer characters would not do: whoever took over the node could make other code that has the same first 10.
 
 Instead of `schwartz-worker join`, you can paste the console's whole command into the terminal. `join` is safer: it reads the command as data, and a page can put more into your clipboard than it shows. In the terminal, all of that would run.
 
@@ -143,7 +144,7 @@ schwartz-worker network forbid 192.168.1.20
 - **Go back from a version that you do not trust:** it could copy the key that signs this machine's results, so installing over it is not enough.
   1. Press **Revoke** for the machine in the console.
   2. `schwartz-worker uninstall`, and answer `yes`. That deletes the key, the models and all that the version could have left.
-  3. Install with a line from an owner you trust, by phone or message, and [join](JOIN.md) again. If their release key may be stolen, the code must hold a new one.
+  3. Install with a line from an owner you trust, by phone or message, and [join](JOIN.md) again. If their release key may be stolen, the line must hold a new one.
 
   Until then, type no password that a worker command asks for: the worker never needs one. Only `service install` may ask for yours, through `sudo`.
 - **Update by hand:** when `update show` or the log says so, and once for a Linux worker whose updates still replaced the `schwartz-worker` command. Use the [owner's line](#the-owners-line) in a new directory, then run `schwartz-worker service install`. The machine keeps its identity, its settings and its models. If your node is at a private address and the machine joined before the [guard](#your-home-network) existed, allow that address too: `schwartz-worker network allow <address>`. If the installer says that this machine trusts another release key, stop, and ask the owner by phone or message which key is theirs.

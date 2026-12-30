@@ -52,7 +52,7 @@ All of the above, but for one thing: **it cannot sign an update.** It can offer 
 
 That rests on two things when you join:
 
-- **The line that installs the worker came from the owner,** by phone or message, and not from the node. It names the exact code, which holds the owner's update key, and git stops if it gets anything else. If the code held no key, `join` shows twelve words, and you have to compare them with the owner.
+- **The line that installs the worker came from the owner,** by phone or message, and not from the node. It names the exact code and the owner's update key, and git stops if it gets other code. If the line held no key, `join` shows twelve words, and you have to compare them with the owner.
 - **You gave the console's command to `schwartz-worker join`.** It reads the command as data and runs nothing from it. Only what arrives after a pause of more than a second, as over a slow line, could still reach the shell. You can also still paste it straight at the shell prompt. Then a hacked node can run anything there, as you.
 
 Shown by: `tools/e2e/test-e2e/update-node.test.ts`, `packages/worker-core/test/update.test.ts`, `apps/worker/test/command.test.ts`.
