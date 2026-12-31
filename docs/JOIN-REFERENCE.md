@@ -178,6 +178,7 @@ Run `schwartz-worker doctor` first. It checks everything a job needs and names e
 
 | Message | What to do |
 |---|---|
+| The service ended with status 137, and the log says no more | The network filter ended, and the worker with it, so that it never runs without one. That is normal when Docker starts again. The service starts both within seconds. If it happens over and over, look at Docker's own log. A machine that ran out of memory can cause the same status. |
 | `another worker is running with this WORKER_HOME` | The service is running. For `run` by hand, remove it first: `schwartz-worker service remove`. |
 | `The node offers this machine no model` | Tell the owner what the message says about your build: its name and digest. They know the command that registers it, once for all machines like yours. |
 | `the hardware or the runtime's backend changed` | Join again, as above. If you changed nothing, a GPU is missing: `nvidia-smi` shows whether the driver sees it. |

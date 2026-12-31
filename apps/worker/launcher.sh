@@ -129,6 +129,10 @@ guard() {
     "$engine" network create schwartz-worker > /dev/null || true
   fi
   if [ "$("$engine" container inspect --format '{{.State.Running}}' "$guard" 2> /dev/null)" != true ]; then
+    # The worker that ended with it could not say why.
+    [ "$guard" != schwartz-worker-guard ] || [ -z "$(get guarded)" ] ||
+      say "The network filter had ended, as when Docker or the machine starts again, and the worker ends with it. The filter starts again now."
+    [ "$guard" != schwartz-worker-guard ] || put guarded yes
     # Without -f: another command may have started it just now.
     "$engine" rm "$guard" > /dev/null 2>&1 || true
     "$engine" run --detach --rm --init --name "$guard" --pull=never --network schwartz-worker \
