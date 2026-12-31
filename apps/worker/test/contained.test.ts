@@ -52,6 +52,7 @@ case "$1 $2" in
   'image inspect')
     if [ "$3" = --format ]; then cat "$FAKE/image-id" 2> /dev/null || echo sha256:first
     else grep -qx "$3" "$FAKE/images"; fi ;;
+  'volume inspect') exit 1 ;;
   'image rm') grep -vx "$3" "$FAKE/images" > "$FAKE/left"; mv "$FAKE/left" "$FAKE/images" ;;
   'image ls') cat "$FAKE/images" ;;
   'commit '*) echo "$3" >> "$FAKE/images" ;;

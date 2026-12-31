@@ -1049,18 +1049,43 @@ lingers() {
   esac
 }
 
+# Whose service it is that has our name. A user has one service manager, whatever HOME is, so it may be
+# that of another installation: sets $owner to nobody, ours, other or unknown, and $theirs to its file.
+service_owner() {
+  owner=unknown theirs='' ours=${unit:-$plist}
+  if [ -n "$unit" ]; then
+    known=$(systemctl --user show --property=FragmentPath schwartz-worker 2> /dev/null) || return 0
+    case $known in FragmentPath=*) theirs=${known#*=} ;; *) return 0 ;; esac
+    [ -n "$theirs" ] || owner=nobody
+  elif known=$(launchctl print "$job" 2> /dev/null); then
+    theirs=$(printf '%s\n' "$known" | sed -n 's/^[[:blank:]]*path = //p' | head -n 1)
+  else
+    owner=nobody
+  fi
+  [ -n "$theirs" ] || return 0
+  # shellcheck disable=SC3013 # dash, bash and busybox know -ef: the same file by another path
+  if [ "$theirs" = "$ours" ] || [ "$theirs" -ef "$ours" ]; then owner=ours; else owner=other; fi
+}
+others="The service schwartz-worker belongs to another installation of this user"
+
 service_state() { # none, stopped, denied, until-logout or running
   if [ -z "$unit" ]; then
     if [ ! -e "$plist" ]; then
       echo none
-    elif launchctl print "$job" 2> /dev/null | grep -q 'state = running'; then
-      echo running
-    else
-      echo stopped
+      return
     fi
-  elif [ ! -e "$unit" ]; then
+    service_owner
+    case $owner$known in ours*'state = running'*) echo running ;; *) echo stopped ;; esac
+    return
+  fi
+  if [ ! -e "$unit" ]; then
     echo none
-  elif ! systemctl --user is-active --quiet schwartz-worker 2> /dev/null; then
+    return
+  fi
+  service_owner
+  if [ "$owner" = other ]; then
+    echo stopped
+  elif [ "$owner" != ours ] || ! systemctl --user is-active --quiet schwartz-worker 2> /dev/null; then
     may=0
     service_may || may=$?
     if [ $may = 1 ]; then echo denied; else echo stopped; fi
@@ -1080,9 +1105,16 @@ show_log() {
 }
 
 service_unload() {
+  service_owner
+  case $owner in
+    ours) ;;
+    other) say "$others, with the file $theirs. It is left alone." ;;
+    unknown) [ ! -e "$ours" ] || say "It cannot be told whose the service schwartz-worker is, so it is left alone." ;;
+  esac
+  [ "$owner" = ours ] || return 0
   if [ -n "$unit" ]; then
     systemctl --user disable --quiet --now schwartz-worker 2> /dev/null || true
-  elif launchctl print "$job" > /dev/null 2>&1; then
+  else
     launchctl bootout "$job" || true
     # It comes back before the worker has ended, and nothing can take its place until then.
     waited=0
@@ -1103,6 +1135,13 @@ service_install() {
   systemd=true
 
 On another system without it, have yours run \`$self run\` and start it again whenever it ends."
+  fi
+  service_owner
+  case $owner in
+    other) fail "$others, with the file $theirs, and there can be only one. Nothing was changed. To use this one instead, first run \`schwartz-worker service remove\` with that installation's home directory. Or run this worker in a terminal: $self run" ;;
+    unknown) fail "There may be a service schwartz-worker already, and it cannot be told whose it is, so nothing was changed. To run this worker in a terminal: $self run" ;;
+  esac
+  if [ -n "$unit" ]; then
     may=0
     service_may || may=$?
     case $may in
@@ -1130,6 +1169,12 @@ END
     fi
     mv "$unit.new" "$unit"
     systemctl --user daemon-reload
+    # The manager looks in the home directory that it was started with.
+    service_owner
+    [ "$owner" = ours ] || {
+      rm -f "$unit"
+      fail "This user's systemd does not read $unit, so no service was made. It was started with another home directory or XDG_CONFIG_HOME. To run this worker in a terminal: $self run"
+    }
     systemctl --user enable --quiet schwartz-worker
     systemctl --user restart schwartz-worker
     lingers || loginctl enable-linger 2> /dev/null || {
@@ -1178,9 +1223,12 @@ service() {
     install) service_install ;;
     remove)
       service_remove
+      case $owner in other | unknown) exit 1 ;; esac
       say "The service is removed. The worker runs only while you run it: schwartz-worker run"
       ;;
     status)
+      service_owner
+      [ "$owner" != other ] || fail "$others, with the file $theirs. This one has no service."
       state=$(service_state)
       case $state in
         none) fail "There is no service. To make one: schwartz-worker service install" ;;

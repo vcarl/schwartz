@@ -145,6 +145,13 @@ install_linux() {
     get_docker
   fi
   check_engine
+  # One engine holds one worker: images, volume and network have fixed names.
+  if [ -z "$here" ] && $engine volume inspect schwartz-worker > /dev/null 2>&1; then
+    fail "Nothing was installed: $engine already holds the data of a schwartz worker that was installed from another home directory or by another user. The two would share it, and uninstalling one would delete the other's. If that worker is gone for good, delete its identity and models, and then run this again:
+
+  $engine volume rm schwartz-worker"
+  fi
+  pin
 
   if [ -n "$variant" ]; then
     :
@@ -256,11 +263,16 @@ if [ -z "$commit" ] && [ -e "$root/.git" ] && command -v git > /dev/null; then
 fi
 again=''
 [ ! -e "$bin/schwartz-worker" ] || again=yes
+# Whether this home directory knows a worker already.
+here=$again
+[ ! -d "$data/update" ] || here=yes
 other_key=''
-pin
 case $(uname -s) in
   Linux) install_linux ;;
-  Darwin) install_macos ;;
+  Darwin)
+    pin
+    install_macos
+    ;;
   *) fail "The worker runs on Linux, macOS and, on Windows, under WSL2." ;;
 esac
 

@@ -553,6 +553,8 @@ After acceptance come rechecks, canaries and plausibility. Those outcomes update
   - Enrollment runs the preflight first.
 - **Service.** `schwartz-worker service install` sets the worker up as a service of its user: systemd on Linux, launchd on a Mac.
   - On Linux it first makes sure, from inside such a service, that it may use Docker or Podman: a user's systemd keeps the groups it started with, so a terminal may be allowed what the service is not. Only a refusal by the engine stops the installation. If the check itself fails, the command says why and goes on. The check needs systemd alone, not the user's D-Bus, which some systems lack.
+  - A user has one service manager, whichever home directory a command runs with. So the command asks it for the file of the service that has the worker's name, and starts, stops, replaces or removes that service only if the file is its own. It leaves another installation's service alone and says so, also if it cannot tell whose it is; `service install` then refuses.
+  - One container engine holds one worker, since its volume, images, containers and network have fixed names. The installer stops, before it changes anything, if the engine already holds a worker's data that this home directory does not know.
 - **Removal.** `schwartz-worker uninstall` removes the service, the program, the guard with its network, and every version, image and runtime build that installing made.
   - It deletes images by the worker's own names, and untagged ones by their label; the base image and the build cache, which other projects may use, stay.
   - The machine's identity, its settings for updates and its models go only if the operator says so.

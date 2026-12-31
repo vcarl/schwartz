@@ -14,6 +14,7 @@ import {
   readdir,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -22,7 +23,7 @@ import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { generateKeyPair } from "@schwartz/contracts"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 
 const run = promisify(execFile)
 const WORKER = fileURLToPath(new URL("../", import.meta.url))
@@ -33,6 +34,13 @@ beforeAll(async () => {
   scratch = await mkdtemp(join(tmpdir(), "schwartz-command-"))
 })
 afterAll(() => rm(scratch, { recursive: true, force: true }))
+
+/** Whatever a test leaves running, as when its time is up, ends before its stand-ins are deleted. */
+const groups = new Set<number>()
+afterEach(() => {
+  for (const pid of groups) process.kill(-pid, "SIGTERM")
+  groups.clear()
+})
 
 /** A checkout with this version's scripts, a home, and stand-ins for `uname` and what is given. */
 const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<string, string>>) => {
@@ -46,10 +54,15 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
   const log = join(dir, "calls")
   await writeFile(log, "")
   const all: Record<string, string> = {
+    // Never the real ones: they know the services of whoever runs this, not of this home directory.
+    ...Object.fromEntries(["launchctl", "systemctl", "loginctl", "sudo"].map((n) => [n, "exit 1"])),
     uname: `case "$1" in -m) echo x86_64 ;; *) echo ${system} ;; esac`,
     ...programs,
   }
-  for (const [name, body] of Object.entries(all)) {
+  // Whether Docker has the worker's data already.
+  const volume = `case "$1 $2" in "volume inspect") [ -e "$HOME/volume" ]; exit ;; esac\n`
+  for (const [name, does] of Object.entries(all)) {
+    const body = name === "docker" ? volume + does : does
     await writeFile(
       join(bin, name),
       `#!/bin/sh\n${name === "uname" ? "" : `echo "${name} $*" >> '${log}'\n`}${body}\n`,
@@ -65,6 +78,7 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
     new Promise((resolve) => {
       const child = spawn("/bin/sh", ["-c", script], {
         cwd: dir,
+        detached: true,
         env: {
           HOME: home,
           PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
@@ -73,12 +87,16 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
           ...env,
         },
       })
+      if (child.pid !== undefined) groups.add(child.pid)
       let out = ""
       for (const stream of [child.stdout, child.stderr])
         stream.on("data", (d: Buffer) => {
           out += d
         })
-      child.on("close", (code) => resolve({ code, out }))
+      child.on("close", (code) => {
+        groups.delete(child.pid ?? 0)
+        resolve({ code, out })
+      })
       child.stdin.on("error", () => {}).end(input)
     })
   return {
@@ -347,10 +365,18 @@ describe("schwartz-worker join", () => {
 })
 
 describe("schwartz-worker service", () => {
+  // The unit that the user's one service manager knows by the name, whichever home directory asks.
+  const FRAGMENT = `case "$*" in *" show "*)
+      own="$HOME/.config/systemd/user/schwartz-worker.service"
+      if [ -e "$HOME/fragment" ]; then cat "$HOME/fragment"
+      elif [ -e "$own" ]; then echo "FragmentPath=$own"
+      else echo "FragmentPath="; fi
+      exit ;; esac
+`
   const systemd = {
     ...docker,
     // It runs what a unit of the runtime directory says, as systemd would, and knows no other start.
-    systemctl: `case "$*" in *" start schwartz-worker-check"*)
+    systemctl: `${FRAGMENT}case "$*" in *" start schwartz-worker-check"*)
       sed -n 's/^ExecStart=//p' "$XDG_RUNTIME_DIR/systemd/user/schwartz-worker-check.service" |
         sed "s#%t#$XDG_RUNTIME_DIR#g" > "$HOME/check"
       AS_SERVICE=1 sh "$HOME/check" ;; esac`,
@@ -402,7 +428,7 @@ describe("schwartz-worker service", () => {
       "systemd does not start the check",
       {
         ...systemd,
-        systemctl: `case "$*" in *" start schwartz-worker-check"*) echo "odd systemd" >&2; exit 1 ;; esac`,
+        systemctl: `${FRAGMENT}case "$*" in *" start schwartz-worker-check"*) echo "odd systemd" >&2; exit 1 ;; esac`,
       },
       "odd systemd",
     ],
@@ -444,7 +470,7 @@ describe("schwartz-worker service", () => {
     // Installing on a Mac downloads things, so the command is the one for Linux, moved to a Mac.
     const it = await machine("Linux", {
       ...docker,
-      launchctl: `case "$1" in print) [ -e "$HOME/loaded" ] && echo "state = running" ;; bootstrap) touch "$HOME/loaded" ;; bootout) rm "$HOME/loaded" ;; esac`,
+      launchctl: `case "$1" in print) [ -e "$HOME/loaded" ] && printf '\\tpath = %s\\n\\tstate = running\\n' "$HOME/Library/LaunchAgents/schwartz-worker.plist" ;; bootstrap) touch "$HOME/loaded" ;; bootout) rm "$HOME/loaded" ;; esac`,
     })
     await it.install()
     await writeFile(join(it.bin, "uname"), "#!/bin/sh\necho Darwin\n")
@@ -467,16 +493,126 @@ describe("schwartz-worker service", () => {
   })
 })
 
+describe("a service of the same name that belongs to another installation of this user", () => {
+  // As the user's one service manager answers, whatever HOME is.
+  const managers = {
+    Linux: {
+      says: (path: string) => `FragmentPath=${path}\n`,
+      programs: {
+        ...docker,
+        systemctl: `case "$*" in *" show "*) cat "$HOME/other" ;; esac`,
+      },
+      own: ".config/systemd/user/schwartz-worker.service",
+      touches: /systemctl --user .*(disable|stop|restart|enable|start) .*schwartz-worker( |$)/m,
+    },
+    Darwin: {
+      says: (path: string) =>
+        `gui/501/schwartz-worker = {\n\tactive count = 1\n\tpath = ${path}\n\tstate = running\n}\n`,
+      programs: { ...docker, launchctl: `case "$1" in print) cat "$HOME/other" ;; esac` },
+      own: "Library/LaunchAgents/schwartz-worker.plist",
+      touches: /launchctl (bootout|bootstrap|kill|kickstart|unload|remove)/,
+    },
+  }
+  const beside = async (system: "Linux" | "Darwin", other: string) => {
+    const manager = managers[system]
+    // Installing on a Mac downloads things, so the command is the one for Linux, moved to a Mac.
+    const it = await machine("Linux", manager.programs)
+    await it.install()
+    await writeFile(join(it.bin, "uname"), `#!/bin/sh\necho ${system}\n`)
+    await writeFile(join(it.home, "other"), other)
+    // A file of our own, too: it does not make the service ours.
+    await mkdir(join(it.home, manager.own, ".."), { recursive: true })
+    await writeFile(join(it.home, manager.own), "")
+    return { ...it, touched: async () => manager.touches.test(await it.calls()) }
+  }
+  const elsewhere = (system: "Linux" | "Darwin") => join("/elsewhere", managers[system].own)
+  const both = ["Linux", "Darwin"] as const
+
+  it.each(both)("is left alone by `service remove` and `uninstall` on %s", async (system) => {
+    const it = await beside(system, managers[system].says(elsewhere(system)))
+    const removed = await it.worker("service remove")
+    expect(removed.out).toContain(elsewhere(system))
+    expect(await it.touched()).toBe(false)
+    const { code, out } = await it.worker("uninstall", "\n")
+    expect(code, out).toBe(0)
+    expect(out).toContain(elsewhere(system))
+    expect(await it.touched()).toBe(false)
+    expect(existsSync(it.command)).toBe(false)
+  })
+
+  it.each(both)("stops `service install`, which says what to do, on %s", async (system) => {
+    const it = await beside(system, managers[system].says(elsewhere(system)))
+    const { code, out } = await it.worker("service install")
+    expect(code).toBe(1)
+    expect(out).toContain(elsewhere(system))
+    expect(out).toContain("service remove")
+    expect(await it.touched()).toBe(false)
+    // Nor does its running count as ours.
+    const status = await it.worker("service status")
+    expect(status.code).toBe(1)
+    expect(status.out).toContain(elsewhere(system))
+    expect(status.out).not.toContain("The worker runs")
+  })
+
+  it.each(both)("is left alone if nobody can tell whose it is, on %s", async (system) => {
+    const it = await beside(system, "something else entirely\n")
+    expect((await it.worker("service install")).code).toBe(1)
+    const { out } = await it.worker("service remove")
+    expect(out).toContain("whose")
+    expect((await it.worker("uninstall", "\n")).code).toBe(0)
+    expect(await it.touched()).toBe(false)
+  })
+
+  it.each(both)("is told from our own, also through a link, on %s", async (system) => {
+    const it = await beside(system, "")
+    const link = join(it.dir, "link")
+    await symlink(it.home, link)
+    await writeFile(join(it.home, "other"), managers[system].says(join(link, managers[system].own)))
+    // On a Mac it waits until launchd knows the service no more.
+    if (system === "Darwin")
+      await writeFile(
+        join(it.bin, "launchctl"),
+        `#!/bin/sh\necho "launchctl $*" >> '${it.dir}/calls'\ncase "$1" in print) cat "$HOME/other" 2> /dev/null ;; bootout) rm "$HOME/other" ;; esac\n`,
+      )
+    const removed = await it.worker("service remove")
+    expect(removed.code, removed.out).toBe(0)
+    expect(await it.calls()).toMatch(system === "Linux" ? /disable/ : /bootout/)
+  })
+})
+
+describe("install.sh beside another installation that uses the same Docker", () => {
+  it("stops before it replaces anything, as the other's data would be at stake", async () => {
+    const it = await machine("Linux", docker)
+    await writeFile(join(it.home, "volume"), "")
+    for (let twice = 0; twice < 2; twice++) {
+      const { code, out } = await it.install(`--release-key=${key}`)
+      expect(code).toBe(1)
+      expect(out).toContain("another home directory")
+    }
+    expect(await it.calls()).not.toMatch(/docker build/)
+    expect(existsSync(it.command)).toBe(false)
+  })
+
+  it("takes a home directory that knows the data for the same one", async () => {
+    const it = await machine("Linux", docker)
+    await writeFile(join(it.home, "volume"), "")
+    await mkdir(join(it.home, ".local/share/schwartz-worker/update"), { recursive: true })
+    const { code, out } = await it.install(`--release-key=${key}`)
+    expect(code, out).toBe(0)
+  })
+})
+
 describe("schwartz-worker uninstall", () => {
   const images = {
     docker: `case "$*" in "images "*) [ -e "$HOME/gone" ] || echo schwartz-worker:latest; echo mine:latest; echo my/schwartz-worker:1 ;; "ps -q "*) cat "$HOME/running" 2> /dev/null || true ;; "image rm "*) touch "$HOME/gone" ;; esac`,
-    systemctl: "exit 0",
+    systemctl: `case "$*" in *" show "*) echo "FragmentPath=$HOME/.config/systemd/user/schwartz-worker.service" ;; esac`,
     loginctl: "echo yes",
   }
   const installed = async () => {
     const it = await machine("Linux", images)
     await it.install(`--release-key=${key}`)
     await it.worker("service install")
+    await writeFile(join(it.home, "volume"), "")
     const data = join(it.home, ".local/share/schwartz-worker")
     await mkdir(join(data, "versions/abc/src"), { recursive: true })
     return { ...it, data }
