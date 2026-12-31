@@ -19,6 +19,7 @@ import { nvidiaSmi, parseGpus } from "./hardware.ts"
 import { describeRuntime } from "./llamacpp.ts"
 import { HardwareChanged, hasMachineKey, loadMachine, signRequest } from "./machine.ts"
 import { idleModels, nothingOffered } from "./models.ts"
+import { refusalIn } from "./network.ts"
 import type { NodeAddress } from "./settings.ts"
 import { FREE_MARGIN_BYTES, storageHostPath } from "./weights.ts"
 
@@ -425,16 +426,34 @@ export const doctor = Effect.fn("doctor")(function* (options: DoctorOptions) {
   // While joining it may be that of another node, and the guard lets nothing through but the new one.
   if (!options.joining && existsSync(storageHostPath(home))) {
     const origin = readFileSync(storageHostPath(home), "utf8").trim()
+    const { host } = new URL(origin)
     const reached = yield* reach(origin)
+    const refusal = reached._tag === "Failure" ? refusalIn(reached.failure) : null
+    const nodeSilent = checks.some((c) => c.name === "node" && c.status === "failure")
     checks.push(
       reached._tag === "Success"
-        ? { name: "storage", status: "ok", detail: `${new URL(origin).host} answers` }
-        : {
-            name: "storage",
-            status: "failure",
-            detail: `${new URL(origin).host}, which holds inputs and results, does not answer`,
-            fix: "let this machine open connections to that host too",
-          },
+        ? { name: "storage", status: "ok", detail: `${host} answers` }
+        : refusal === null
+          ? {
+              name: "storage",
+              status: "failure",
+              detail: `${host}, which holds inputs and results, does not answer`,
+              fix: "let this machine open connections to that host too. If a line above names a private address that was refused, it says how to allow it",
+            }
+          : nodeSilent
+            ? {
+                name: "storage",
+                status: "note",
+                detail: `${host} was not asked: the node has to answer first`,
+                fix: "make the node answer",
+              }
+            : {
+                name: "storage",
+                status: "failure",
+                // It was not even tried.
+                detail: `the worker does not connect to the node's storage: ${refusal.message}`,
+                fix: "tell the node's owner: the storage has to be on the internet, or in the same kind of network as the node, over HTTPS",
+              },
     )
   }
   if (options.service) checks.push(options.service)
