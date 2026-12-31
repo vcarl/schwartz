@@ -44,12 +44,11 @@ fails() { [ -e "$FAKE/fail-$1" ]; }
 touch "$FAKE/images"
 case "$1 $2" in
   'container inspect')
-    for name in "$@"; do :; done
-    case "$*" in
-      *Labels*) cat "$FAKE/label-$name" 2> /dev/null ;;
-      *) [ ! -e "$FAKE/guard" ] || echo true ;;
-    esac ;;
-  'rm --force') shift 2; for name in "$@"; do rm -f "$FAKE/label-$name"; [ "$name" != schwartz-worker-guard ] || rm -f "$FAKE/guard"; done ;;
+    # What an engine may say of a label that it does not have, or does not know how to show.
+    case "$*" in *Labels*) cat "$FAKE/label" 2> /dev/null; exit ;; esac
+    if fails inspect; then echo 'no such thing' >&2; exit 125; fi
+    [ ! -e "$FAKE/guard" ] || echo true ;;
+  'rm --force') case "$*" in *schwartz-worker-guard*) rm -f "$FAKE/guard" ;; esac ;;
   'image inspect')
     if [ "$3" = --format ]; then cat "$FAKE/image-id" 2> /dev/null || echo sha256:first
     else grep -qx "$3" "$FAKE/images"; fi ;;
@@ -72,13 +71,7 @@ case "$1 $2" in
         fi ;;
     esac
     case "$*" in
-      *--detach*) if fails guard; then echo 'no guard for you' >&2; exit 1; fi; touch "$FAKE/guard"
-        name='' label=none
-        while [ $# -gt 0 ]; do
-          case "$1" in --name) name=$2 ;; --label) label=\${2#*=} ;; esac
-          shift
-        done
-        echo "$label" > "$FAKE/label-$name" ;;
+      *--detach*) if fails guard; then echo 'no guard for you' >&2; exit 1; fi; touch "$FAKE/guard" ;;
       *schwartz-worker-build*) cat > "$FAKE/built.tar"; ! fails build ;;
       *'main.ts offer') echo "$COORDINATOR_URL $COORDINATOR_PUBLIC_KEY" > "$FAKE/asked"; cat "$FAKE/offer" ;;
       *'main.ts bundle '*) cat "$FAKE/bundle" ;;
@@ -695,6 +688,33 @@ describe("the guard (SPEC §5.6)", () => {
     await it.forget()
     await it.worker("run")
     expect(await guards(it)).toEqual([])
+  })
+
+  it.each<[string, (it: Machine) => Promise<unknown>]>([
+    ["says nothing of a label", (it) => it.set("label", "\n")],
+    ["has a word of its own for a missing one", (it) => it.set("label", "<no value>\n")],
+    ["cannot tell anything of a container", (it) => it.set("fail-inspect")],
+    // As on a full disk.
+    [
+      "is fine, but the host can write nothing down",
+      async (it) => {
+        await rm(join(it.data, "update/guarded"), { force: true })
+        await mkdir(join(it.data, "update/guarded.tmp"))
+      },
+    ],
+  ])("is not ended at every start if the engine %s", async (_what, change) => {
+    const it = await installed()
+    await it.worker("run")
+    await it.set("image-id", "sha256:second\n")
+    expect((await it.install()).code).toBe(0)
+    await change(it)
+    await it.forget()
+    for (let start = 0; start < 4; start++) await it.worker("run")
+    const ended = (await it.calls()).filter(
+      (c) => c[0] === "rm" && c.includes("--force") && c.includes("schwartz-worker-guard"),
+    )
+    expect(ended.length).toBeLessThanOrEqual(1)
+    expect((await it.programs()).filter((c) => c.at(-1) === "run")).toHaveLength(4)
   })
 
   it("is replaced by joining too, but not by an update", async () => {

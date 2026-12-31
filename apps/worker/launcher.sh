@@ -130,12 +130,12 @@ guard() {
   fi
   if [ "$("$engine" container inspect --format '{{.State.Running}}' "$guard" 2> /dev/null)" != true ]; then
     # The worker that ended with it could not say why.
-    [ "$guard" != schwartz-worker-guard ] || [ -z "$(get guarded)" ] ||
+    [ "$guard" != schwartz-worker-guard ] || [ -z "$(get guarded)" ] || [ -n "$renewed" ] ||
       say "The network filter had ended, as when Docker or the machine starts again, and the worker ends with it. The filter starts again now."
-    [ "$guard" != schwartz-worker-guard ] || put guarded yes
+    [ "$guard" != schwartz-worker-guard ] || put guarded "$made"
     # Without -f: another command may have started it just now.
     "$engine" rm "$guard" > /dev/null 2>&1 || true
-    "$engine" run --detach --rm --init --name "$guard" --label "schwartz-guard=$made" --pull=never --network schwartz-worker \
+    "$engine" run --detach --rm --init --name "$guard" --pull=never --network schwartz-worker \
       --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --read-only \
       --log-driver none --entrypoint sleep "$base" infinity > /dev/null || true
   fi
@@ -148,17 +148,16 @@ guard() {
 
 # Ends a guard that an earlier installation by hand made: it has that one's image and limits, though its
 # rules are set again each time. The kernel ends a worker that uses it, and the service starts that anew.
-# Only where a worker starts or the machine joins. The mark is this command's own, so never twice.
+# Only where a worker starts or the machine joins. What the guard was made of is kept here, not asked of
+# the engine, and is written first: whatever goes wrong, no guard is ended at every start.
+renewed=''
 renew_guard() {
-  [ -n "$engine" ] || return 0
-  # Nothing here may take what was typed ahead for `join`.
-  for each in "$guard" schwartz-worker-joining; do
-    mark=$("$engine" container inspect --format '{{index .Config.Labels "schwartz-guard"}}' "$each" 2> /dev/null) || continue
-    [ "$mark" != "$made" ] || continue
-    say "The network filter is from an earlier installation, so it starts anew. A worker that runs ends with it, and the service starts it again."
-    "$engine" rm --force "$each" > /dev/null 2>&1 || true
-    [ "$each" != "$guard" ] || drop guarded
-  done < /dev/null
+  [ -n "$engine" ] && [ "$(get guarded)" != "$made" ] || return 0
+  [ "$("$engine" container inspect --format '{{.State.Running}}' "$guard" < /dev/null 2> /dev/null)" = true ] || return 0
+  put guarded "$made" || return 0
+  say "The network filter is from an earlier installation, so it starts anew. A worker that runs ends with it, and the service starts it again."
+  "$engine" rm --force "$guard" < /dev/null > /dev/null 2>&1 || true
+  renewed=yes
 }
 
 # call <exec or nothing> <rw or none: the worker's data> <arguments of the program>...
@@ -887,6 +886,8 @@ reach() { # <url> <the node's key> <arguments of the program>...
     # Over a guard of its own that lets through this address alone, so that success means that the node
     # is there. A name could lead elsewhere at the next look, and to the operator's router now.
     reached=0
+    # One that an interrupted attempt left may be of an earlier installation.
+    "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
     # shellcheck disable=SC2030 # on purpose
     (guard=schwartz-worker-joining && call '' rw "$@") || reached=$?
     "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
