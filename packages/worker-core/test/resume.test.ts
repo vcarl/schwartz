@@ -8,7 +8,7 @@ import {
 } from "node:fs"
 import { join } from "node:path"
 import { decodeResult, digestOf } from "@schwartz/contracts"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Logger, References } from "effect"
 import { afterEach, expect, it, vi } from "vitest"
 import { fakeRuntimeLayer, maxBodySize, Runtime, runOnce, type WorkerConfig } from "../src/index.ts"
 import { makeStub, type Options } from "./stub.ts"
@@ -19,6 +19,14 @@ afterEach(() => vi.restoreAllMocks())
 const setUp = (options: Options = {}) => {
   const stub = makeStub(options)
   let executed = 0
+  /** What the log says of tickets that go on. */
+  const resumed: Array<unknown> = []
+  const capture = Logger.layer([
+    Logger.make(({ message, fiber }) => {
+      if ([message].flat().includes("resuming a ticket"))
+        resumed.push(fiber.getRef(References.CurrentLogAnnotations))
+    }),
+  ])
   const runtime = Layer.effect(Runtime)(
     Effect.gen(function* () {
       const base = yield* Runtime
@@ -33,14 +41,16 @@ const setUp = (options: Options = {}) => {
   ).pipe(Layer.provide(fakeRuntimeLayer({ delayMs: 0 })))
   const go = async (config: Partial<WorkerConfig> = {}) => {
     executed = 0
+    resumed.length = 0
     const outcome = await Effect.runPromise(
       runOnce({ ...stub.config, ...config }).pipe(
         Effect.provide(runtime),
         Effect.provide(stub.client),
+        Effect.provide(capture),
         maxBodySize,
       ),
     )
-    return { outcome, executed }
+    return { outcome, executed, resumed: [...resumed] }
   }
   /** Runs until the process would abort after `n` executions. A defect runs no release. */
   const crash = async (n: number) => {
@@ -62,9 +72,10 @@ it("resumes a ticket after a crash, keeps whole executions and drops a torn line
   const kept = readFileSync(file, "utf8").split("\n").slice(1, 3)
   appendFileSync(file, '{"error":null,"finishRea')
 
-  const { outcome, executed } = await go()
+  const { outcome, executed, resumed } = await go()
   expect(outcome).toMatchObject({ outcome: "receipt" })
   expect(executed).toBe(2)
+  expect(resumed).toEqual([{ ticketId: stub.ticket.ticketId, answers: 2, of: 4 }])
   const bytes = uploaded(stub) ?? new Uint8Array()
   expect(new TextDecoder().decode(bytes).split("\n").slice(1, 3)).toEqual(kept)
   const result = await Effect.runPromise(decodeResult(bytes))
@@ -82,15 +93,16 @@ it("runs again what it cannot match to the ticket (SPEC §5.6)", async () => {
 
 it("uploads the same bytes again after a crash between sealing and the receipt (SPEC §5.6)", async () => {
   const { stub, go, open, file } = setUp()
-  await go()
+  expect((await go()).resumed).toEqual([])
   const sealed = uploaded(stub) ?? new Uint8Array()
   stub.uploads.clear()
   mkdirSync(open, { recursive: true })
   writeFileSync(file, sealed)
 
-  const { outcome, executed } = await go()
+  const { outcome, executed, resumed } = await go()
   expect(outcome).toMatchObject({ outcome: "receipt" })
   expect(executed).toBe(0)
+  expect(resumed).toEqual([{ ticketId: stub.ticket.ticketId, answers: 4, of: 4 }])
   expect(Buffer.from(uploaded(stub) ?? []).equals(Buffer.from(sealed))).toBe(true)
 })
 

@@ -1,4 +1,5 @@
 /** Checking a ticket, running it, and sealing the result (SPEC §4.6, §5.6). */
+import { existsSync } from "node:fs"
 import {
   type Assignment,
   BLAMELESS,
@@ -22,7 +23,7 @@ import { Data, Effect, Ref } from "effect"
 import { type Coordinator, retried } from "./coordinator.ts"
 import type { WorkerConfig } from "./loop.ts"
 import type { Machine } from "./machine.ts"
-import { openResult } from "./open-result.ts"
+import { openPath, openResult } from "./open-result.ts"
 import { Runtime } from "./runtime.ts"
 
 /** The ticket is not from this coordinator or not for this worker. Drop it without a word. */
@@ -114,6 +115,12 @@ export const boundsOf = ({ ticket }: Assignment): ResultBounds => ({
 export const onDisk = <A>(write: () => A) =>
   Effect.try({ try: write, catch: () => new Refuse({ reason: "could not write the open result" }) })
 
+/** Said once by a worker that comes back to a ticket it still holds (SPEC §5.6). */
+export const logResuming = ({ ticketId, inputs, samples }: Assignment["ticket"], answers: number) =>
+  Effect.logInfo("resuming a ticket").pipe(
+    Effect.annotateLogs({ ticketId, answers, of: inputs.length * samples }),
+  )
+
 /**
  * Runs every (input, sample) in order, with the ticket's seeds, but for those an earlier run of
  * the same ticket left in the open result (SPEC §5.6 resume). `progress` counts them. Returns the
@@ -141,6 +148,7 @@ export const execute = (
       const request = buildRequest(modelSpec, input, { seed, maxTokens: ticket.maxTokens })
       return { inputDigest, sample, seed, request }
     }
+    const resuming = existsSync(openPath(home, ticketDigest))
     const open = yield* openResult(home, ticketDigest, (e, index) => {
       const c = cell(index)
       return (
@@ -157,6 +165,7 @@ export const execute = (
     )
     let count = open.count
     yield* Ref.set(progress, count)
+    if (resuming) yield* logResuming(ticket, count)
 
     const loaded = yield* runtime
       .load(modelSpec)
