@@ -135,7 +135,7 @@ guard() {
     [ "$guard" != schwartz-worker-guard ] || put guarded yes
     # Without -f: another command may have started it just now.
     "$engine" rm "$guard" > /dev/null 2>&1 || true
-    "$engine" run --detach --rm --init --name "$guard" --pull=never --network schwartz-worker \
+    "$engine" run --detach --rm --init --name "$guard" --label "schwartz-guard=$made" --pull=never --network schwartz-worker \
       --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --read-only \
       --log-driver none --entrypoint sleep "$base" infinity > /dev/null || true
   fi
@@ -144,6 +144,21 @@ guard() {
     "$engine" exec --user 1001:1001 "$guard" node -e "$probe" $allowed && return
   say "The guard that keeps the worker out of your home network does not work; if there are lines above, they say why. Without it the worker does not start."
   return 1
+}
+
+# Ends a guard that an earlier installation by hand made: it has that one's image and limits, though its
+# rules are set again each time. The kernel ends a worker that uses it, and the service starts that anew.
+# Only where a worker starts or the machine joins. The mark is this command's own, so never twice.
+renew_guard() {
+  [ -n "$engine" ] || return 0
+  # Nothing here may take what was typed ahead for `join`.
+  for each in "$guard" schwartz-worker-joining; do
+    mark=$("$engine" container inspect --format '{{index .Config.Labels "schwartz-guard"}}' "$each" 2> /dev/null) || continue
+    [ "$mark" != "$made" ] || continue
+    say "The network filter is from an earlier installation, so it starts anew. A worker that runs ends with it, and the service starts it again."
+    "$engine" rm --force "$each" > /dev/null 2>&1 || true
+    [ "$each" != "$guard" ] || drop guarded
+  done < /dev/null
 }
 
 # call <exec or nothing> <rw or none: the worker's data> <arguments of the program>...
@@ -622,6 +637,7 @@ run() {
   [ "$(get mode)" = "$mode" ] || [ -n "$engine" ] || say "$no_automatic"
   # What a build that was stopped left behind. Without --force one that runs stays.
   [ -z "$engine" ] || "$engine" rm "$build_name" > /dev/null 2>&1 || true
+  renew_guard
   settle
   if due; then install_update; fi
   call exec rw run < /dev/null
@@ -1233,7 +1249,10 @@ uninstall() {
 
 case "${1:-} ${2:-}" in
   'run ') run ;;
-  'join ') guide ;;
+  'join ')
+    renew_guard
+    guide
+    ;;
   'service '*) service "${2:-}" ;;
   'uninstall ') uninstall ;;
   'network '*) network "${2:-}" "${3:-}" ;;
@@ -1242,7 +1261,10 @@ case "${1:-} ${2:-}" in
     [ "$image" = "$base" ] || say "The worker never asks for a password. If you are asked for one below, do not type it, and tell the node's owner."
     call exec rw "$@"
     ;;
-  'enroll '*) join "$@" ;;
+  'enroll '*)
+    renew_guard
+    join "$@"
+    ;;
   'node '*) move "${2:-}" ;;
   'update ') status ;;
   'update show') show ;;
