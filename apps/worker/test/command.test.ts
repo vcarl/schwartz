@@ -356,6 +356,8 @@ describe("schwartz-worker service", () => {
       AS_SERVICE=1 sh "$HOME/check" ;; esac`,
     // Without the bus of the user, as where dbus-user-session is not installed.
     "systemd-run": 'echo "Failed to connect to bus: No such file or directory" >&2; exit 1',
+    // Nobody whose services this machine really starts, as it does on GitHub: launcher.sh looks there too.
+    id: `case "$1" in -un) echo schwartz-test ;; *) exec /usr/bin/id "$@" ;; esac`,
     loginctl: `case "$1" in enable-linger) touch "$HOME/lingers" ;; *) [ ! -e "$HOME/lingers" ] || echo Linger=yes ;; esac`,
   }
   const unitOf = (home: string) => join(home, ".config/systemd/user/schwartz-worker.service")
