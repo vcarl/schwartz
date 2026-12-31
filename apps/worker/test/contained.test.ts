@@ -670,6 +670,14 @@ Local:
     expect(await it.state("network")).toBe("93.184.216.34")
   })
 
+  it("is said to have ended when the worker comes back without it, and not at the first start", async () => {
+    const it = await installed()
+    expect((await it.worker("run")).out).not.toContain("filter")
+    expect((await it.worker("run")).out).not.toContain("filter")
+    await it.unset("guard")
+    expect((await it.worker("run")).out).toContain("The network filter had ended")
+  })
+
   it("has its rules set and tried before each start, and only once started", async () => {
     const it = await installed()
     await it.worker("run")

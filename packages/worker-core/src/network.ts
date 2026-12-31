@@ -70,15 +70,16 @@ export const kindOf = (address: string): Kind => {
 /** We will not connect there. Trying again changes nothing. */
 export class AddressRefused extends Error {}
 
-/** Whether an error, or what caused it, is an `AddressRefused`. */
-export const isAddressRefused = (e: unknown): boolean => {
+/** The `AddressRefused` that an error is, or that caused it, or null. */
+export const refusalIn = (e: unknown): AddressRefused | null => {
   for (let at = e, depth = 0; at !== undefined && at !== null && depth < 8; depth++) {
-    if (at instanceof AddressRefused) return true
+    if (at instanceof AddressRefused) return at
     const { cause, reason } = at as { cause?: unknown; reason?: unknown }
     at = cause ?? reason
   }
-  return false
+  return null
 }
+export const isAddressRefused = (e: unknown): boolean => refusalIn(e) !== null
 
 /** Localhost by name, as written in a URL. */
 const isLocalhost = (url: URL): boolean => {

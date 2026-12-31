@@ -221,3 +221,11 @@ it("takes another address only from the node that enrolled this machine (SPEC §
   expect(machine.workerId).not.toBe(stub.config.machine.workerId)
   expect(swapped).toContain("Nothing was changed")
 })
+
+it("forgets where the storage was when it saves a node, which may be another one", () => {
+  const home = mkdtempSync(join(tmpdir(), "enroll-storage-"))
+  writeFileSync(join(home, "storage-host"), "https://old.example.org\n")
+  const coordinatorPublicKey = generateKeyPair().publicKey
+  saveNode(home, { coordinatorUrl: "https://node.example.org", coordinatorPublicKey })
+  expect(readdirSync(home)).toEqual(["node.json"])
+})

@@ -299,6 +299,25 @@ describe("Linux on CPU", () => {
     expect((await workerRows(s)).map((w) => w.id)).toEqual([workerId])
     expect((await tickets(s)).map((t) => t.workerId)).toEqual([workerId, workerId])
 
+    // Joining again, on a machine with all that the first time and its jobs left behind, but with no
+    // address allowed: the guard is as closed as on a new one.
+    await stopWorkers()
+    await worker.exited
+    const address = await containerHostIp()
+    await ok(inMachine(`schwartz-worker network forbid ${address}`))
+    const again = inMachine(join_)
+    again.child.stdin?.write(`${await addMachine(alice)}\n`)
+    await waitFor("the models again", async () => again.stderr().includes("Which one?"), 120).catch(
+      (e) => {
+        throw new Error(`${e.message}\n${again.stderr()}`)
+      },
+    )
+    again.child.stdin?.write("\n")
+    await ok(await logged("Join again", join_, again))
+    expect(again.stderr()).toContain(`already enrolled, as worker ${workerId}`)
+    expect(again.stderr()).toContain(`The node is at ${address}, in your own network`)
+    worker = serve()
+
     // The node gets another address. One where something else answers changes nothing.
     let through = 0
     const moved = createServer((req, res) => {

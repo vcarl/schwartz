@@ -1,8 +1,10 @@
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { canonicalBytes, digestOf, type ModelSpec } from "@schwartz/contracts"
 import { Effect } from "effect"
+import { FetchHttpClient } from "effect/http"
 import { afterEach, expect, it, vi } from "vitest"
 import { checkDriver } from "../src/doctor.ts"
 import {
@@ -13,6 +15,7 @@ import {
   loadMachine,
   saveModelSpec,
 } from "../src/index.ts"
+import { makeNetwork } from "../src/network.ts"
 import { installStandIn } from "../src/testing/index.ts"
 import { makeStub, type Options } from "./stub.ts"
 
@@ -37,6 +40,8 @@ const examine = async (
     readonly joining?: boolean
     readonly chosen?: ReadonlyArray<ModelSpec>
     readonly weightsFile?: string
+    /** Left by an earlier ticket. */
+    readonly storageHost?: string
     /** A model spec file in a format this worker no longer runs. */
     readonly oldSpec?: object
   } = {},
@@ -54,6 +59,8 @@ const examine = async (
     const file = join(home, "models", `${digestOf(options.oldSpec)}.json`)
     writeFileSync(file, canonicalBytes(options.oldSpec))
   }
+  if (options.storageHost !== undefined)
+    writeFileSync(join(home, "storage-host"), `${options.storageHost}\n`)
   if (options.weightsFile !== undefined) await addWeights(home, options.weightsFile)
   const checks = await Effect.runPromise(
     doctor({
@@ -108,6 +115,48 @@ it("names each chosen model that gets no work here, and a node that is too old (
     status: "failure",
     detail: expect.stringContaining("ask its owner to update it"),
   })
+})
+
+it("does not ask, while joining, for the storage of the node before (SPEC §5.6)", async () => {
+  const storageHost = "http://stub.test/s3"
+  expect((await examine({ storageHost })).check("storage")).toBeDefined()
+  expect((await examine({ storageHost, joining: true })).check("storage")).toBeUndefined()
+})
+
+it("tells a storage host that the worker itself refuses from one that does not answer (SPEC §5.2)", async () => {
+  const { home, coordinatorPublicKey } = makeStub().config
+  // An address of Tailscale's, which nobody is asked for here.
+  writeFileSync(join(home, "storage-host"), "http://100.64.0.1:9000\n")
+  const node = createServer((_req, res) => res.end())
+  await new Promise<void>((r) => node.listen(0, "127.0.0.1", r))
+  const coordinatorUrl = `http://127.0.0.1:${(node.address() as { port: number }).port}`
+  const storage = async (joining: boolean) => {
+    const { fetch, trust } = makeNetwork({ allowHttp: true })
+    trust(coordinatorUrl)
+    const checks = await Effect.runPromise(
+      doctor({
+        ...{ home, runtime: null, joining },
+        // As launcher.sh asks before `join`: of no node at all.
+        node: joining ? null : { coordinatorUrl, coordinatorPublicKey },
+      }).pipe(
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      ),
+    )
+    return checks.find((c) => c.name === "storage")
+  }
+  try {
+    expect(await storage(true)).toBeUndefined()
+    expect(await storage(false)).toMatchObject({
+      status: "failure",
+      detail: expect.stringMatching(/100\.64\.0\.1:9000 is on a shared network/),
+      fix: expect.stringContaining("node's owner"),
+    })
+  } finally {
+    node.close()
+  }
+  // From a node that is silent the worker does not know yet which private networks are the node's.
+  expect(await storage(false)).toMatchObject({ status: "note" })
 })
 
 it("every failure and warning comes with a fix", async () => {

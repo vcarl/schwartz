@@ -28,6 +28,7 @@ import {
   boundsOf,
   execute,
   fetchInputs,
+  logResuming,
   onDisk,
   Refuse,
   seal,
@@ -180,6 +181,8 @@ export const handleAssignment = (
     if (origin !== undefined)
       yield* onDisk(() => writeFileSync(storageHostPath(config.home), origin)).pipe(Effect.ignore)
     const sealedEarlier = yield* readSealed(path, ticketDigest, boundsOf(assignment))
+    // All of it is there, and only has to be sent.
+    if (sealedEarlier !== null) yield* logResuming(ticket, ticket.inputs.length * ticket.samples)
 
     const progress = yield* Ref.make(0)
     const finalizing = yield* Ref.make(false)
