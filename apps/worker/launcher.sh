@@ -990,15 +990,41 @@ service_log="$HOME/Library/Logs/schwartz-worker.log"
 job="gui/$(id -u)/schwartz-worker"
 [ "$(uname -s)" != Darwin ] || unit=''
 
-# Whether a service of this user may use the engine. A terminal may be allowed what it is not: the user's
-# systemd keeps the groups it was started with, until the machine or WSL starts again.
+# Whether a service of this user may use the engine: 0 if it may, 1 if the engine refuses it, 2 if that
+# could not be found out, for the reason in $why. A terminal may be allowed what a service is not: the
+# user's systemd keeps the groups it was started with, until the machine or WSL starts again.
+# With a unit of its own: `systemd-run --wait` needs the user's D-Bus, which not every Ubuntu has.
 service_may() {
-  [ -z "$engine" ] ||
-    systemd-run --user --quiet --wait --pipe sh -c "$engine info" > /dev/null 2>&1 < /dev/null
+  [ -n "$engine" ] || return 0
+  place=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  check=schwartz-worker-check
+  mkdir -p "$place/systemd/user" 2> /dev/null && cat > "$place/systemd/user/$check.service" 2> /dev/null << END || {
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=/bin/sh -c '$engine info 2> "%t/$check" > /dev/null && echo allowed > "%t/$check"'
+END
+    why="nothing can be written to $place"
+    return 2
+  }
+  why=$({ systemctl --user daemon-reload && systemctl --user start $check; } 2>&1) || true
+  said=$(cat "$place/$check" 2> /dev/null) || true
+  rm -f "$place/$check" "$place/systemd/user/$check.service"
+  systemctl --user daemon-reload 2> /dev/null || true
+  case $said in
+    allowed) return 0 ;;
+    *'ermission denied'*) return 1 ;;
+    ?*) why=$said ;;
+  esac
+  return 2
 }
 
 lingers() {
-  case $(loginctl show-user "$(id -un)" --property=Linger 2> /dev/null) in *yes) ;; *) return 1 ;; esac
+  # loginctl knows only who is logged in or lingers, and needs the system's D-Bus. The file is what counts.
+  case $(loginctl show-user "$(id -un)" --property=Linger 2> /dev/null) in
+    *yes) ;;
+    *) [ -e "/var/lib/systemd/linger/$(id -un)" ] ;;
+  esac
 }
 
 service_state() { # none, stopped, denied, until-logout or running
@@ -1013,7 +1039,9 @@ service_state() { # none, stopped, denied, until-logout or running
   elif [ ! -e "$unit" ]; then
     echo none
   elif ! systemctl --user is-active --quiet schwartz-worker 2> /dev/null; then
-    if service_may; then echo stopped; else echo denied; fi
+    may=0
+    service_may || may=$?
+    if [ $may = 1 ]; then echo denied; else echo stopped; fi
   elif lingers; then
     echo running
   else
@@ -1053,8 +1081,13 @@ service_install() {
   systemd=true
 
 On another system without it, have yours run \`$self run\` and start it again whenever it ends."
-    service_may ||
-      fail "Services of this user may not use $engine yet, though this terminal may. Restart the machine (Windows: run \`wsl --shutdown\`, then open Ubuntu again), then run this again."
+    may=0
+    service_may || may=$?
+    case $may in
+      1) fail "Services of this user may not use $engine yet, though this terminal may. Restart the machine (Windows: run \`wsl --shutdown\`, then open Ubuntu again), then run this again." ;;
+      2) say "Whether services of this user may use $engine could not be checked: $why
+This goes on. If the worker does not run then, look at its log." ;;
+    esac
     mkdir -p "${unit%/*}"
     cat > "$unit.new" << END
 [Unit]
@@ -1130,7 +1163,7 @@ service() {
       case $state in
         none) fail "There is no service. To make one: schwartz-worker service install" ;;
         stopped) say "The service is there, but the worker does not run." ;;
-        denied) say "The service may not use $engine. Restart the machine." ;;
+        denied) say "The service is there, but services of this user may not use $engine, though this terminal may. Restart the machine (Windows: run \`wsl --shutdown\`, then open Ubuntu again)." ;;
         until-logout) say "The worker runs, but only until you log out. To change that: sudo loginctl enable-linger $(id -un)" ;;
         running) say "The worker runs, as a service." ;;
       esac

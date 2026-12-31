@@ -69,6 +69,7 @@ const machine = async (system: "Linux" | "Darwin", programs: Readonly<Record<str
           HOME: home,
           PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
           SHELL: "/bin/bash",
+          XDG_RUNTIME_DIR: join(home, "run"),
           ...env,
         },
       })
@@ -348,8 +349,13 @@ describe("schwartz-worker join", () => {
 describe("schwartz-worker service", () => {
   const systemd = {
     ...docker,
-    systemctl: "exit 0",
-    "systemd-run": 'shift 4; "$@"',
+    // It runs what a unit of the runtime directory says, as systemd would, and knows no other start.
+    systemctl: `case "$*" in *" start schwartz-worker-check"*)
+      sed -n 's/^ExecStart=//p' "$XDG_RUNTIME_DIR/systemd/user/schwartz-worker-check.service" |
+        sed "s#%t#$XDG_RUNTIME_DIR#g" > "$HOME/check"
+      AS_SERVICE=1 sh "$HOME/check" ;; esac`,
+    // Without the bus of the user, as where dbus-user-session is not installed.
+    "systemd-run": 'echo "Failed to connect to bus: No such file or directory" >&2; exit 1',
     loginctl: `case "$1" in enable-linger) touch "$HOME/lingers" ;; *) [ ! -e "$HOME/lingers" ] || echo Linger=yes ;; esac`,
   }
   const unitOf = (home: string) => join(home, ".config/systemd/user/schwartz-worker.service")
@@ -360,6 +366,7 @@ describe("schwartz-worker service", () => {
     expect((await it.worker("service status")).code).toBe(1)
     const installed = await it.worker("service install")
     expect(installed.code, installed.out).toBe(0)
+    expect(installed.out).not.toContain("could not be checked")
     expect(await readFile(unitOf(it.home), "utf8")).toContain(
       "ExecStart=%h/.local/bin/schwartz-worker run\n",
     )
@@ -378,8 +385,45 @@ describe("schwartz-worker service", () => {
     expect(await it.calls()).toContain("systemctl --user disable")
   })
 
+  const asService = (does: string) => ({
+    ...systemd,
+    docker: `if [ -n "\${AS_SERVICE:-}" ]; then ${does}; fi; ${docker.docker}`,
+  })
+
+  it.each([
+    [
+      "Docker answers a service with something else",
+      asService("echo 'no such host' >&2; exit 1"),
+      "no such host",
+    ],
+    [
+      "systemd does not start the check",
+      {
+        ...systemd,
+        systemctl: `case "$*" in *" start schwartz-worker-check"*) echo "odd systemd" >&2; exit 1 ;; esac`,
+      },
+      "odd systemd",
+    ],
+  ])("goes on, and says so, if it cannot be checked: %s", async (_what, programs, why) => {
+    const it = await machine("Linux", programs)
+    await it.install()
+    const { code, out } = await it.worker("service install")
+    expect(code, out).toBe(0)
+    expect(out).toContain(why)
+    expect(out).not.toMatch(/may not use/)
+    expect(existsSync(unitOf(it.home))).toBe(true)
+    // The check leaves nothing.
+    expect(await readdir(join(it.home, "run"), { recursive: true })).toEqual([
+      "systemd",
+      "systemd/user",
+    ])
+  })
+
   it("installs nothing if services of this user may not use Docker, or there is no systemd", async () => {
-    const denied = await machine("Linux", { ...systemd, "systemd-run": "exit 1" })
+    const denied = await machine(
+      "Linux",
+      asService("echo 'permission denied while trying to connect' >&2; exit 1"),
+    )
     await denied.install()
     const { code, out } = await denied.worker("service install")
     expect(code).toBe(1)
@@ -425,7 +469,6 @@ describe("schwartz-worker uninstall", () => {
   const images = {
     docker: `case "$*" in "images "*) [ -e "$HOME/gone" ] || echo schwartz-worker:latest; echo mine:latest; echo my/schwartz-worker:1 ;; "ps -q "*) cat "$HOME/running" 2> /dev/null || true ;; "image rm "*) touch "$HOME/gone" ;; esac`,
     systemctl: "exit 0",
-    "systemd-run": "exit 0",
     loginctl: "echo yes",
   }
   const installed = async () => {
