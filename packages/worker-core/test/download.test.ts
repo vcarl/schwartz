@@ -61,21 +61,28 @@ const setUp = (host: Host = {}) => {
     if (host.status !== undefined) return new Response(null, { status: host.status })
     const from = host.ignoresRange ? 0 : Number(/^bytes=(\d+)-$/.exec(range ?? "")?.[1] ?? 0)
     const cut = breaks.shift()
-    const body = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const end = cut === undefined ? file.length : from + cut
-        for (let at = from; at < end; at += 1_000)
-          controller.enqueue(file.subarray(at, Math.min(at + 1_000, end)))
-        if (host.hangs && asked.length === 1)
-          await new Promise((_resolve, reject) => {
-            init.signal?.addEventListener("abort", () => reject(init.signal?.reason))
-          })
-        // Let the reader have what was sent before the line drops.
-        await new Promise((r) => setTimeout(r, 20))
-        if (cut === undefined) controller.close()
-        else controller.error(new TypeError("terminated"))
+    const end = cut === undefined ? file.length : from + cut
+    let at = from
+    // Asked for one piece at a time, so that the line drops only once the reader has all that was sent.
+    const body = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          init.signal?.throwIfAborted()
+          if (at < end) {
+            controller.enqueue(file.subarray(at, Math.min(at + 1_000, end)))
+            at += 1_000
+            return
+          }
+          if (host.hangs && asked.length === 1)
+            await new Promise((_resolve, reject) => {
+              init.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+            })
+          if (cut === undefined) controller.close()
+          else controller.error(new TypeError("terminated"))
+        },
       },
-    })
+      { highWaterMark: 0 },
+    )
     return new Response(body, {
       status: from > 0 ? 206 : 200,
       headers:
