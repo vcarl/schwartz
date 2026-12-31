@@ -130,9 +130,9 @@ guard() {
   fi
   if [ "$("$engine" container inspect --format '{{.State.Running}}' "$guard" 2> /dev/null)" != true ]; then
     # The worker that ended with it could not say why.
-    [ "$guard" != schwartz-worker-guard ] || [ -z "$(get guarded)" ] ||
+    [ "$guard" != schwartz-worker-guard ] || [ -z "$(get guarded)" ] || [ -n "$renewed" ] ||
       say "The network filter had ended, as when Docker or the machine starts again, and the worker ends with it. The filter starts again now."
-    [ "$guard" != schwartz-worker-guard ] || put guarded yes
+    [ "$guard" != schwartz-worker-guard ] || put guarded "$made"
     # Without -f: another command may have started it just now.
     "$engine" rm "$guard" > /dev/null 2>&1 || true
     "$engine" run --detach --rm --init --name "$guard" --pull=never --network schwartz-worker \
@@ -144,6 +144,20 @@ guard() {
     "$engine" exec --user 1001:1001 "$guard" node -e "$probe" $allowed && return
   say "The guard that keeps the worker out of your home network does not work; if there are lines above, they say why. Without it the worker does not start."
   return 1
+}
+
+# Ends a guard that an earlier installation by hand made: it has that one's image and limits, though its
+# rules are set again each time. The kernel ends a worker that uses it, and the service starts that anew.
+# Only where a worker starts or the machine joins. What the guard was made of is kept here, not asked of
+# the engine, and is written first: whatever goes wrong, no guard is ended at every start.
+renewed=''
+renew_guard() {
+  [ -n "$engine" ] && [ "$(get guarded)" != "$made" ] || return 0
+  [ "$("$engine" container inspect --format '{{.State.Running}}' "$guard" < /dev/null 2> /dev/null)" = true ] || return 0
+  put guarded "$made" || return 0
+  say "The network filter is from an earlier installation, so it starts anew. A worker that runs ends with it, and the service starts it again."
+  "$engine" rm --force "$guard" < /dev/null > /dev/null 2>&1 || true
+  renewed=yes
 }
 
 # call <exec or nothing> <rw or none: the worker's data> <arguments of the program>...
@@ -622,6 +636,7 @@ run() {
   [ "$(get mode)" = "$mode" ] || [ -n "$engine" ] || say "$no_automatic"
   # What a build that was stopped left behind. Without --force one that runs stays.
   [ -z "$engine" ] || "$engine" rm "$build_name" > /dev/null 2>&1 || true
+  renew_guard
   settle
   if due; then install_update; fi
   call exec rw run < /dev/null
@@ -822,8 +837,9 @@ network() {
   [ -z "$1" ] || [ -n "$valid" ] || fail "Give one IPv4 address, such as 192.168.1.20."
   case $1 in
     '')
-      say "The worker reaches the internet. In private networks it reaches only these addresses:"
-      get network >&2
+      allowed=$(get network)
+      say "The worker reaches the internet. In private networks it reaches only these addresses:
+${allowed:-none}"
       return
       ;;
     allow) allow "$2" ;;
@@ -870,6 +886,8 @@ reach() { # <url> <the node's key> <arguments of the program>...
     # Over a guard of its own that lets through this address alone, so that success means that the node
     # is there. A name could lead elsewhere at the next look, and to the operator's router now.
     reached=0
+    # One that an interrupted attempt left may be of an earlier installation.
+    "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
     # shellcheck disable=SC2030 # on purpose
     (guard=schwartz-worker-joining && call '' rw "$@") || reached=$?
     "$engine" rm --force schwartz-worker-joining > /dev/null 2>&1 || true
@@ -1232,7 +1250,10 @@ uninstall() {
 
 case "${1:-} ${2:-}" in
   'run ') run ;;
-  'join ') guide ;;
+  'join ')
+    renew_guard
+    guide
+    ;;
   'service '*) service "${2:-}" ;;
   'uninstall ') uninstall ;;
   'network '*) network "${2:-}" "${3:-}" ;;
@@ -1241,7 +1262,10 @@ case "${1:-} ${2:-}" in
     [ "$image" = "$base" ] || say "The worker never asks for a password. If you are asked for one below, do not type it, and tell the node's owner."
     call exec rw "$@"
     ;;
-  'enroll '*) join "$@" ;;
+  'enroll '*)
+    renew_guard
+    join "$@"
+    ;;
   'node '*) move "${2:-}" ;;
   'update ') status ;;
   'update show') show ;;

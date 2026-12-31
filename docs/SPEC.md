@@ -528,6 +528,7 @@ After acceptance come rechecks, canaries and plausibility. Those outcomes update
   - A name server at such an address, of those that the host or the container engine uses, can be asked for names on port 53, and nothing else.
   - The command makes sure from inside that network that a forbidden address is refused, before each start of a container that uses it. It does so as a user that no worker runs as. If the guard does not start or a rule does not hold, the worker does not start, and says why.
   - The worker does not outlive the guard: it runs in the guard's process namespace, so the kernel ends it with the guard, and the service starts both again.
+  - The rules are set anew at each start, by the command that is installed. The guard itself goes on until it ends, and an update does not touch it. After an installation by hand, the next start of the worker or the next `join` replaces a guard that the installation before made.
   - What needs no network, such as putting the worker's data back, has none, and so does not depend on the guard.
   - The router of a home often answers its own devices under the home's public address too. No machine can know which one that is, so it is not forbidden.
   - A public address at home, the public internet and the exceptions stay reachable. On a Mac without the app there is no guard.

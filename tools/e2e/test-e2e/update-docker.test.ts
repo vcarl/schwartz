@@ -505,11 +505,35 @@ it("keeps the machine, its key and its data when a new version is installed by h
     ...["checkout", "--quiet", first, "--", "apps/worker/Dockerfile", "apps/worker/install.sh"],
     "apps/worker/image/runtimes.txt",
   )
-  await commit("by hand", { "docs/new.md": "by hand\n" })
+  const launcher = "apps/worker/launcher.sh"
+  await commit("by hand", {
+    [launcher]: `${await readFile(join(repo, launcher), "utf8")}# corrected\n`,
+  })
   const now = await git("rev-parse", "HEAD")
+  const guard = async () => (await docker("inspect", "--format", "{{.Id}}", `${NAME}-guard`)).trim()
+  const old = await guard()
+  // In place of a worker that still runs with the guard from before.
+  const still = (
+    await docker(
+      ...["run", "--detach", "--network", `container:${NAME}-guard`],
+      ...["--pid", `container:${NAME}-guard`, "--entrypoint", "sleep", NAME, "600"],
+    )
+  ).trim()
   await install()
   expect(await data()).toBe(before)
+  // Installing alone ends nothing.
+  expect(await guard()).toBe(old)
   service = startService()
   await reaches("waiting", now)
   await works("after-by-hand")
+  // The guard is that of the new installation, and what ran with the old one ended (SPEC §5.6).
+  const renewed = await guard()
+  expect(renewed).not.toBe(old)
+  expect((await docker("inspect", "--format", "{{.State.Running}}", still)).trim()).toBe("false")
+  await docker("rm", still)
+  // Once: the next start keeps it.
+  await service.stop()
+  service = startService()
+  await works("with-the-same-guard")
+  expect(await guard()).toBe(renewed)
 }, 600_000)

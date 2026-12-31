@@ -43,8 +43,15 @@ const DOCKER = `#!/bin/sh
 fails() { [ -e "$FAKE/fail-$1" ]; }
 touch "$FAKE/images"
 case "$1 $2" in
-  'container inspect') [ ! -e "$FAKE/guard" ] || echo true ;;
-  'image inspect') grep -qx "$3" "$FAKE/images" ;;
+  'container inspect')
+    # What an engine may say of a label that it does not have, or does not know how to show.
+    case "$*" in *Labels*) cat "$FAKE/label" 2> /dev/null; exit ;; esac
+    if fails inspect; then echo 'no such thing' >&2; exit 125; fi
+    [ ! -e "$FAKE/guard" ] || echo true ;;
+  'rm --force') case "$*" in *schwartz-worker-guard*) rm -f "$FAKE/guard" ;; esac ;;
+  'image inspect')
+    if [ "$3" = --format ]; then cat "$FAKE/image-id" 2> /dev/null || echo sha256:first
+    else grep -qx "$3" "$FAKE/images"; fi ;;
   'image rm') grep -vx "$3" "$FAKE/images" > "$FAKE/left"; mv "$FAKE/left" "$FAKE/images" ;;
   'image ls') cat "$FAKE/images" ;;
   'commit '*) echo "$3" >> "$FAKE/images" ;;
@@ -639,6 +646,106 @@ describe("the guard (SPEC §5.6)", () => {
     expect((await it.programs()).at(-1)).toContain(image(ID))
   })
 
+  it.each<[string, (it: Machine) => Promise<unknown>]>([
+    ["another image", (it) => it.set("image-id", "sha256:second\n")],
+    [
+      "another command",
+      async (it) => {
+        const file = join(it.dir, "schwartz/apps/worker/launcher.sh")
+        await writeFile(file, `${await readFile(file, "utf8")}# corrected\n`)
+      },
+    ],
+  ])("is replaced once after an installation by hand with %s", async (_what, change) => {
+    const it = await installed()
+    await it.worker("run")
+    // The same again changes nothing.
+    expect((await it.install()).code).toBe(0)
+    await it.forget()
+    await it.worker("run")
+    expect(await guards(it)).toEqual([])
+
+    await change(it)
+    expect((await it.install()).code).toBe(0)
+    await it.forget()
+    // Whoever only asks does not end a worker that runs.
+    await it.worker("doctor")
+    expect(await guards(it)).toEqual([])
+    const ran = await it.worker("run")
+    expect(ran.out).toContain("from an earlier installation")
+    // The old one goes first, and its worker with it; the new worker comes after the new rules.
+    const kinds = (await it.calls()).map((c) => {
+      if (c[0] === "exec") return c.includes("rules") ? "rules" : "probe"
+      if (c.includes("--detach")) return "guard"
+      return c[0] === "rm" && c.includes("schwartz-worker-guard") ? "removed" : c.at(-1)
+    })
+    const from = kinds.indexOf("removed")
+    expect(kinds.slice(from).filter((k) => k !== "schwartz-worker")).toEqual(
+      expect.arrayContaining(["removed", "guard", "rules", "probe", "run"]),
+    )
+    expect(kinds.indexOf("guard")).toBeGreaterThan(from)
+    expect(kinds.lastIndexOf("run")).toBeGreaterThan(kinds.indexOf("probe", from))
+    // And not once more.
+    await it.forget()
+    await it.worker("run")
+    expect(await guards(it)).toEqual([])
+  })
+
+  it.each<[string, (it: Machine) => Promise<unknown>]>([
+    ["says nothing of a label", (it) => it.set("label", "\n")],
+    ["has a word of its own for a missing one", (it) => it.set("label", "<no value>\n")],
+    ["cannot tell anything of a container", (it) => it.set("fail-inspect")],
+    // As on a full disk.
+    [
+      "is fine, but the host can write nothing down",
+      async (it) => {
+        await rm(join(it.data, "update/guarded"), { force: true })
+        await mkdir(join(it.data, "update/guarded.tmp"))
+      },
+    ],
+  ])("is not ended at every start if the engine %s", async (_what, change) => {
+    const it = await installed()
+    await it.worker("run")
+    await it.set("image-id", "sha256:second\n")
+    expect((await it.install()).code).toBe(0)
+    await change(it)
+    await it.forget()
+    for (let start = 0; start < 4; start++) await it.worker("run")
+    const ended = (await it.calls()).filter(
+      (c) => c[0] === "rm" && c.includes("--force") && c.includes("schwartz-worker-guard"),
+    )
+    expect(ended.length).toBeLessThanOrEqual(1)
+    expect((await it.programs()).filter((c) => c.at(-1) === "run")).toHaveLength(4)
+  })
+
+  it("is replaced by joining too, but not by an update", async () => {
+    const it = await installed()
+    await it.worker("run")
+    await it.forget()
+    await it.offers(ID, { "a.txt": "a" })
+    await approve(it, ID)
+    expect((await it.worker("run")).out).toContain("Updated to commit")
+    await it.worker("run")
+    expect(await guards(it)).toEqual([])
+
+    await it.set("image-id", "sha256:second\n")
+    expect((await it.install()).code).toBe(0)
+    await it.forget()
+    expect((await it.worker("enroll", ...enroll)).code).toBe(0)
+    expect(await guards(it)).toHaveLength(1)
+  })
+
+  it("starts no worker if the one that replaces it does not start", async () => {
+    const it = await installed()
+    await it.worker("run")
+    await it.set("image-id", "sha256:second\n")
+    await it.install()
+    await it.set("fail-guard")
+    await it.set("fail-rules")
+    await it.forget()
+    expect((await it.worker("run")).code).not.toBe(0)
+    expect((await it.programs()).filter((c) => c.at(-1) === "run")).toEqual([])
+  })
+
   it("is told this machine's own addresses, and tried by a user of its own", async () => {
     const it = await installed()
     // What the kernel says of a machine with a public address, read by the command's own line.
@@ -873,6 +980,7 @@ Local:
     expect((await lastRules(it))?.at(-3)?.trim()).toBe("192.168.1.20")
     expect((await it.worker("network", "forbid", "192.168.1.20")).code).toBe(0)
     expect((await lastRules(it))?.at(-3)?.trim()).toBe("")
+    expect((await it.worker("network")).out).toMatch(/only these addresses:\nnone$/m)
   })
 
   it("goes with the worker, and its network too", async () => {

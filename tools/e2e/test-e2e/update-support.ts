@@ -48,7 +48,7 @@ echo "$*" > "$TEST_DATA/arguments"
   echo '#!/bin/sh'
   echo "self='$TEST_BIN/schwartz-worker' data='$TEST_DATA' root='${ROOT}' node='${process.execPath}'"
   echo "commit='$SCHWARTZ_COMMIT' update='\${SCHWARTZ_UPDATE:-}' repo='$SCHWARTZ_REPO'"
-  echo "engine='\${TEST_ENGINE:-}' gpus='' image='schwartz-worker' variant='' path='$PATH' host='1'"
+  echo "engine='\${TEST_ENGINE:-}' gpus='' image='schwartz-worker' variant='' path='$PATH' host='1' made='stand-in'"
   cat "$here/flavor.sh" '${ROOT}apps/worker/launcher.sh'
 } > "$command.tmp"
 chmod 755 "$command.tmp"

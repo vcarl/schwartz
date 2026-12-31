@@ -178,8 +178,11 @@ install_linux() {
 
 This then has to work: $engine run --rm $gpus ubuntu nvidia-smi"
 
+  # What a guard is made of, so that one from before this installation is known (SPEC §5.6).
+  made=$($engine image inspect --format '{{.Id}}' "$image")-$(cksum < "$root/apps/worker/launcher.sh" | tr ' ' -)
   write_command << END
 engine='$engine'
+made='$made'
 gpus='$gpus'
 image='$image'
 variant='$variant'
