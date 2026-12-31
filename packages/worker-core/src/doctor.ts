@@ -422,7 +422,8 @@ export const doctor = Effect.fn("doctor")(function* (options: DoctorOptions) {
     if (!options.joining && reached.length > 1 && runtime.backend !== null)
       checks.push(...[yield* checkEnrollment(home, node, runtime.backend, runtime.ref)].flat())
   }
-  if (existsSync(storageHostPath(home))) {
+  // While joining it may be that of another node, and the guard lets nothing through but the new one.
+  if (!options.joining && existsSync(storageHostPath(home))) {
     const origin = readFileSync(storageHostPath(home), "utf8").trim()
     const reached = yield* reach(origin)
     checks.push(

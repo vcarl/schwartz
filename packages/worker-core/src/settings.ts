@@ -1,8 +1,9 @@
 /** Which node a worker home belongs to. Pairing saves it, so `run` needs nothing else (SPEC §4.3). */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { PublicKey, Token } from "@schwartz/contracts"
 import { Schema } from "effect"
+import { storageHostPath } from "./weights.ts"
 
 const CoordinatorUrl = Schema.String.check(
   Schema.isMaxLength(2_048),
@@ -35,6 +36,8 @@ export const saveNode = (home: string, node: NodeAddress): void => {
   mkdirSync(home, { recursive: true, mode: 0o700 })
   writeFileSync(`${pathOf(home)}.tmp`, `${JSON.stringify(node)}\n`, { mode: 0o600 })
   renameSync(`${pathOf(home)}.tmp`, pathOf(home))
+  // The next ticket says where this node keeps things.
+  rmSync(storageHostPath(home), { force: true })
 }
 
 /** `COORDINATOR_URL` and `COORDINATOR_PUBLIC_KEY` win over what pairing saved, which is not even read then. Null if neither. */

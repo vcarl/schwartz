@@ -37,6 +37,8 @@ const examine = async (
     readonly joining?: boolean
     readonly chosen?: ReadonlyArray<ModelSpec>
     readonly weightsFile?: string
+    /** Left by an earlier ticket. */
+    readonly storageHost?: string
     /** A model spec file in a format this worker no longer runs. */
     readonly oldSpec?: object
   } = {},
@@ -54,6 +56,8 @@ const examine = async (
     const file = join(home, "models", `${digestOf(options.oldSpec)}.json`)
     writeFileSync(file, canonicalBytes(options.oldSpec))
   }
+  if (options.storageHost !== undefined)
+    writeFileSync(join(home, "storage-host"), `${options.storageHost}\n`)
   if (options.weightsFile !== undefined) await addWeights(home, options.weightsFile)
   const checks = await Effect.runPromise(
     doctor({
@@ -108,6 +112,12 @@ it("names each chosen model that gets no work here, and a node that is too old (
     status: "failure",
     detail: expect.stringContaining("ask its owner to update it"),
   })
+})
+
+it("does not ask, while joining, for the storage of the node before (SPEC §5.6)", async () => {
+  const storageHost = "http://stub.test/s3"
+  expect((await examine({ storageHost })).check("storage")).toBeDefined()
+  expect((await examine({ storageHost, joining: true })).check("storage")).toBeUndefined()
 })
 
 it("every failure and warning comes with a fix", async () => {
