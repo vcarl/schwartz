@@ -873,6 +873,7 @@ Local:
     expect((await lastRules(it))?.at(-3)?.trim()).toBe("192.168.1.20")
     expect((await it.worker("network", "forbid", "192.168.1.20")).code).toBe(0)
     expect((await lastRules(it))?.at(-3)?.trim()).toBe("")
+    expect((await it.worker("network")).out).toMatch(/only these addresses:\nnone$/m)
   })
 
   it("goes with the worker, and its network too", async () => {

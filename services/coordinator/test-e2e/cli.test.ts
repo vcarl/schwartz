@@ -180,7 +180,9 @@ it("refuses a job file from before the node stopped grading, and repeats no answ
   const old = file({ ...job, items: job.items.map((item) => ({ ...item, scorer })) })
   const { stdout, stderr } = await execCli(env, "job", "add", old).catch((e) => e)
   expect(stdout).toBe("")
-  expect(stderr).toContain("take `scorer` out of every item")
+  expect(stderr).toBe(
+    "this node does not grade: take `scorer` out of every item, and keep the answers yourself\n",
+  )
   expect(stderr).not.toContain("the-right-answer")
   // Any other key that a job file does not have is refused as well.
   const typo = file({ ...job, items: job.items.map((item) => ({ ...item, answer: "x" })) })

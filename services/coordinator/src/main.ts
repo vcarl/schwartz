@@ -6,7 +6,7 @@ import { Cause, Console, Effect, Layer, Logger } from "effect"
 import { Argument, Command, Flag } from "effect/cli"
 import { HttpServer } from "effect/http"
 import { logCoordinatorKey, requireLoggedKey } from "./log.ts"
-import { CoordinatorKey, keygen, Settings } from "./node.ts"
+import { CoordinatorKey, keygen, OwnerError, Settings } from "./node.ts"
 import {
   addJob,
   addModel,
@@ -193,9 +193,12 @@ const coordinator = Command.make("coordinator").pipe(
 coordinator.pipe(
   Command.run({ version: "unreleased" }),
   // Reported here because `runMain` would do it without the layer below, on stdout.
-  Effect.tapCause((cause) =>
-    Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(cause),
-  ),
+  Effect.tapCause((cause) => {
+    if (Cause.hasInterruptsOnly(cause)) return Effect.void
+    // What the owner did is said in our words, without where in the code we said it.
+    const error = Cause.squash(cause)
+    return error instanceof OwnerError ? Console.error(error.message) : Effect.logError(cause)
+  }),
   Effect.provide(Layer.merge(NodeServices.layer, Layer.succeed(Logger.LogToStderr, true))),
   NodeRuntime.runMain({ disableErrorReporting: true }),
 )

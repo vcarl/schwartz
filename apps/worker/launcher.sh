@@ -822,8 +822,9 @@ network() {
   [ -z "$1" ] || [ -n "$valid" ] || fail "Give one IPv4 address, such as 192.168.1.20."
   case $1 in
     '')
-      say "The worker reaches the internet. In private networks it reaches only these addresses:"
-      get network >&2
+      allowed=$(get network)
+      say "The worker reaches the internet. In private networks it reaches only these addresses:
+${allowed:-none}"
       return
       ;;
     allow) allow "$2" ;;
