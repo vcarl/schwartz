@@ -398,6 +398,10 @@ describe("schwartz-worker service", () => {
     expect(await readFile(unitOf(it.home), "utf8")).toContain(
       "ExecStart=%h/.local/bin/schwartz-worker run\n",
     )
+    // The worker ends with this to be started again, which is no failure.
+    expect(await readFile(unitOf(it.home), "utf8")).toMatch(
+      /\nRestart=always\n[\s\S]*\nSuccessExitStatus=75\n/,
+    )
     expect(await it.calls()).toMatch(/systemctl --user enable [\s\S]*loginctl enable-linger/)
     expect(await it.worker("service status")).toMatchObject({
       code: 0,

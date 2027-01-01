@@ -74,7 +74,7 @@ case "$1 $2" in
     case "$*" in
       *--detach*) if fails guard; then echo 'no guard for you' >&2; exit 1; fi; touch "$FAKE/guard" ;;
       *schwartz-worker-build*) cat > "$FAKE/built.tar"; ! fails build ;;
-      *'main.ts offer') echo "$COORDINATOR_URL $COORDINATOR_PUBLIC_KEY" > "$FAKE/asked"; cat "$FAKE/offer" ;;
+      *'main.ts offer') echo "$COORDINATOR_URL $COORDINATOR_PUBLIC_KEY" > "$FAKE/asked"; echo "$UPDATE_APPROVED" > "$FAKE/approved"; cat "$FAKE/offer" ;;
       *'main.ts bundle '*) cat "$FAKE/bundle" ;;
       *'main.ts run --trial') ! fails trial ;;
       *'main.ts enroll '*) ! fails enroll ;;
@@ -247,6 +247,10 @@ describe("an update (SPEC §5.8)", () => {
       "old.txt": null,
     })
     expect(await approve(it, ID)).toContain("WHAT CAN RUN IN THE WORKER'S CONTAINER")
+    // The program that words it knows of the approval.
+    await it.worker("update")
+    expect(await readFile(join(it.fake, "approved"), "utf8")).toBe(`${ID}\n`)
+    expect((await it.programs()).at(-1)).toContain("UPDATE_APPROVED")
     await it.forget()
     const ran = await it.worker("run")
     expect(ran.out).toContain(`Updated to commit ${commit}`)

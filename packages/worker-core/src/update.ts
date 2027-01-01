@@ -51,6 +51,8 @@ export interface UpdateSettings {
    * not contain what this machine runs (SPEC §4.16), or needs a newer command (SPEC §5.8).
    */
   readonly held: string | null
+  /** The id of the update that the operator approved and that is not installed yet. */
+  readonly approved: string | null
   /** What this installation was made from. */
   readonly commit: string | null
 }
@@ -83,6 +85,7 @@ export const updateSettings = (
             id: newest.split(" ")[1],
           }),
     failed: read("UPDATE_FAILED", Schema.NullOr(Digest), text("UPDATE_FAILED")),
+    approved: read("UPDATE_APPROVED", Schema.NullOr(Digest), text("UPDATE_APPROVED")),
     held: read("UPDATE_HELD", Schema.NullOr(Digest), text("UPDATE_HELD")),
     commit: read("WORKER_COMMIT", Schema.NullOr(CommitId), text("WORKER_COMMIT")),
   }
@@ -347,6 +350,8 @@ export const describeOffer = (offer: Offer, settings: UpdateSettings): string | 
   const what = `update ${offer.id.slice(0, 12)} (commit ${commit.slice(0, 12)}, signed ${signedAt})`
   if (offer.state === "failed")
     return `${what} was not installed on this machine. It is not tried again until the owner signs a new one, or you read it with \`schwartz-worker update show\` and approve it.`
+  if (offer.id === settings.approved)
+    return `${what} is approved. It is installed when the worker starts next. A worker that was running when you approved ends after its current job, and the service starts it again.`
   if (installsItself(offer, settings)) return `${what} is installed after the current job`
   return settings.mode === "automatic"
     ? `${what} does not install by itself, although this machine is in automatic mode: it goes back, comes from a fork, or needs a newer schwartz-worker command. To see which, and what it changes: schwartz-worker update show.`

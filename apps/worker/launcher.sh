@@ -173,6 +173,8 @@ call() {
   UPDATE_HELD=$(get held)
   # Another version may have what this one lacked.
   case $UPDATE_HELD in *" $commit") UPDATE_HELD=${UPDATE_HELD%% *} ;; *) UPDATE_HELD='' ;; esac
+  UPDATE_APPROVED=$(get approved)
+  UPDATE_APPROVED=${UPDATE_APPROVED%% *}
   WORKER_COMMIT=$commit
   # What was kept at `join` comes before what the worker's data says, which an update can change.
   address=$(get node)
@@ -180,7 +182,7 @@ call() {
     COORDINATOR_URL=${address% *} COORDINATOR_PUBLIC_KEY=${address##* }
     export COORDINATOR_URL COORDINATOR_PUBLIC_KEY
   fi
-  export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED UPDATE_HELD WORKER_COMMIT
+  export RELEASE_KEY UPDATE_MODE UPDATE_NEWEST UPDATE_FAILED UPDATE_HELD UPDATE_APPROVED WORKER_COMMIT
   if [ -z "$engine" ]; then
     $how "$node" "$root/apps/worker/src/main.ts" "$@"
     return
@@ -210,7 +212,7 @@ call() {
   $how "$engine" run --rm --interactive $limits $(program "$dir" "$llama") $extra \
     --env ALLOW_HTTP --env POLL_SECONDS --env UPDATE_SECONDS --env RESTART_SEEN \
     --env RELEASE_KEY --env UPDATE_MODE --env UPDATE_NEWEST --env UPDATE_FAILED --env UPDATE_HELD \
-    --env WORKER_COMMIT --env COORDINATOR_URL --env COORDINATOR_PUBLIC_KEY \
+    --env UPDATE_APPROVED --env WORKER_COMMIT --env COORDINATOR_URL --env COORDINATOR_PUBLIC_KEY \
     "$from" "$dir/apps/worker/src/main.ts" "$@"
 }
 
@@ -1158,6 +1160,8 @@ Description=schwartz worker
 ExecStart=%h/.local/bin/schwartz-worker run
 Restart=always
 RestartSec=10
+# The worker ends with this to be started again, as for an update.
+SuccessExitStatus=75
 TimeoutStopSec=60
 
 [Install]
