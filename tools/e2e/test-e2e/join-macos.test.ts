@@ -1,9 +1,11 @@
 /**
  * M2: docs/JOIN.md for a Mac: install, `doctor`, and an update from the node, with the real llama.cpp
- * build but no model. HOME is a temporary directory, so nothing of the real installation is touched.
+ * build but no model. HOME is a temporary directory. launchd does not care about that: it has one list of
+ * services for each user, so the real `launchctl` is never on the PATH here. A stand-in knows no service,
+ * and any other question to it fails the test.
  * Skipped elsewhere.
  */
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { workerIdOf } from "@schwartz/contracts"
@@ -41,9 +43,17 @@ it.skipIf(!isMac)(
     const copy = await ownersCopy(join(scratch, "copy"))
     const node = await s.hostCode(copy)
     const { installLine } = await publishUpdate(copy, key, node)
+    const [stands, asked] = [join(scratch, "stand-ins"), join(scratch, "launchctl-asked")]
+    await mkdir(stands)
+    await writeFile(asked, "")
+    await writeFile(
+      join(stands, "launchctl"),
+      `#!/bin/sh\n[ "$1" != print ] || exit 113\necho "$*" >> '${asked}'\necho "launchctl $*: not in a test" >&2\nexit 1\n`,
+      { mode: 0o755 },
+    )
     const env = {
       HOME: home,
-      PATH: `${home}/.local/bin:${process.env["PATH"]}`,
+      PATH: `${stands}:${home}/.local/bin:${process.env["PATH"]}`,
       COORDINATOR_URL: s.coordinatorUrl,
       COORDINATOR_PUBLIC_KEY: s.coordinatorPublicKey,
       POLL_SECONDS: "1",
@@ -57,6 +67,8 @@ it.skipIf(!isMac)(
       return proc
     }
 
+    // Before anything else runs: what follows finds the stand-in.
+    expect((await ok("command -v launchctl")).stdout()).toBe(`${join(stands, "launchctl")}\n`)
     const installed = await ok(installLine)
     expect(installed.stderr(), "install").toContain("Installed ")
 
@@ -78,7 +90,9 @@ it.skipIf(!isMac)(
     await ok(`schwartz-worker update approve ${update.id.slice(0, 12)}`)
     // As launchd starts it: by its path, with little on the PATH.
     const start = () =>
-      sh(`exec '${home}/.local/bin/schwartz-worker' run`, { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" })
+      sh(`exec '${home}/.local/bin/schwartz-worker' run`, {
+        PATH: `${stands}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      })
     const worker = start()
     try {
       await waitFor(
@@ -105,6 +119,7 @@ it.skipIf(!isMac)(
     const left = await ok(`echo yes | ${leave}`)
     expect(left.stderr()).toContain("Deleted the worker, this machine's identity")
     expect(await readdir(join(home, ".local/share"))).toEqual([])
+    expect(await readFile(asked, "utf8")).toBe("")
   },
   900_000,
 )

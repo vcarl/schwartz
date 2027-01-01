@@ -104,6 +104,18 @@ describe("whether an update may be taken (SPEC §4.16)", () => {
     expect(text(updateIdOf(update))).toContain("automatic mode")
   })
 
+  it("says that an update is approved only of that very one", () => {
+    const update = signed()
+    const text = (approved: string) => {
+      const { mode, ...rest } = updateSettings({ UPDATE_APPROVED: approved })
+      const all = { ...settings(), ...rest, mode, releaseKey: owner.publicKey }
+      return describeOffer(judge(update, all, NOW), all)
+    }
+    expect(text(updateIdOf(update))).toContain("is approved")
+    expect(text(updateIdOf(update))).not.toContain("waits for your approval")
+    expect(text("e".repeat(64))).toContain("waits for your approval")
+  })
+
   it("does not take what failed again", () => {
     expect(state(signed(), { failed: updateIdOf(signed()) })).toBe("failed")
   })
