@@ -342,7 +342,9 @@ Workers get their code from their node, which may run a fork. A node is on the i
   - The code of an update that is built runs, if at all, under the same limits and without the worker's data.
   - It still has the GPUs, the machine's key, the public internet and as much memory, processor time and disk as it takes; and a bug in the kernel or the container engine is another matter.
   - On a Mac an update has the rights of the user.
-  - Attacked with Docker Desktop on a Mac, with hostile versions among the updates. On Ubuntu with Docker the tests in `update-docker.test.ts` and `join-linux.test.ts` pass in CI. Not tried yet: WSL2, rootless Podman, a machine with an NVIDIA GPU, a restart of Docker on native Linux, and a machine that has a public address itself.
+  - Attacked with Docker Desktop on a Mac, with hostile versions among the updates. On Ubuntu with Docker the tests in `update-docker.test.ts` and `join-linux.test.ts` pass in CI.
+  - Used on WSL2 (Ubuntu with Docker Desktop's engine) with an NVIDIA GPU: installing, joining with a machine that was enrolled already, GPU jobs that were accepted, and one ordinary update that the operator approved. The filter loaded and refused private addresses. When it was removed, also in the middle of a job, the worker ended, and both came back.
+  - Not tried yet on WSL2: hostile versions against the container and its filter, and joining as a new machine with the six words. Not tried anywhere: rootless Podman, a restart of Docker on native Linux, and a machine that has a public address itself.
 - **While an update waits**, or after one is refused or fails, the worker goes on with the version it has.
   - If the node stops accepting that version, the worker gets no work until its operator approves an update; nothing is installed for that reason.
 - **Where it is enforced.** The pin, the mode, the approval and the newest accepted time are kept outside what the running worker can write.
@@ -553,6 +555,7 @@ After acceptance come rechecks, canaries and plausibility. Those outcomes update
   - Enrollment runs the preflight first.
 - **Service.** `schwartz-worker service install` sets the worker up as a service of its user: systemd on Linux, launchd on a Mac.
   - On Linux it first makes sure, from inside such a service, that it may use Docker or Podman: a user's systemd keeps the groups it started with, so a terminal may be allowed what the service is not. Only a refusal by the engine stops the installation. If the check itself fails, the command says why and goes on. The check needs systemd alone, not the user's D-Bus, which some systems lack.
+  - When the worker ends to be started again, as for an update, it exits with 75. The systemd service counts that as success, and starts it again as it does after anything else.
   - A user has one service manager, whichever home directory a command runs with. So the command asks it for the file of the service that has the worker's name, and starts, stops, replaces or removes that service only if the file is its own. It leaves another installation's service alone and says so, also if it cannot tell whose it is; `service install` then refuses.
   - One container engine holds one worker, since its volume, images, containers and network have fixed names. The installer stops, before it changes anything, if the engine already holds a worker's data that this home directory does not know.
 - **Removal.** `schwartz-worker uninstall` removes the service, the program, the guard with its network, and every version, image and runtime build that installing made.
